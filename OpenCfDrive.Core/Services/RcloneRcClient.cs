@@ -33,7 +33,7 @@ public sealed record ListingOptions(string? HashType = null, bool WithTimes = tr
 ///    (<see cref="LocalFolder"/>); with rclone's usual encoding for Windows a
 ///    name with a full-width ？ or ： is "object not found".
 /// </summary>
-public sealed partial class RcloneRcClient : IDisposable
+public sealed partial class RcloneRcClient : ICloudOperations
 {
     private readonly HttpClient _httpClient;
     private readonly HttpClient _uploads;

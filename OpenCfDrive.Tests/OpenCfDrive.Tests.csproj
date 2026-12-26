@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
@@ -25,6 +25,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../KittyDrive.Sync/KittyDrive.Sync.csproj" />
     <ProjectReference Include="..\OpenCfDrive.Core\OpenCfDrive.Core.csproj" />
     <ProjectReference Include="..\OpenCfDrive.App\OpenCfDrive.App.csproj" />
     <!-- Only built, for the tests that start it (ServiceStartTests). -->

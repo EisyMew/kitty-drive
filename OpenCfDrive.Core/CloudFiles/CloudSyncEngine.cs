@@ -23,7 +23,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly string _syncRootPath;
     private readonly string? _driveName;
     private readonly string _remote;
-    private readonly RcloneEndpoint _rclone;
+    private readonly RcloneEndpoint? _rclone;
+    private readonly ICloudBackend? _backend;
+    private readonly ISyncPolicy? _policy;
     private readonly SqliteMetadataStore _store;
     private readonly Action<string>? _log;
 
@@ -34,8 +36,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private readonly Action<string> _folderChanged;
     private readonly Action<string> _itemChanged;
 
-    private RcloneRcClient? _rc;
-    private RcloneServeClient? _serve;
+    private ICloudOperations? _rc;
+    private IRangeSource? _serve;
     private SyncRootConnection? _connection;
     private FileSystemWatcher? _watcher;
 
@@ -273,7 +275,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     public CloudSyncEngine(
         string syncRootPath,
         string remote,
-        RcloneEndpoint rclone,
+        RcloneEndpoint? rclone,
         string dbPath,
         Action<string>? log = null,
         Action<string>? folderChanged = null,
@@ -281,7 +283,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         Action<string>? itemChanged = null,
         IFolderWindows? windows = null,
         TimeProvider? windowsTime = null,
-        FolderReads? reads = null)
+        FolderReads? reads = null,
+        ICloudBackend? backend = null,
+        ISyncPolicy? policy = null)
     {
         _shown = windows is null
             ? null
@@ -297,7 +301,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _driveName = driveName;
         _syncRootPath = syncRootPath;
         _remote = remote;
+        if (backend is null && rclone is null) throw new ArgumentNullException(nameof(rclone));
         _rclone = rclone;
+        _backend = backend;
+        _policy = policy;
         _store = new SqliteMetadataStore(dbPath);
         _log = log;
         _keptVersions = new KeptVersions(SqliteMetadataStore.DownloadsFolder(dbPath));
@@ -621,12 +628,33 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
     }
 
+    private IEnumerable<string> IncludedTree(string folder, bool directories)
+    {
+        if (_policy is null)
+            return directories ? Directory.EnumerateDirectories(folder, "*", SearchOption.AllDirectories)
+                               : Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories);
+        // Prune excluded branches before walking them; never follow junctions or symbolic links.
+        var entries = new System.IO.Enumeration.FileSystemEnumerable<string>(folder,
+            (ref System.IO.Enumeration.FileSystemEntry entry) => entry.ToFullPath(),
+            new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0, IgnoreInaccessible = true });
+        bool Include(ref System.IO.Enumeration.FileSystemEntry e)
+        {
+            if (IsStateFile(e.ToFullPath())) return false;
+            return (e.Attributes & FileAttributes.ReparsePoint) == 0 || _placeholders.QueryState(e.ToFullPath()).IsPlaceholder;
+        }
+
+        entries.ShouldRecursePredicate = Include;
+        entries.ShouldIncludePredicate = (ref System.IO.Enumeration.FileSystemEntry e) => e.IsDirectory == directories && Include(ref e);
+        return entries;
+    }
+
     private bool IsStateFile(string localPath)
     {
         try
         {
             var path = Path.GetFullPath(localPath);
-            return _stateFiles.Contains(path) || _keptVersions.Holds(path);
+            return _stateFiles.Contains(path) || _keptVersions.Holds(path) ||
+                   (_policy is not null && _policy.Excluded(Path.GetRelativePath(_syncRootPath, path)));
         }
         catch (ArgumentException)
         {
@@ -655,14 +683,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         if (support.IsSupported)
         {
-            var registration = _registrar.Register(_syncRootPath, _syncRootId, ProviderId, _driveName);
+            var registration = _policy?.Register(_syncRootPath, _syncRootId, ProviderId, _driveName)
+                ?? _registrar.Register(_syncRootPath, _syncRootId, ProviderId, _driveName);
             registered = registration.Success;
             _log?.Invoke(registration.Message);
 
             if (registered)
             {
-                _rc = new RcloneRcClient(_rclone);
-                _serve = new RcloneServeClient(_rclone, _remote);
+                _rc = (ICloudOperations?)_backend ?? new RcloneRcClient(_rclone!);
+                _serve = (IRangeSource?)_backend ?? new RcloneServeClient(_rclone!, _remote);
 
                 // Checked with a request for one name in the drive's top
                 // folder: never a listing, which can take long for a big
@@ -962,8 +991,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         CancellationToken cancellationToken,
         string? landingDirectory = null)
     {
+        if (_policy?.Excluded(relativeDirectory) == true) return [];
         var listedAt = DateTimeOffset.UtcNow;
         var known = _store.GetChildren(relativeDirectory)
+            .Where(row => _policy?.Excluded(row.RemotePath) != true)
             .ToDictionary(r => r.RemotePath, StringComparer.Ordinal);
 
         // On a remote where each file's time costs a request of its own (S3),
@@ -972,6 +1003,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // Only a time a change is told by is asked for (see ListingTimes).
         var withoutTimes = _capabilities.ListsWithoutTimes;
         var items = await Rc.ListDirectoryAsync(_remote, relativeDirectory, Listing(withTimes: !withoutTimes), cancellationToken).ConfigureAwait(false);
+        if (_policy is not null) items = items.Where(item => !_policy.Excluded(item.RelativePath)).ToList();
         var fingerprint = FolderPollSchedule.Fingerprint(items, withTimes: !_capabilities.ListsWithoutTimes);
         if (withoutTimes)
         {
@@ -1136,6 +1168,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _store.UpsertFiles(rows);
 
         var deleted = known.Values.Where(r => !listedPaths.Contains(r.RemotePath)).ToList();
+        if (_policy is not null && deleted.Count == 0)
+        {
+            _policy.CanApplyDeletes(false, [], relativeDirectory);
+            _pendingDiffs.TryRemove(relativeDirectory, out _);
+        }
         if (deleted.Count > 0 || changed.Count > 0)
         {
             _pendingDiffs[relativeDirectory] = new DirectoryDiff(listedAt, deleted, changed);
@@ -1387,6 +1424,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         if (_changes.IsEmpty)
         {
+            _policy?.CanApplyDeletes(true, []);
             SetWaiting(0);
             ChangesCounted();
             return;
@@ -1430,6 +1468,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return;
         }
 
+        if (_policy is not null)
+        {
+            var deletions = plan.Deletes.Select(d => ServerName(d.LocalPath, d.IsDirectory)).ToArray();
+            if (!_policy.CanApplyDeletes(onServer: true, deletions))
+            {
+                SetWaiting(plan.Steps.Count + plan.Folders.Count + changedUploads.Count);
+                ChangesCounted();
+                return; // leave the persistent journal untouched until the exact batch is approved
+            }
+        }
         SetWaiting(0);
 
         // Explorer shows an item, and the folder it is in, as syncing until it
@@ -1478,6 +1526,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var uploads = new List<PlannedItem>(plan.Uploads);
         void Follow(string localPath)
         {
+            if (IsStateFile(localPath)) return;
             if (Directory.Exists(localPath))
             {
                 folders.Enqueue(new PlannedItem(localPath, []));
@@ -1716,7 +1765,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private const int Resends = 2;
 
     /// <summary>The drive's rclone, asked over its rc API.</summary>
-    private RcloneRcClient Rc => _rc ??= new RcloneRcClient(_rclone);
+    private ICloudOperations Rc => _rc ??= (ICloudOperations?)_backend ?? new RcloneRcClient(_rclone!);
 
     /// <summary>
     /// Every change this client makes to the server goes through this: look,
@@ -1989,6 +2038,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private void RecordNotifiedDelete(string localPath, string remotePath, long fileId, bool isDirectory)
     {
+        if (IsStateFile(localPath)) return;
         if (!IsServerDelete(remotePath))
         {
             lock (_reporting)
@@ -2040,6 +2090,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private void RecordNotifiedRename(string oldLocalPath, string newLocalPath, string remotePath, SyncRootConnection.RenameSource? source, long fileId)
     {
+        if (IsStateFile(oldLocalPath) || IsStateFile(newLocalPath)) return;
         if (!LocalChanges.Same(oldLocalPath, newLocalPath) && File.Exists(newLocalPath))
         {
             // By its own name, which can have another case.
@@ -2579,6 +2630,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         await _applyGate.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (_policy is not null && diff.Deleted.Count > 0 &&
+                !_policy.CanApplyDeletes(onServer: false, diff.Deleted.Select(row => row.RemotePath).ToArray(), relativeDirectory))
+            {
+                // Do not replay a stale deletion after approval. Only a fresh listing can apply it.
+                return;
+            }
             foreach (var record in diff.Deleted)
             {
                 await EachAsync(record.RemotePath, () =>
@@ -2720,7 +2777,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             // Only enumerations by other processes are forwarded to the
             // provider, so this sees exactly what is on disk.
-            foreach (var file in Directory.EnumerateFiles(record.LocalPath, "*", SearchOption.AllDirectories))
+            foreach (var file in IncludedTree(record.LocalPath, directories: false))
             {
                 if (MayNotBeListedYet(RelativeOf(file), listedAt))
                 {
@@ -2780,7 +2837,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private void KeepEditedInDeletedFolder(FileRecord record, string prefix, IReadOnlyList<string> edited)
     {
         var keep = new HashSet<string>(edited, StringComparer.OrdinalIgnoreCase);
-        foreach (var file in Directory.EnumerateFiles(record.LocalPath, "*", SearchOption.AllDirectories).ToList())
+        foreach (var file in IncludedTree(record.LocalPath, directories: false).ToList())
         {
             if (keep.Contains(file))
             {
@@ -2801,7 +2858,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
-        foreach (var directory in Directory.EnumerateDirectories(record.LocalPath, "*", SearchOption.AllDirectories)
+        foreach (var directory in IncludedTree(record.LocalPath, directories: true)
                      .OrderByDescending(path => path.Length)
                      .ToList())
         {
@@ -4036,7 +4093,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private List<string> FilesOfMarked(string localFolder, bool keep)
     {
         using var own = _reads?.LetGoUnder(localFolder);
-        var files = Directory.EnumerateFiles(localFolder, "*", SearchOption.AllDirectories).ToList();
+        var files = IncludedTree(localFolder, directories: false).ToList();
         _log?.Invoke($"{(keep ? "Always keep on this device" : "Free up space")}: '{RelativeOf(localFolder)}' was marked, with {files.Count} file(s) in it.");
         return files;
     }
@@ -4938,9 +4995,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // What failed and waits for its next try is left to that: found
         // again here, it would go at once, whatever its wait (a file the
         // server refuses as too big, once a day, would go every hour).
-        var allFolders = Directory.EnumerateDirectories(_syncRootPath, "*", options).ToList();
+        var allFolders = _policy is null ? Directory.EnumerateDirectories(_syncRootPath, "*", options).ToList()
+            : IncludedTree(_syncRootPath, directories: true).ToList();
         var unsynced = new List<string>();
-        foreach (var file in Directory.EnumerateFiles(_syncRootPath, "*", options))
+        foreach (var file in _policy is null ? Directory.EnumerateFiles(_syncRootPath, "*", options) : IncludedTree(_syncRootPath, directories: false))
         {
             if (!IsStateFile(file) && !_retries.Has(file) && HasUnsyncedLocalChanges(file))
             {
@@ -5408,7 +5466,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _server?.Dispose();
         _server = null;
 
-        _serve?.Dispose();
+        if (!ReferenceEquals(_serve, _rc)) _serve?.Dispose();
         _serve = null;
 
         _rc?.Dispose();

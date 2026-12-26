@@ -120,7 +120,7 @@ public sealed class SyncRootRegistrar
         return $"{ProviderName}!{sid}!{hash}";
     }
 
-    private static void RegisterWithShell(string syncRootPath, string shellId, string displayName, byte[] context)
+    internal static void RegisterWithShell(string syncRootPath, string shellId, string displayName, byte[] context)
     {
         var folder = StorageFolder.GetFolderFromPathAsync(Path.GetFullPath(syncRootPath)).AsTask().GetAwaiter().GetResult();
 

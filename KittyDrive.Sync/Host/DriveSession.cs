@@ -1,0 +1,150 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+using KittyDrive.Sync.Safety;
+using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Control;
+using OpenCfDrive.Core.Storage;
+
+namespace KittyDrive.Sync.Host;
+
+public sealed record SessionOptions(string Folder, string Label, string DataDirectory, string[] Exclusions, int DeleteThreshold = 5)
+{
+    public string StateFile => Path.Combine(DataDirectory, "state", SyncStatePaths.NameOf(Folder) + ".db");
+    internal string RuleKey => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+        string.Join('\0', Exclusions.Select(DrivePolicy.Normalize).Order(StringComparer.OrdinalIgnoreCase)))));
+}
+
+public sealed class DriveSession : IAsyncDisposable
+{
+    private readonly FileStream singleton;
+    private readonly ConcurrentQueue<string> errors = new();
+    private readonly CancellationTokenSource stop = new();
+    private Task? changeReader;
+    private bool disposed;
+    public SessionOptions Options { get; }
+    public IKittyBackend Backend { get; }
+    public CloudSyncEngine Engine { get; }
+    public DrivePolicy Policy { get; }
+    public string[] RecentErrors => errors.ToArray();
+    public DateTimeOffset? LastCheck { get; private set; }
+    public int Tracked => new SqliteMetadataStore(Options.StateFile).Count();
+
+    private DriveSession(SessionOptions options, IKittyBackend backend, FileStream lease, DrivePolicy policy, Action<string>? log)
+    {
+        Options = options;
+        Policy = policy;
+        Backend = backend;
+        singleton = lease;
+        Engine = new CloudSyncEngine(options.Folder, backend.RemoteKey, null, options.StateFile, log, driveName: options.Label,
+            windows: new ExplorerWindows(log), reads: new FolderReads(log), backend: backend, policy: policy);
+        Engine.ProblemReported += message =>
+        {
+            errors.Enqueue(message);
+            while (errors.Count > 12) errors.TryDequeue(out _);
+        };
+    }
+
+    public static async Task<DriveSession> StartAsync(SessionOptions options, IKittyBackend backend, IntakePlan? approved = null,
+        Action<string>? log = null, CancellationToken ct = default)
+    {
+        // New roots require an approved plan, including empty roots. Reconnect only to a registration we own.
+        Intake.ExposePlaceholders();
+        string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.Folder));
+        if (Intake.Under(options.DataDirectory, root) || Intake.Under(root, options.DataDirectory))
+            throw new DriveException("BadRoot");
+        var existing = DrivePolicy.Registered(root);
+        if (existing != (approved == null)) throw new DriveException("ReviewAgain");
+        if (existing && (!Directory.Exists(root) || !SyncRootRegistrar.IsSyncRoot(root)))
+            throw new DriveException("ForeignRoot");
+
+        var rules = new DrivePolicy(options.Exclusions, options.DeleteThreshold);
+        if (approved is not null)
+        {
+            if (!approved.CanAttach || approved.Remote != backend.RemoteKey ||
+                !approved.SameContents(await Intake.InspectAsync(root, backend, rules, ct: ct).ConfigureAwait(false)))
+                throw new DriveException("ReviewAgain");
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(options.StateFile)!);
+        var lease = new FileStream(options.StateFile + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        DriveSession? running = null;
+        bool attached = false;
+        try
+        {
+            if (existing != DrivePolicy.Registered(root)) throw new DriveException("ReviewAgain");
+            if (!existing && File.Exists(options.StateFile)) throw new DriveException("OldState");
+            var store = SqliteMetadataStore.Open(options.StateFile, existing, backend.RemoteKey);
+            if (existing && (store.GetConfig("KittyRules") != options.RuleKey || store.GetConfig("KittyReady") != "yes"))
+                throw new DriveException("OldState");
+            var policy = new DrivePolicy(options.Exclusions, options.DeleteThreshold, () =>
+            {
+                if (approved == null) return;
+                Intake.Attach(approved, store);
+                store.SetConfig("KittyRules", options.RuleKey);
+                store.SetConfig("KittyReady", "yes");
+                attached = true;
+            });
+            running = new DriveSession(options, backend, lease, policy, log);
+            var initialized = await running.Engine.InitializeAsync(ct).ConfigureAwait(false);
+            if (!initialized.Connected || !initialized.Registered) throw new DriveException("RegistrationFailed");
+            running.Engine.StartWatcher();
+            running.Engine.StartBackgroundSync();
+            running.changeReader = running.WatchChangesAsync();
+            return running;
+        }
+        catch
+        {
+            if (running != null) await running.DisposeAsync().ConfigureAwait(false);
+            else lease.Dispose();
+            // No downloads, deletes or uploads have been issued during adoption.
+            if (!existing && !attached && approved != null && running != null)
+            {
+                DrivePolicy.Unregister(root);
+                SqliteMetadataStore.Delete(options.StateFile);
+            }
+            throw;
+        }
+    }
+
+    private async Task WatchChangesAsync()
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
+        try
+        {
+            do
+            {
+                try
+                {
+                    if (await Backend.ChangedAsync(stop.Token).ConfigureAwait(false))
+                        await Engine.SyncNowAsync().ConfigureAwait(false);
+                    LastCheck = DateTimeOffset.Now;
+                }
+                catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException)
+                {
+                    // The engine still polls opened folders and tracks connectivity itself.
+                }
+            } while (await timer.WaitForNextTickAsync(stop.Token).ConfigureAwait(false));
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (disposed) return;
+        disposed = true;
+        stop.Cancel();
+        try
+        {
+            if (changeReader != null)
+                try { await changeReader.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
+                catch (Exception) { /* A failed poll must not leave a Cloud Files connection behind. */ }
+            await Engine.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            singleton.Dispose();
+            stop.Dispose();
+        }
+    }
+}

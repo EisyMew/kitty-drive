@@ -1,0 +1,189 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Security.Cryptography;
+using KittyDrive.Sync.Safety;
+using OpenCfDrive.Core.Models;
+using OpenCfDrive.Core.Services;
+
+namespace KittyDrive.Sync;
+
+/// <summary>One remote bound to one folder. The same implementation serves CfAPI and the sync planner.</summary>
+public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBackend
+{
+    private long received;
+    private readonly ConcurrentDictionary<string, (long Bytes, double Speed)> transfers = new();
+    public long BytesFetched => Interlocked.Read(ref received);
+    public bool Writable { get; } = writable;
+    public abstract string RemoteKey { get; }
+    public abstract Task<CloudCapacity?> CapacityAsync(CancellationToken ct);
+    public abstract Task<bool> ChangedAsync(CancellationToken ct);
+    public abstract Task CheckServerAsync(string remotePath, CancellationToken cancellationToken = default);
+    protected abstract Task<IReadOnlyList<CloudItem>> ListAsync(string folder, CancellationToken ct);
+    protected abstract Task<CloudItem?> FindAsync(string path, CancellationToken ct);
+    protected abstract Task<Stream> DownloadAsync(string path, long offset, long length, Action<ServedVersion>? check, CancellationToken ct);
+    protected abstract Task UploadAsync(string path, FileStream file, LocalFileVersion version, Action<long> progress, CancellationToken ct);
+    protected abstract Task MoveAsync(string from, string to, bool directory, CancellationToken ct);
+    protected abstract Task TrashAsync(string path, bool directory, bool onlyEmpty, CancellationToken ct);
+    protected abstract Task CreateAsync(string path, CancellationToken ct);
+    public virtual void Dispose() { }
+
+    protected string Checked(string path, bool root = false)
+    {
+        path = path.TrimEnd('/');
+        if (path.Length == 0 && root) return "";
+        if (path.Length == 0 || path.Contains('\\') || path.StartsWith('/') || path.Split('/').Any(n => !DrivePolicy.SafeComponent(n)) ||
+            rules.Excluded(path)) throw new DriveException("BadPath");
+        return path;
+    }
+
+    protected static string Join(string folder, string name) => folder.Length == 0 ? name : folder + "/" + name;
+    protected static string Parent(string path) => path.LastIndexOf('/') is var i && i >= 0 ? path[..i] : "";
+    protected void RequireWritable()
+    {
+        if (!Writable) throw new DriveException("ReadOnly");
+    }
+
+    public Task<RemoteCapabilities> GetCapabilitiesAsync(string remotePath, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new RemoteCapabilities(["sha256"], 1_000_000, false, false, true));
+    public Task<bool> SeesLocalFilesAsync(CancellationToken cancellationToken = default) => Task.FromResult(true);
+    public Task<IReadOnlyDictionary<string, (long Bytes, double Speed)>> GetUploadProgressAsync(CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyDictionary<string, (long Bytes, double Speed)>>(transfers.ToDictionary());
+    public async Task<string?> HashLocalFileAsync(string localPath, string hashType, CancellationToken cancellationToken = default)
+    {
+        if (!hashType.Equals("sha256", StringComparison.OrdinalIgnoreCase)) return null;
+        await using var file = File.Open(localPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return Convert.ToHexString(await SHA256.HashDataAsync(file, cancellationToken).ConfigureAwait(false));
+    }
+
+    public async Task<IReadOnlyList<CloudItem>> ListDirectoryAsync(string remotePath, string relativeDirectory, ListingOptions options, CancellationToken cancellationToken = default)
+    {
+        string folder = Checked(relativeDirectory, true);
+        var rows = await ListAsync(folder, cancellationToken).ConfigureAwait(false);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<CloudItem>(rows.Count);
+        foreach (var row in rows)
+        {
+            if (!DrivePolicy.SafeComponent(row.Name) || row.Path != Join(folder, row.Name))
+                throw new DriveException("BadPath");
+            if (!names.Add(row.Name)) throw new DriveException("DuplicateName");
+            if (!rules.Excluded(row.Path)) result.Add(row);
+        }
+        return result;
+    }
+
+    public async Task<IReadOnlyList<CloudItem>> ListFilesAsync(string remotePath, ListingOptions options, CancellationToken cancellationToken = default)
+    {
+        var (_, prefix) = RcloneRcClient.SplitRemote(remotePath);
+        var queue = new Queue<string>();
+        queue.Enqueue(prefix);
+        var result = new List<CloudItem>();
+        while (queue.TryDequeue(out var folder))
+        {
+            foreach (var item in await ListDirectoryAsync(RemoteKey, folder, options, cancellationToken).ConfigureAwait(false))
+            {
+                if (item.IsDirectory) queue.Enqueue(item.Path);
+                result.Add(new CloudItem { Path = prefix.Length == 0 ? item.Path : item.Path[(prefix.Length + 1)..],
+                    Name = item.Name, IsDirectory = item.IsDirectory, Size = item.Size, Hash = item.Hash, ModifiedTime = item.ModifiedTime });
+            }
+        }
+        return result;
+    }
+
+    public Task<CloudItem?> StatAsync(string remotePath, string relativePath, ListingOptions options, CancellationToken cancellationToken = default) =>
+        FindAsync(Checked(relativePath, true), cancellationToken);
+
+    public async Task<Stream> OpenRangeAsync(string remoteRelativePath, long offset, long length,
+        CancellationToken cancellationToken = default, Action<ServedVersion>? check = null)
+    {
+        if (offset < 0 || length < -1) throw new ArgumentOutOfRangeException(nameof(offset));
+        if (length == 0) return Stream.Null;
+        var data = await DownloadAsync(Checked(remoteRelativePath), offset, length, check, cancellationToken).ConfigureAwait(false);
+        return new CountedRead(data, length, n => Interlocked.Add(ref received, n));
+    }
+
+    public async Task UploadFileAsync(string fs, string remoteDirectory, string localFilePath, CancellationToken cancellationToken = default,
+        string? group = null, Action<LocalFileVersion>? opened = null)
+    {
+        RequireWritable();
+        var relative = Checked(Join(remoteDirectory.TrimEnd('/'), Path.GetFileName(localFilePath)));
+        if (new FileInfo(localFilePath).LinkTarget != null) throw new DriveException("BadPath");
+        await using var file = new FileStream(localFilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+            65536, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var version = LocalFileVersion.Of(file.SafeFileHandle) ?? throw new IOException("Unable to read the opened file.");
+        opened?.Invoke(version);
+        var clock = Stopwatch.StartNew();
+        try
+        {
+            await UploadAsync(relative, file, version, bytes =>
+            {
+                if (!string.IsNullOrEmpty(group)) transfers[group] = (bytes, bytes / Math.Max(0.05, clock.Elapsed.TotalSeconds));
+            }, cancellationToken).ConfigureAwait(false);
+        }
+        finally { if (group != null) transfers.TryRemove(group, out _); }
+    }
+
+    public async Task<bool> TryDeleteFileAsync(string fs, string remoteFile, CancellationToken cancellationToken = default)
+    {
+        RequireWritable();
+        await TrashAsync(Checked(remoteFile), false, false, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    public Task MakeDirectoryAsync(string fs, string remoteDirectory, CancellationToken cancellationToken = default)
+    {
+        RequireWritable();
+        return CreateAsync(Checked(remoteDirectory), cancellationToken);
+    }
+
+    public Task MoveFileAsync(string fs, string sourceRemote, string destinationRemote, CancellationToken cancellationToken = default)
+    {
+        RequireWritable();
+        return MoveAsync(Checked(sourceRemote), Checked(destinationRemote), false, cancellationToken);
+    }
+
+    public Task MoveDirectoryAsync(string fs, string sourceRemote, string destinationRemote, CancellationToken cancellationToken = default)
+    {
+        RequireWritable();
+        if (rules.ContainsExclusion(sourceRemote) || rules.ContainsExclusion(destinationRemote)) throw new DriveException("Protected");
+        return MoveAsync(Checked(sourceRemote), Checked(destinationRemote), true, cancellationToken);
+    }
+
+    public Task DeleteDirectoryAsync(string fs, string remoteDirectory, CancellationToken cancellationToken = default)
+    {
+        RequireWritable();
+        if (rules.ContainsExclusion(remoteDirectory)) throw new DriveException("Protected");
+        return TrashAsync(Checked(remoteDirectory), true, false, cancellationToken);
+    }
+
+    public Task RemoveEmptyDirectoriesAsync(string fs, string remoteDirectory, CancellationToken cancellationToken = default)
+    {
+        RequireWritable();
+        if (rules.ContainsExclusion(remoteDirectory)) return Task.CompletedTask;
+        return TrashAsync(Checked(remoteDirectory), true, true, cancellationToken);
+    }
+
+    private sealed class CountedRead(Stream source, long remaining, Action<int> count) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        private int Limit(int n) => remaining < 0 ? n : (int)Math.Min(n, remaining);
+        private int Record(int n)
+        {
+            if (remaining >= 0) remaining -= n;
+            if (n != 0) count(n);
+            return n;
+        }
+        public override int Read(byte[] buffer, int offset, int size) => Record(source.Read(buffer, offset, Limit(size)));
+        public override int Read(Span<byte> buffer) => Record(source.Read(buffer[..Limit(buffer.Length)]));
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            Record(await source.ReadAsync(buffer[..Limit(buffer.Length)], cancellationToken).ConfigureAwait(false));
+        protected override void Dispose(bool disposing) { if (disposing) source.Dispose(); base.Dispose(disposing); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+}

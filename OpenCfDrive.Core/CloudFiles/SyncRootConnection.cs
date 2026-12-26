@@ -41,7 +41,7 @@ public sealed class SyncRootConnection : IDisposable
     private static readonly TimeSpan ProgressReportInterval = TimeSpan.FromMilliseconds(250);
 
     private readonly SqliteMetadataStore _store;
-    private readonly RcloneServeClient _serve;
+    private readonly IRangeSource _serve;
     private readonly Action<string>? _log;
 
     /// <summary>A download or listing that failed, for the user (see CloudSyncEngine.ProblemReported).</summary>
@@ -190,7 +190,7 @@ public sealed class SyncRootConnection : IDisposable
     /// </param>
     public SyncRootConnection(
         SqliteMetadataStore store,
-        RcloneServeClient serve,
+        IRangeSource serve,
         Action<string>? log = null,
         LocalDelete? localDelete = null,
         LocalRename? localRename = null,

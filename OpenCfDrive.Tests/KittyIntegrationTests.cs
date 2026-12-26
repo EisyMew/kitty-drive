@@ -1,0 +1,224 @@
+using KittyDrive.Sync;
+using KittyDrive.Sync.Host;
+using KittyDrive.Sync.Safety;
+using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Models;
+using OpenCfDrive.Core.Storage;
+using Xunit.Abstractions;
+
+namespace OpenCfDrive.Tests;
+
+public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLifetime
+{
+    private readonly string home = Path.Combine(Environment.GetEnvironmentVariable("KITTY_TEST_HOME") ?? Path.GetTempPath(),
+        "KittyDriveTests", Guid.NewGuid().ToString("N"));
+    private string Root => Path.Combine(home, "Mount");
+    private string Lab => Path.Combine(home, "Simulator");
+    private string Cloud => Path.Combine(Lab, "Cloud");
+    private SessionOptions Options => new(Root, "Kitty test " + Path.GetFileName(home)[..6], Path.Combine(home, "Data"), ["Excluded"], 2);
+    private readonly DrivePolicy policy = new(["Excluded"], 2);
+    private DriveSession? session;
+    private readonly List<string> log = [];
+    public Task InitializeAsync()
+    {
+        Directory.CreateDirectory(Root);
+        Directory.CreateDirectory(Cloud);
+        return Task.CompletedTask;
+    }
+
+    public async Task DisposeAsync()
+    {
+        if (session != null) await session.DisposeAsync();
+        DrivePolicy.Unregister(Root);
+        Assert.False(DrivePolicy.Registered(Root));
+        if (File.Exists(Options.StateFile)) SqliteMetadataStore.Delete(Options.StateFile);
+        if (Path.GetFileName(Path.GetDirectoryName(home)) == "KittyDriveTests" && Guid.TryParseExact(Path.GetFileName(home), "N", out _))
+            Directory.Delete(home, true);
+    }
+
+    private async Task StartAsync(bool reopen = false)
+    {
+        var backend = new LabBackend(Lab, policy);
+        var plan = reopen ? null : await Intake.InspectAsync(Root, backend, policy);
+        session = await DriveSession.StartAsync(Options, backend, plan, m =>
+        {
+            lock (log)
+            {
+                if (log.Count >= 160) log.RemoveAt(0);
+                log.Add(m);
+            }
+        });
+        await Sync();
+    }
+
+    // The provider's own I/O never triggers Windows Cloud Files callbacks.
+    // Execute Explorer-equivalent actions in a separate, non-interactive process.
+    private async Task UserAction(string operation)
+    {
+        var start = new System.Diagnostics.ProcessStartInfo("powershell.exe")
+        {
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Root,
+            RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; " + operation })
+            start.ArgumentList.Add(arg);
+        using var process = System.Diagnostics.Process.Start(start)!;
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(40));
+        Assert.True(process.ExitCode == 0, await process.StandardError.ReadToEndAsync());
+    }
+
+    private async Task Sync()
+    {
+        await session!.Engine.SyncNowAsync().WaitAsync(TimeSpan.FromSeconds(30));
+    }
+
+    private async Task Until(Func<bool> condition)
+    {
+        for (int i = 0; i < 16; i++)
+        {
+            if (condition()) return;
+            await Task.Delay(280);
+            await Sync();
+        }
+        lock (log) foreach (var line in log.TakeLast(30)) output.WriteLine(line);
+        Assert.True(condition(), "Timed out waiting for sync");
+    }
+
+    [Fact]
+    public async Task PreflightDetectsCollisionAndNeverChangesData()
+    {
+        File.WriteAllText(Path.Combine(Root, "one.txt"), "aa");
+        File.WriteAllText(Path.Combine(Cloud, "one.txt"), "ab");
+        File.WriteAllText(Path.Combine(Root, "local.txt"), "abc");
+        File.WriteAllText(Path.Combine(Cloud, "cloud.txt"), "abc");
+        Directory.CreateDirectory(Path.Combine(Root, "Excluded"));
+        File.WriteAllText(Path.Combine(Root, "Excluded", "private.txt"), "test");
+        using var backend = new LabBackend(Lab, policy);
+        var rejected = await Intake.InspectAsync(Root, backend, policy);
+        Assert.False(rejected.CanAttach);
+        Assert.Equal(1, rejected.Count(IntakeKind.Conflict));
+        Assert.Equal(1, rejected.Count(IntakeKind.Skip));
+        Assert.Equal(1, rejected.Count(IntakeKind.Upload));
+        Assert.Equal(1, rejected.Count(IntakeKind.Online));
+        File.WriteAllText(Path.Combine(Cloud, "one.txt"), "aa");
+        var plan = await Intake.InspectAsync(Root, backend, policy);
+        Assert.True(plan.CanAttach);
+        File.WriteAllText(Path.Combine(Root, "one.txt"), "xx");
+        await Assert.ThrowsAsync<DriveException>(() => DriveSession.StartAsync(Options, backend, plan));
+        Assert.Equal("aa", File.ReadAllText(Path.Combine(Cloud, "one.txt")));
+        Assert.False(DrivePolicy.Registered(Root));
+    }
+
+    [Fact]
+    public void ANewDeletePlanNeedsAnotherDecision()
+    {
+        Assert.False(policy.CanApplyDeletes(true, ["a", "b"]));
+        Assert.True(policy.Approve(Assert.Single(policy.Waiting).Key));
+        Assert.False(policy.CanApplyDeletes(true, ["a", "b", "c"]));
+        Assert.True(policy.Approve(Assert.Single(policy.Waiting).Key));
+        Assert.True(policy.CanApplyDeletes(true, ["c", "a", "b"]));
+        Assert.False(policy.CanApplyDeletes(true, ["c", "a", "b"]));
+        Assert.True(policy.Excluded(".tmp.driveupload/no-file"));
+        Assert.True(policy.Excluded("EXCLUDED/nested/file"));
+        Assert.False(policy.Excluded("excluded-other/file"));
+    }
+
+    [Fact]
+    public async Task ExistingAndOnlineFilesRoundTripAndResume()
+    {
+        string existing = Path.Combine(Root, "nested", "already.bin");
+        Directory.CreateDirectory(Path.GetDirectoryName(existing)!);
+        Directory.CreateDirectory(Path.Combine(Cloud, "nested"));
+        Directory.CreateDirectory(Path.Combine(Root, "Excluded"));
+        var bytes = new byte[1_048_593];
+        new Random(777).NextBytes(bytes);
+        File.WriteAllBytes(existing, bytes);
+        var originalId = LocalFileVersion.At(existing)!.Value.FileId;
+        File.WriteAllBytes(Path.Combine(Cloud, "nested", "already.bin"), bytes);
+        File.WriteAllBytes(Path.Combine(Cloud, "online.bin"), bytes);
+        File.WriteAllText(Path.Combine(Root, "local.txt"), "hello");
+        File.WriteAllText(Path.Combine(Root, "Excluded", "test.txt"), "private");
+        await StartAsync();
+        await UserAction("Get-ChildItem -Force | Out-Null");
+        await Until(() => File.Exists(Path.Combine(Cloud, "local.txt")));
+        Assert.Equal(originalId, LocalFileVersion.At(existing)!.Value.FileId);
+        var cf = new CloudPlaceholderService();
+        Assert.True(cf.QueryState(existing).InSync);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(Lab, "Trash")));
+        Assert.False(Directory.Exists(Path.Combine(Cloud, "Excluded")));
+        var online = Path.Combine(Root, "online.bin");
+        await Until(() => File.Exists(online));
+        Assert.True(cf.QueryState(online).Partial);
+        await UserAction("[void][IO.File]::ReadAllBytes('online.bin')");
+        Assert.Equal(bytes, File.ReadAllBytes(online));
+        Assert.True(cf.Dehydrate(existing, bytes.Length));
+        Assert.True(cf.QueryState(existing).Partial);
+        await UserAction("[void][IO.File]::ReadAllBytes('nested/already.bin')");
+        Assert.Equal(bytes, File.ReadAllBytes(existing));
+        await session!.DisposeAsync();
+        session = null;
+        Assert.True(DrivePolicy.Registered(Root));
+        await StartAsync(reopen: true);
+        Assert.Equal(bytes, File.ReadAllBytes(existing));
+        Assert.Equal("hello", File.ReadAllText(Path.Combine(Cloud, "local.txt")));
+    }
+
+    [Fact]
+    public async Task RenameUploadDownloadAndHoldDeletes()
+    {
+        await StartAsync();
+        await UserAction("Get-ChildItem -Force | Out-Null");
+        File.WriteAllText(Path.Combine(Root, "a.txt"), "local-a");
+        File.WriteAllText(Path.Combine(Root, "b.txt"), "local-b");
+        await Until(() => File.Exists(Path.Combine(Cloud, "a.txt")) && File.Exists(Path.Combine(Cloud, "b.txt")));
+        await Until(() => new CloudPlaceholderService().QueryState(Path.Combine(Root, "a.txt")).InSync);
+        await UserAction("Rename-Item -LiteralPath a.txt -NewName new.txt");
+        await Until(() => File.Exists(Path.Combine(Cloud, "new.txt")));
+        await Until(() => !File.Exists(Path.Combine(Cloud, "a.txt")));
+        File.WriteAllText(Path.Combine(Cloud, "server.txt"), "from-server");
+        await Until(() => File.Exists(Path.Combine(Root, "server.txt")));
+        await UserAction("[void][IO.File]::ReadAllBytes('server.txt')");
+        Assert.Equal("from-server", File.ReadAllText(Path.Combine(Root, "server.txt")));
+        await UserAction("Remove-Item -LiteralPath new.txt,b.txt");
+        await Until(() => session!.Policy.Waiting.Length > 0);
+        Assert.True(File.Exists(Path.Combine(Cloud, "new.txt")) && File.Exists(Path.Combine(Cloud, "b.txt")));
+        Assert.True(session!.Policy.Approve(Assert.Single(session.Policy.Waiting).Key));
+        await Until(() => !File.Exists(Path.Combine(Cloud, "new.txt")) && !File.Exists(Path.Combine(Cloud, "b.txt")));
+        Assert.Equal(2, Directory.GetFiles(Path.Combine(Lab, "Trash")).Length);
+    }
+
+    [Fact]
+    public async Task RestoringCloudBeforeApprovalCancelsThePlan()
+    {
+        foreach (var name in new[] { "a.bin", "b.bin" }) File.WriteAllText(Path.Combine(Cloud, name), name);
+        await StartAsync();
+        await UserAction("Get-ChildItem -Force | Out-Null");
+        await Until(() => File.Exists(Path.Combine(Root, "a.bin")) && File.Exists(Path.Combine(Root, "b.bin")));
+        foreach (var name in new[] { "a.bin", "b.bin" }) File.Move(Path.Combine(Cloud, name), Path.Combine(Lab, name));
+        await Until(() => session!.Policy.Waiting.Length != 0);
+        var held = Assert.Single(session!.Policy.Waiting);
+        Assert.False(held.OnServer);
+        foreach (var name in new[] { "a.bin", "b.bin" }) File.Move(Path.Combine(Lab, name), Path.Combine(Cloud, name));
+        Assert.True(session.Policy.Approve(held.Key));
+        await Sync();
+        await Until(() => session.Policy.Waiting.Length == 0);
+        Assert.False(session.Policy.Approve(held.Key));
+        foreach (var name in new[] { "a.bin", "b.bin" })
+            Assert.True(File.Exists(Path.Combine(Root, name)));
+    }
+
+    [Fact]
+    public async Task StopsAtVaultAndStagingRoots()
+    {
+        Directory.CreateDirectory(Path.Combine(Root, ".tmp.driveupload"));
+        var vault = Directory.CreateDirectory(Path.Combine(Root, "vault")).FullName;
+        File.WriteAllText(Path.Combine(vault, "vault.cryptomator"), "marker");
+        File.WriteAllText(Path.Combine(vault, "hidden.txt"), "secret");
+        using var backend = new LabBackend(Lab, policy);
+        var blocked = await Intake.InspectAsync(Root, backend, policy);
+        Assert.False(blocked.CanAttach);
+        Assert.Equal(2, blocked.Count(IntakeKind.Blocked));
+        Assert.DoesNotContain(blocked.Items, item => item.Relative.EndsWith("hidden.txt"));
+        Assert.Empty(Directory.EnumerateFiles(Cloud));
+    }
+}
