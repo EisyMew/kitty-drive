@@ -1,0 +1,60 @@
+<?xml version='1.0' encoding='utf-8'?>
+<root>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <data name="Heading">
+    <value>网盘状态</value>
+  </data>
+  <data name="System">
+    <value>跟随系统</value>
+  </data>
+  <data name="Language">
+    <value>显示语言</value>
+  </data>
+  <data name="Drive">
+    <value>选择网盘</value>
+  </data>
+  <data name="Refresh">
+    <value>刷新状态</value>
+  </data>
+  <data name="Note">
+    <value>此页面仅查看状态。刷新不会启动同步或更改文件。</value>
+  </data>
+  <data name="Empty">
+    <value>尚未配置网盘</value>
+  </data>
+  <data name="Setup">
+    <value>请先在原桌面客户端中配置网盘，再回到这里刷新。</value>
+  </data>
+  <data name="Stopped">
+    <value>同步服务未运行</value>
+  </data>
+  <data name="Loading">
+    <value>正在查询服务…</value>
+  </data>
+  <data name="Error">
+    <value>无法读取网盘配置或服务状态。</value>
+  </data>
+  <data name="Starting">
+    <value>正在启动</value>
+  </data>
+  <data name="Syncing">
+    <value>已连接</value>
+  </data>
+  <data name="Offline">
+    <value>离线</value>
+  </data>
+  <data name="Unavailable">
+    <value>云文件服务不可用</value>
+  </data>
+  <data name="Failed">
+    <value>启动失败</value>
+  </data>
+  <data name="Counts">
+    <value>已跟踪 {0:N0} 项   ·   累计报告 {1:N0} 个问题</value>
+  </data>
+</root>

@@ -1,0 +1,60 @@
+<?xml version='1.0' encoding='utf-8'?>
+<root>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <data name="Heading">
+    <value>Drive status</value>
+  </data>
+  <data name="System">
+    <value>System default</value>
+  </data>
+  <data name="Language">
+    <value>Language</value>
+  </data>
+  <data name="Drive">
+    <value>Drive</value>
+  </data>
+  <data name="Refresh">
+    <value>Refresh status</value>
+  </data>
+  <data name="Note">
+    <value>Read-only view. Refreshing does not start sync or change files.</value>
+  </data>
+  <data name="Empty">
+    <value>No drive configured</value>
+  </data>
+  <data name="Setup">
+    <value>Set up a drive in the original desktop client, then refresh here.</value>
+  </data>
+  <data name="Stopped">
+    <value>Sync service is not running</value>
+  </data>
+  <data name="Loading">
+    <value>Checking service…</value>
+  </data>
+  <data name="Error">
+    <value>Could not read the drive configuration or service status.</value>
+  </data>
+  <data name="Starting">
+    <value>Starting</value>
+  </data>
+  <data name="Syncing">
+    <value>Connected</value>
+  </data>
+  <data name="Offline">
+    <value>Offline</value>
+  </data>
+  <data name="Unavailable">
+    <value>Cloud Files is unavailable</value>
+  </data>
+  <data name="Failed">
+    <value>Startup failed</value>
+  </data>
+  <data name="Counts">
+    <value>Items tracked: {0:N0}   ·   Problems reported: {1:N0}</value>
+  </data>
+</root>
