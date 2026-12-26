@@ -1,0 +1,54 @@
+Kitty Drive · Windows 11 x64 · 0.2.0 预览版
+
+第一次打开
+
+请先完整解压，在文件夹里运行 KittyDrive.WinUI.exe。不要单独复制 EXE。
+点击“体验本机同步”→“打开体验盘”。两个测试目录都在本机，无需 Google 账号。
+应用会在 Windows 资源管理器侧栏注册这个测试目录。此时显示的是本地磁盘容量。
+
+试一下
+
+1. 点“打开文件夹”。打开“从这里开始.txt”，看文件状态从云朵变为本机可用。
+2. 右键选择“释放空间”，再打开文件。选择“始终保留在此设备上”可以保留离线副本。
+3. 修改“本地笔记.txt”。到“连接”→“打开模拟云端”查看另一份内容。
+   还可以在模拟云端新建文件，回到应用点击“立即同步”，再打开本地目录查看。
+   “仅本机”目录是排除示例。这里的文件不会传到模拟云端。
+4. 在体验盘里删除自己新建的测试文件，到“同步保护”中核对删除方向和清单。
+5. 在“设置”切换语言、深浅色和动效。系统禁用动画时，应用也会减少动效。
+6. 用完后到“连接”→“解除关联”。先等传输结束，并处理尚未确认的操作。
+
+窗口和后台
+
+同步以及按需读取需要应用正在运行。任务栏暂不可用时，请保留窗口或最小化。
+暂停后已下载的文件仍可打开。暂停状态会保留，重启应用后点击“继续同步”即可恢复。
+解除关联后云端原件保留。要在本地保留的文件请提前下载完成，另行备份。
+
+准备连接 Google Drive 时
+
+先使用专门的测试文件夹。预览版尚未在真实 Google 账号上验证写入。
+不要让两个客户端同时管理同一目录。请先备份，并在原客户端彻底解除该目录的同步。
+不要删除 .tmp.driveupload 或 .tmp.drivedownload 来绕过检查。请排除整个加密保险库。
+进入“连接”，按提示导入自己的 Google 桌面 OAuth 客户端 JSON，再在浏览器授权。
+建议先用“登录并只读预检”。粘贴 Google Drive 文件夹链接或 ID，选择本机 NTFS 文件夹。
+预检会列出待上传的文件。只有授权双向同步、重新预检、确认计划后才开始连接。
+授权范围覆盖账号中的 Drive 数据，指定目录由应用限制，不属于 Google 的单目录授权。
+遇到同名冲突、原生 Google 文档或快捷方式时，请先检查清单，换用测试文件夹或排除相关路径。
+便携版请在概览查看容量。资源管理器地址栏的容量弹窗需要单独部署 Windows 包。
+
+English
+
+Extract everything and start KittyDrive.WinUI.exe. Try the playground first.
+It registers a Windows Cloud Files folder backed by a separate folder on this PC.
+Open a file in Explorer, choose Free up space, then reopen it. Try Always keep on this device.
+Edit My notes.txt, then open Connection → Simulated cloud to check the other copy.
+Check pending deletions in Sync protection. Use Connection → Disconnect when finished.
+Minimize the window if the notification area is unavailable. Keep the app running for on-demand reads.
+
+Real Google Drive writes have not been tested against a live account. Use a disposable test folder first.
+Back up files, remove the original provider's folder association and exclude whole vaults.
+Do not remove staging folders to bypass checks. Start with read-only preview and review both paths.
+Account-wide permissions are requested. The app limits file operations to the selected subtree.
+Windows Explorer's address-bar quota flyout requires separate package deployment.
+
+Settings and the local playground are under %LOCALAPPDATA%\KittyDrive.
+For license information see LICENSE, THIRD-PARTY-NOTICES.txt and Licenses.

@@ -1,0 +1,42 @@
+Kitty Drive for Windows
+
+Kitty Drive and OpenCfDrive.Core
+Copyright (c) 2026 dkgs2000 and EisyMew. See LICENSE.
+https://github.com/dkgs2000/OpenCfDrive
+
+.NET for Windows, Microsoft.Data.Sqlite and Microsoft.Data.Sqlite.Core
+Copyright (c) Microsoft Corporation and contributors.
+The MIT license terms are in Licenses/dotnet-LICENSE.txt.
+See also Licenses/dotnet-NOTICES.txt.
+https://github.com/dotnet/runtime
+https://github.com/dotnet/efcore
+
+WinRT.Runtime (C#/WinRT)
+Copyright (c) Microsoft Corporation. MIT license.
+https://github.com/microsoft/CsWinRT
+See Licenses/dotnet-LICENSE.txt for the MIT license terms.
+
+Windows SDK for .NET
+Copyright (c) Microsoft Corporation. All rights reserved.
+https://aka.ms/WinSDKLicenseURL
+
+Windows App SDK including WinUI, Foundation and Interactive Experiences
+Copyright (c) Microsoft Corporation and contributors.
+See Licenses/WindowsAppSDK-LICENSE.txt, WindowsAppSDK-NOTICE.txt and WinUI-NOTICE.txt.
+https://github.com/microsoft/WindowsAppSDK
+
+Microsoft WebView2 SDK components included by the Windows App SDK
+Copyright (c) Microsoft Corporation. All rights reserved.
+See Licenses/WebView2-LICENSE.txt and WebView2-NOTICE.txt.
+
+SQLitePCLRaw.core, SQLitePCLRaw.provider.e_sqlite3, SQLitePCLRaw.bundle_e_sqlite3,
+SQLitePCLRaw.config.e_sqlite3
+Copyright 2014-2026 SourceGear, LLC and contributors.
+Licensed under the Apache License, Version 2.0. See Licenses/Apache-2.0.txt.
+https://github.com/ericsink/SQLitePCL.raw
+
+SQLite (e_sqlite3)
+SQLite is in the public domain. See Licenses/SQLite-LICENSE.txt.
+https://sqlite.org/copyright.html
+
+Restored component versions are recorded in KittyDrive.WinUI.deps.json.

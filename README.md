@@ -1,38 +1,62 @@
 # Kitty Drive
 
-基于 [OpenCfDrive](https://github.com/dkgs2000/OpenCfDrive/tree/7bfb12a960725190b4a903ed2abc67ff77218549) 的独立衍生项目，沿用 [MIT 许可证](LICENSE)。保留上游提交历史，修改在本仓库维护。
+Windows 11 x64 的 Google Drive 按需同步客户端。基于 [OpenCfDrive](https://github.com/dkgs2000/OpenCfDrive/tree/7bfb12a960725190b4a903ed2abc67ff77218549) 独立开发，保留上游 Git 历史，沿用 [MIT 许可证](LICENSE)。
 
-## 当前状态
+**0.2.0 预览版** 已在 Windows 上验证本机体验盘、系统右键菜单和双向同步流程。真实 Google Drive 接口以只读方式验证过，真实账号的上传、移动和删除仍待专项测试。请先用独立测试目录，不要直接连接重要文件。
 
-- [OpenCfDrive.slnx](OpenCfDrive.slnx) 包含上游桌面应用、同步服务、核心库和测试。构建方法见[上游说明](README.upstream.md)。应用名称、配置位置和更新逻辑尚沿用上游实现。
-- [Kitty Drive 实验](experiments/kitty-drive/README.md) 包含 Windows 原生菜单、按需读取和 Google Drive 只读接入。实验与主程序仍分开运行，尚未接管已有非空目录。
-- 上游 GitHub Actions 工作流存放在 .github/workflows-disabled，待配置自己的构建与发布流程后再启用。
+## 先体验
 
-## 无账号复测
+1. 完整解压便携包，运行 `KittyDrive.WinUI.exe`。在概览选择 **体验本机同步**，再点 **打开体验盘**。本机新建的两个目录分别模拟本地端和云端。
+2. 点击 **打开文件夹**。在资源管理器中打开文件，右键选择 **释放空间**，再打开同一文件。用 **始终保留在此设备上** 测试离线副本。
+3. 修改本地笔记，从 **连接 → 打开模拟云端** 核对另一份。也可从模拟云端新增文件，点击 **立即同步** 后在本地打开。
+4. 删除一个测试文件，在 **同步保护** 中查看方向和完整清单。点取消会保留待确认状态。**仅允许这一次** 只对当前批次生效。
+5. 使用 **暂停**、**继续同步** 和 **解除关联** 分别测试临时停止、重连和移除侧栏入口。解除关联前请确认需要离线保留的文件已下载并备份。
 
-在 Windows 11 上从仓库根目录运行以下命令。实验使用合成文件，临时注册导航入口并在结束后注销。
+本机体验盘显示所在磁盘的空间。Google Drive 模式显示 Google 账号的总量、已用和剩余空间。预览版一次只连接一个目录，需持续运行应用才能按需打开文件。
+
+## 功能
+
+| 位置 | 可以做什么 |
+| --- | --- |
+| 概览 | 查看状态、最近活动和容量，打开同步目录，立即同步或暂停 |
+| 活动 | 查看上传、下载、速度和最近的传输 |
+| 同步保护 | 查看冲突副本和错误，逐批确认删除。默认每批确认，文件夹始终需要确认 |
+| 连接 | 创建本机体验盘，配置 Google 账号、目录和排除项，查看旧客户端的网盘状态 |
+| 设置 | 跟随系统或切换简体中文和英语、浅色和深色，设置动效、托盘和登录后启动 |
+| 文件资源管理器 | 原路径注册同步根，显示侧栏入口、联机和固定状态，支持 Windows 原生释放与离线保留 |
+
+窗口采用 C#、WinUI 3、XAML 和 Mica。页面切换、猫咪、状态标记、同步图标和容量条使用 WinUI Storyboard，遵循 Windows 动画设置。界面不依赖 Electron。系统托盘无响应时应用会重试，可先最小化窗口。便携版在应用内显示配额。[资源管理器状态弹窗](https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-cloudfiles2-storageproviderstatusuisourcefactory)的 COM 实现和包清单已提供，仍需部署包并在资源管理器中目测验收。
+
+## 接入 Google Drive
+
+- 使用启用 Drive API 的 Google Cloud 项目，按 [Google 桌面 OAuth 指南](https://developers.google.com/identity/protocols/oauth2/native-app) 创建桌面客户端。把下载的 JSON 在 **连接** 页导入。客户端、令牌、账号以及同步数据都不随软件分发。
+- 先用 **登录并只读预检**。粘贴一个具体的 Drive 文件夹链接或 ID，选择独立的本机 NTFS 目录。预检读取目录和文件摘要，不写入云端。账号的根目录不可用。在“计算机”下选择的目录能否写入取决于该账号对具体项目的实际权限。
+- **授权双向同步** 会发起一次新的系统浏览器授权。预检请求 `drive.readonly`，双向同步请求 `drive`。这两种授权的范围都在账号层面。应用将文件操作限定在确认的目录树内，账号级变更流只请求文件与父目录标识、移除标志和分页游标。
+- 连接前先备份。**同一目录不能交给两个同步客户端管理**。先在原客户端解除该目录的同步，单纯暂停仍有恢复写入的可能。发现 `.tmp.driveupload` 或 `.tmp.drivedownload` 会阻止原地接入，不要为绕过检查而删除目录。排除项使用相对路径，每行一项。请排除整个 Cryptomator 保险库目录。
+- 再次预检并查看清单。内容相同的已有文件保留在原路径，只有本地有的内容列为上传，只有云端有的按需获取。相同路径内容不同、同名大小写冲突、无权读取、Google 原生文档、快捷方式和不安全名称会停止相应的预检或目录读取。预检按本地已有的目录层级展开，未打开的纯云端子树不会预先全部扫描。
+- 只有手动确认后才会注册新目录。暂时不需要的文件请使用 **释放空间**。**删除** 会传播到另一端。Google Drive 端使用回收站操作。恢复授权时先暂停，再在“连接”中用同一账号重新授权，最后继续同步。
+
+详见[快速使用说明](installer/kitty/START-HERE.txt)和[开发与验收记录](docs/kitty-drive.md)。
+
+## 从源码构建
+
+在 Windows 11 x64 安装 .NET 10 SDK 和 PowerShell 7.2+，执行以下命令。
 
 ```powershell
-pwsh -NoProfile -File ./experiments/kitty-drive/merged.ps1 -Offline
+dotnet build OpenCfDrive.slnx -m:1
+dotnet test OpenCfDrive.Tests --filter 'FullyQualifiedName~Kitty'
+pwsh -NoProfile -File ./installer/kitty/Publish.ps1
 ```
 
-开发期间请使用独立的空目录。不要让两个客户端同时管理同一批文件。
+`artifacts` 下会生成全新的目录、独立运行的 x64 ZIP 和校验文件。可选 `-MakeMsix` 会额外调用 Windows SDK 验证并生成待签名的开发包，不执行签名、安装、改证书或开启开发者模式。
 
-## WinUI 3 状态页
+## 目录和许可证
 
-[KittyDrive.WinUI](KittyDrive.WinUI) 是独立的 x64 桌面入口，使用 C#、WinUI 3 和 XAML。需要 Windows 11、.NET 10 SDK 和对应的 Windows App Runtime 2.7.2。主窗口从现有配置列出网盘，通过 Core 的命名管道读取服务状态、跟踪项目数与累计问题数。点击刷新会重新加载配置。它不会启动服务、写入同步设置或操作云端文件。
+- [KittyDrive.WinUI](KittyDrive.WinUI) 为新客户端入口。[KittyDrive.Sync](KittyDrive.Sync) 承担 Google API、本机模拟、接入检查和会话管理。
+- [OpenCfDrive.Core](OpenCfDrive.Core) 保留原有的 Cloud Files 接入、计划、索引和冲突处理，增加可选的后端与保护策略。原 WinForms 和服务项目仍可单独构建，见[上游说明](README.upstream.md)。
+- [早期实验](experiments/kitty-drive/README.md) 保留验证过程。上游 GitHub Actions 仍存放在 `.github/workflows-disabled`，没有启用公共发布。
+- 项目代码使用 MIT 许可证。再分发运行时和依赖时，请同时保留原始声明和[第三方许可说明](installer/kitty/THIRD-PARTY-NOTICES.txt)。
 
-```powershell
-dotnet build OpenCfDrive.slnx
-dotnet run --project KittyDrive.WinUI --no-build
-```
+## English
 
-语言可选跟随系统、简体中文、英文。偏好单独保存在 %LOCALAPPDATA%\KittyDrive\language.txt。Strings.resx 为英文回退资源，Strings.zh-Hans.resx 为简体中文。增加语言时创建对应区域的资源文件并扩展语言选择器。
-
-Debug 版本运行以下命令，可检查中英文资源、切换和回退、空配置和服务未启动。该测试使用临时生成的管道名称，不保存语言偏好。成功返回 0。
-
-```powershell
-dotnet run --project KittyDrive.WinUI --no-build -- --smoke-test
-```
-
-原有 WinForms 入口继续提供网盘配置、托盘、同步操作和容量显示，这些功能尚待逐步迁移。
+Kitty Drive is a native WinUI 3 preview of on-demand Google Drive sync for Windows 11 x64. Unzip the entire portable build and run `KittyDrive.WinUI.exe`. Select **Try the playground** to test the Explorer integration, sync, pinning, freeing space and deletion review with two local folders. No Google account is needed. Read the [English quick start](installer/kitty/START-HERE.txt) before trying a real account. Live Google Drive writes have not been verified. Keep backups and use a disposable folder first.
