@@ -1,0 +1,194 @@
+using OpenCfDrive.Core.Configuration;
+using OpenCfDrive.Core.Control;
+using KittyDrive.Sync;
+using KittyDrive.Sync.Host;
+using KittyDrive.Sync.Safety;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using static KittyDrive.WinUI.Words;
+
+namespace KittyDrive.WinUI;
+
+public sealed partial class MainWindow
+{
+    private static void Row(StackPanel list, string glyph, string text, string? detail = null, FrameworkElement? end = null,
+        string? color = null, string? hint = null)
+    {
+        var resources = Application.Current.Resources;
+        if (list.Children.Count != 0)
+            list.Children.Add(new Border { Height = 1, Background = (Brush)resources["DividerStrokeColorDefaultBrush"] });
+        var row = new Grid { ColumnSpacing = 15, Padding = new Thickness(0, 13, 0, 13), MinHeight = 57 };
+        row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        var icon = new FontIcon { Glyph = glyph, Style = (Style)resources["Lead"] };
+        if (color != null) icon.Foreground = (Brush)resources[color];
+        row.Children.Add(icon);
+        var body = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
+        Grid.SetColumn(body, 1);
+        var title = new TextBlock { Text = text, TextTrimming = TextTrimming.CharacterEllipsis };
+        body.Children.Add(title);
+        ToolTipService.SetToolTip(title, hint ?? text);
+        if (!string.IsNullOrEmpty(detail))
+            body.Children.Add(new TextBlock { Text = detail, Style = (Style)resources["Muted"] });
+        row.Children.Add(body);
+        if (end != null)
+        {
+            Grid.SetColumn(end, 2);
+            row.Children.Add(end);
+        }
+        list.Children.Add(row);
+    }
+
+    private void RenderProtection(DriveSession? live, bool force)
+    {
+        var drive = model.Profile;
+        var issue = ProblemFor(live);
+        var pending = live?.Policy.Waiting ?? [];
+        var conflicts = live?.Engine.Conflicts() ?? [];
+        var failed = live?.Engine.NotSynced() ?? [];
+        var key = string.Join('|', pending.Select(item => item.Key + item.Protected)) + string.Join('|', conflicts.Select(item => item.Path))
+            + string.Join('|', failed.Select(item => item.Path + item.Time)) + issue + (live != null);
+        if (!force && previousSafety == key) return;
+        previousSafety = key;
+        PendingRows.Children.Clear();
+        ProblemRows.Children.Clear();
+        foreach (var item in pending)
+        {
+            var reviewButton = new Button { Content = T("Review"), Style = (Style)Application.Current.Resources["Touch"] };
+            reviewButton.IsEnabled = !item.Protected;
+            reviewButton.Click += async (_, _) => await ApproveAsync(item);
+            Row(PendingRows, "\uE74D", T(item.OnServer ? "RemoteDelete" : "LocalDelete", item.Paths.Count),
+                (item.Protected ? T("Protected") + " " : "") + string.Join("  ·  ", item.Paths.Take(2)), reviewButton, "StatusAmber");
+        }
+        if (pending.Length == 0)
+            Row(PendingRows, "\uE73E", T(live == null ? drive == null ? "StartFirst" : "Paused" : "NothingPending"), color: "StatusGreen");
+        foreach (var file in conflicts) Row(ProblemRows, "\uE8C8", file.Path, T("Conflict"), color: "StatusAmber");
+        foreach (var file in failed) Row(ProblemRows, "\uE7BA", file.Path, T("PendingItem"), color: "StatusAmber");
+        if (issue != null) Row(ProblemRows, "\uE7BA", T(issue), color: "StatusAmber");
+        if (ProblemRows.Children.Count == 0) Row(ProblemRows, "\uE73E", T("NoIssues"), color: "StatusGreen");
+        RulesText.Text = T("Rules") + (drive == null ? "" : "\n\n" + T(drive.DeleteThreshold <= 1 ? "DeleteStrict" : "DeleteThreshold")
+            + (drive.Exclusions.Length > 0 ? "\n\n" + string.Join("\n", drive.Exclusions) : ""));
+    }
+
+    private int legacyRequest;
+    private async void RefreshLegacy(object sender, RoutedEventArgs e) => await LoadLegacyAsync();
+
+    private async Task LoadLegacyAsync()
+    {
+        int request = ++legacyRequest;
+        try
+        {
+            var drives = await Task.Run(() => DriveSettingsFile.ResolveDrives(DriveSettingsFile.Load())
+                .Where(d => d.HasRemote).ToArray());
+            if (request != legacyRequest || closing) return;
+            LegacySection.Visibility = Show(drives.Length > 0);
+            LegacyRows.Children.Clear();
+            foreach (var entry in drives)
+            {
+                var path = entry.SyncRoot.Value;
+                var status = await ServiceControl.GetStatusAsync(path, TimeSpan.FromSeconds(2));
+                if (request != legacyRequest || closing) return;
+                var state = status?.State.ToString() ?? (ServiceControl.IsRunning(path) ? "Error" : "Stopped");
+                Row(LegacyRows, "\uE753", entry.DisplayName, path + "\n" + (status == null
+                    ? T("Legacy" + state) : T("LegacyCounts", T("Legacy" + state), status.ItemsTracked, status.ProblemsReported)));
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+            or TimeoutException or OperationCanceledException or System.Text.Json.JsonException or InvalidDataException)
+        {
+            if (request != legacyRequest || closing) return;
+            LegacySection.Visibility = Visibility.Visible;
+            Row(LegacyRows, "\uE7BA", T("LegacyError"), color: "StatusAmber");
+        }
+    }
+
+    private void RenderSetup()
+    {
+        var drive = model.Profile;
+        var account = model.Google.Account;
+        LinkedSection.Visibility = Show(drive != null);
+        GoogleCard.Visibility = Show(drive?.Demo != true);
+        SetupSection.Visibility = Show(drive == null);
+        if (drive != null)
+        {
+            LinkedTitle.Text = drive.Demo ? T("Demo") : drive.Label;
+            LinkedPath.Text = drive.Root;
+            LinkedNote.Text = drive.Demo ? T("LinkedLab") : drive.Label + "  ·  " + account?.Address;
+            PeerButton.Content = T(drive.Demo ? "OpenLab" : "OpenCloud");
+        }
+        AccountTitle.Text = account == null ? "Google Drive" : account.Address;
+        AccountDetail.Text = account == null ? T(model.Google.Configured ? "ClientReady" : "ClientMissing")
+            : T(account.Writable ? "WriteGranted" : "ReadGranted");
+        LogoutButton.Visibility = Show(account != null && drive == null);
+        ClientButton.Visibility = Show(account == null);
+        GoogleButton.Visibility = Show(drive == null && account?.Writable != true);
+        LoginChoices.Visibility = Show(model.Google.Configured && model.Session == null);
+        AuthorizeButton.Content = T(account?.Writable == true ? "Reauthorize" : "SignInWrite");
+        PermissionNote.Visibility = Show(model.Google.Configured && drive == null);
+        InspectButton.IsEnabled = operation == null && account != null && !string.IsNullOrWhiteSpace(CloudBox.Text)
+            && !string.IsNullOrWhiteSpace(PathBox.Text);
+    }
+
+    private void RenderPlan(Review data)
+    {
+        var plan = data.Plan;
+        PreviewCard.Visibility = Visibility.Visible;
+        PreviewTitle.Text = T("Preview", data.Profile.Label);
+        PreviewStats.Text = T("PlanCounts", plan.Count(IntakeKind.Match), plan.Count(IntakeKind.Online),
+            plan.Count(IntakeKind.Upload), Bytes(plan.UploadBytes), plan.Count(IntakeKind.Skip));
+        int issues = plan.Count(IntakeKind.Blocked) + plan.Count(IntakeKind.Conflict);
+        var remaining = data.Capacity?.Remaining;
+        var warnings = new List<string>();
+        if (issues > 0) warnings.Add(T("PlanProblem", issues));
+        if (remaining < plan.UploadBytes) warnings.Add(T("QuotaTooSmall"));
+        if (plan.ReadOnly || model.Google.Account?.Writable != true) warnings.Add(T("NeedWrite"));
+        var message = string.Join("\n", warnings);
+        PreviewProblems.Text = message;
+        PreviewProblems.Visibility = Show(message != "");
+        AttachButton.IsEnabled = message == "";
+    }
+
+    private async Task<bool> ConfirmAsync(string title, string text, string? action = null, IEnumerable<string>? items = null)
+    {
+        if (dialogOpen || closing) return false;
+        dialogOpen = true;
+        try
+        {
+            var stack = new StackPanel { Spacing = 12 };
+            stack.Children.Add(new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
+            if (items != null)
+            {
+                var list = new ListView { ItemsSource = items.ToArray(), SelectionMode = ListViewSelectionMode.None,
+                    Height = Math.Clamp(Shell.ActualHeight - 370, 120, 320), MaxWidth = 475 };
+                ScrollViewer.SetHorizontalScrollMode(list, ScrollMode.Enabled);
+                ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Auto);
+                stack.Children.Add(list);
+            }
+            var dialog = new ContentDialog
+            {
+                XamlRoot = Shell.XamlRoot, RequestedTheme = Shell.ActualTheme,
+                Title = title, Content = stack, PrimaryButtonText = action ?? "",
+                CloseButtonText = T(action == null ? "Close" : "Cancel"), DefaultButton = ContentDialogButton.Close
+            };
+            return await dialog.ShowAsync() == ContentDialogResult.Primary;
+        }
+        finally { dialogOpen = false; }
+    }
+
+    private async Task ApproveAsync(PendingDeletion item)
+    {
+        if (operation != null || model.Session is not { } live) return;
+        RemovalReview? removal = null;
+        await RunAsync("ReviewingRemoval", async ct =>
+        {
+            removal = await Task.Run(() => live.Policy.ReviewAsync(item, ct), ct);
+        }, cancelable: true);
+        if (removal == null || live != model.Session || closing) return;
+        if (!await ConfirmAsync(T(item.OnServer ? "RemoteDelete" : "LocalDelete", removal.Paths.Count), T("DeletionWarning"),
+                T("Approve"), removal.Paths)) return;
+        if (live != model.Session || !live.Policy.Approve(removal)) { Report(new DriveException("ReviewExpired")); return; }
+        await SyncAsync();
+    }
+}

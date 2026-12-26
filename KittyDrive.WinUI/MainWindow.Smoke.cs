@@ -1,58 +1,304 @@
 #if DEBUG
 using System.Globalization;
-using OpenCfDrive.Core.Control;
+using System.Runtime.InteropServices.WindowsRuntime;
+using KittyDrive.Sync.Host;
+using KittyDrive.Sync.Safety;
+using KittyDrive.WinUI.Desktop;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Automation.Provider;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Graphics.Imaging;
+using static KittyDrive.WinUI.Words;
 
 namespace KittyDrive.WinUI;
 
 public sealed partial class MainWindow
 {
-    internal async void CheckLanguages()
+    private void TraceTest(string line) => File.AppendAllText(Path.Combine(model.Home, "test.log"), line + Environment.NewLine);
+
+    internal async void CheckWindow()
     {
+        static void Check(bool value, string label)
+        {
+            if (!value) throw new InvalidOperationException(label);
+        }
         try
         {
-            var systemTitle = Heading.Text;
-            var chinese = Texts.GetResourceSet(CultureInfo.GetCultureInfo("zh-Hans"), true, false)!;
+            for (int i = 0; i < 100 && (!loaded || Shell.ActualWidth == 0); i++) await Task.Delay(100);
+            await Task.Delay(500);
+            TraceTest("Loaded " + Shell.ActualWidth + "x" + Shell.ActualHeight + " system animations=" + motion.Allowed);
             var neutral = Texts.GetResourceSet(CultureInfo.InvariantCulture, true, false)!;
+            var zh = Texts.GetResourceSet(CultureInfo.GetCultureInfo("zh-Hans"), true, false)!;
             foreach (System.Collections.DictionaryEntry entry in neutral)
-                if (string.IsNullOrWhiteSpace(chinese.GetString((string)entry.Key)))
-                    throw new InvalidOperationException((string)entry.Key);
-            foreach (var (index, title, empty) in new[] {
-                (1, "网盘状态", "尚未配置网盘"), (2, "Drive status", "No drive configured") })
             {
-                Languages.SelectedIndex = index;
-                if (Heading.Text != title || StateLabel.Text != empty)
-                    throw new InvalidOperationException("Window language did not change");
-                foreach (var key in Enum.GetNames<ServiceState>())
-                    if (T(key) == key && index == 1) throw new InvalidOperationException(key);
-                _ = string.Format(culture, T("Counts"), 1234, 2);
+                var other = zh.GetString((string)entry.Key);
+                Check(!string.IsNullOrWhiteSpace(other), "Missing " + entry.Key);
+                Check(System.Text.CompositeFormat.Parse((string)entry.Value!).MinimumArgumentCount ==
+                      System.Text.CompositeFormat.Parse(other!).MinimumArgumentCount, "Parameters " + entry.Key);
             }
+            Check(Texts.GetString("Settings", CultureInfo.GetCultureInfo("fr-FR")) == "Settings", "Fallback");
+            Languages.SelectedIndex = 1;
+            Themes.SelectedIndex = 1;
+            Navigation.IsPaneOpen = true;
+            Check(TitleText.Text == "概览" && (string)HomeTab.Content == "概览", "Overview zh");
+            await CaptureAsync("welcome");
+            Navigation.SelectedItem = DriveTab;
+            await CaptureAsync("connection");
+            Check(ReviewAll.IsChecked == true && LoginChoices.Visibility == Visibility.Collapsed, "Safe defaults");
+            model.Google.ImportDesktop("""{"installed":{"client_id":"sample.apps.googleusercontent.com","client_secret":"test-only"}}""");
+            InvalidatePreview();
+            Check(LoginChoices.Visibility == Visibility.Visible && !InspectButton.IsEnabled, "Configured, not signed in");
+            await CaptureAsync("client-ready");
+            Navigation.SelectedItem = SettingsTab;
+            await CaptureAsync("settings");
+            Languages.SelectedIndex = 2;
+            Themes.SelectedIndex = 2;
+            Check(TitleText.Text == "Settings" && (string)SafetyTab.Content == "Sync protection", "en-US");
+            await CaptureAsync("settings-dark");
+            Animations.IsOn = false;
+            int count = motion.Started;
+            Navigation.SelectedItem = HomeTab;
+            Navigation.SelectedItem = ActivityTab;
+            Check(count == motion.Started, "Reduced motion");
+            Animations.IsOn = true;
+            Navigation.SelectedItem = SafetyTab;
+            if (motion.Allowed) Check(motion.Started > count, "Motion enabled");
             Languages.SelectedIndex = 0;
-            if (Heading.Text != systemTitle || culture.Name != CultureInfo.CurrentUICulture.Name)
-                throw new InvalidOperationException("System language was not restored");
-            if (Texts.GetString("Heading", CultureInfo.GetCultureInfo("fr-FR")) != "Drive status")
-                throw new InvalidOperationException("Missing English fallback");
-            // A made-up pipe name tests the real status client without starting a service.
-            var fake = new OpenCfDrive.Core.Configuration.DriveSettings
+            Check(Culture.Name == CultureInfo.CurrentUICulture.Name, "Follow system");
+            Languages.SelectedIndex = 1;
+            Themes.SelectedIndex = 1;
+            Navigation.SelectedItem = HomeTab;
+            TraceTest("Strings, themes, motion and navigation OK");
+            var persisted = new Workspace(model.Home);
+            Check(persisted.Settings.Language == "zh-Hans" && persisted.Settings.Theme == "light", "Persisted");
+            await persisted.DisposeAsync();
+            if (Environment.GetCommandLineArgs().Contains("--check-tray"))
             {
-                SyncRoot = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")),
-                Remote = "local-test:"
+                var clicked = new TaskCompletionSource<TrayAction>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var trayTest = new TrayIcon(handle, value => clicked.TrySetResult(value));
+                TraceTest(trayTest.Active ? "Tray registration OK" : "Tray failed " + trayTest.Diagnostic);
+                trayTest.Update("test", "1 GB", true, true, false);
+                TraceTest("Tray update active=" + trayTest.Active);
+                Check(trayTest.CheckMenuForTest(false), "Native tray menu when connected");
+                trayTest.Update("test", "1 GB", true, false, false);
+                Check(trayTest.CheckMenuForTest(true), "Native tray menu when paused");
+                Check(trayTest.PostClickForTest() &&
+                    await clicked.Task.WaitAsync(TimeSpan.FromSeconds(5)) == TrayAction.Show, "Native tray callback");
+                TraceTest("Native HMENU captions, states and notification HWND callback OK");
+            }
+            await StartLabAsync();
+            Check(model.Session != null && model.Profile!.Demo && DrivePolicy.Registered(model.Profile.Root), "Lab start");
+            string root = model.Profile!.Root;
+            var info = new System.Diagnostics.ProcessStartInfo("powershell.exe")
+            {
+                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = root
             };
-            updating = true;
-            entries = [OpenCfDrive.Core.Configuration.DriveSettingsFile.Resolve(fake, _ => null)];
-            Drives.ItemsSource = new[] { "Test" };
-            Drives.SelectedIndex = 0;
-            updating = false;
-            await QueryAsync();
-            if (state != "Stopped" || Detail.Text != fake.SyncRoot)
-                throw new InvalidOperationException("Missing service not detected");
+            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference='Stop'; $files=Get-ChildItem -File; $sample=$files | Where-Object Extension -eq '.bin' | Select-Object -First 1; [void][IO.File]::ReadAllBytes($sample.FullName)" })
+                info.ArgumentList.Add(arg);
+            using var outside = System.Diagnostics.Process.Start(info)!;
+            await outside.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20));
+            Check(outside.ExitCode == 0, "Hydration");
+            await SyncAsync();
+            await Task.Delay(650);
+            await SampleAsync(true);
+            Check(model.Session != null && model.Session.Engine.BytesFetched >= 4194304, "Read 4 MiB");
+            Check(quota != null && SpaceBar.Value > 0, "Quota");
+            Check(explorer.Registered, "COM registration");
+            var statusSource = explorer.ActivateForTest(DrivePolicy.ShellId(root));
+            var summary = statusSource.GetStatusUI();
+            Check(summary.QuotaUI.QuotaTotalInBytes == (ulong)quota!.Total!.Value &&
+                summary.QuotaUI.QuotaUsedInBytes == (ulong)quota.Used, "Explorer quota");
+            Check(summary.ProviderPrimaryCommand.Label == T("Show"), "Explorer command");
+            int changes = 0;
+            statusSource.StatusUIChanged += (_, _) => changes++;
+            TraceTest("COM status source activation and quota OK");
+            if (Environment.GetCommandLineArgs().Contains("--motion-preview")) await RecordPreviewAsync();
+            await CaptureAsync("drive");
+            Navigation.SelectedItem = ActivityTab;
+            await CaptureAsync("activity");
+            Navigation.SelectedItem = SafetyTab;
+            await CaptureAsync("protection");
+            await CheckReviewInWindowAsync();
+            Navigation.SelectedItem = DriveTab;
+            await CaptureAsync("drive-info");
+            Navigation.SelectedItem = HomeTab;
+            Themes.SelectedIndex = 2;
+            await CaptureAsync("drive-dark");
+            await ToggleAsync();
+            Check(model.Session == null && model.Profile!.Paused && DrivePolicy.Registered(root), "Pause");
+            Check(changes > 0 && statusSource.GetStatusUI().ProviderState == Windows.Storage.Provider.StorageProviderState.Paused,
+                "Status change on pause");
+            await CaptureAsync("pause");
+            await ToggleAsync();
+            Check(model.Session != null && !model.Profile!.Paused, "Resume");
+            Languages.SelectedIndex = 2;
+            await CaptureAsync("en");
+            AppWindow.Resize(new Windows.Graphics.SizeInt32((int)(710 * GetDpiForWindow(handle) / 96),
+                (int)(615 * GetDpiForWindow(handle) / 96)));
+            Navigation.IsPaneOpen = false;
+            await CaptureAsync("compact");
+            TraceTest($"Lab, 4MiB hydration, quota, pause and resume OK. Storyboards started={motion.Started}");
+            Check(!File.Exists(Path.Combine(model.Home, "action-failure.txt")), "No UI errors");
             Environment.ExitCode = 0;
         }
-        catch (Exception ex)
+        catch (Exception e)
         {
-            System.Diagnostics.Debug.WriteLine(ex);
+            TraceTest(e.ToString());
             Environment.ExitCode = 2;
         }
-        Close();
+        finally
+        {
+            try
+            {
+                await Task.Run(async () => await model.DisposeAsync());
+                if (model.Profile is { Demo: true } demo && Intake.Under(demo.Root, model.Home))
+                {
+                    DrivePolicy.Unregister(demo.Root);
+                    Check(!DrivePolicy.Registered(demo.Root), "Cleanup");
+                }
+                TraceTest("Test registration removed");
+            }
+            catch (Exception ex) { TraceTest(ex.ToString()); Environment.ExitCode = 4; }
+            Close();
+        }
+    }
+
+    private static IEnumerable<DependencyObject> Descendants(DependencyObject root)
+    {
+        yield return root;
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); ++i)
+            foreach (var item in Descendants(VisualTreeHelper.GetChild(root, i))) yield return item;
+    }
+
+    // Use the WinUI automation providers in this hidden test window. Never touch a real account.
+    private async Task CheckReviewInWindowAsync()
+    {
+        if (model.Profile is not { Demo: true } demo || model.LabCloud == null ||
+            !Intake.Under(model.LabCloud, model.Home) || !Intake.Under(demo.Root, model.Home))
+            throw new InvalidOperationException("Expected an isolated playground");
+        const string name = "从这里开始.txt";
+        string local = Path.Combine(demo.Root, name);
+        File.Move(Path.Combine(model.LabCloud, name), Path.Combine(model.Home, name));
+        for (int i = 0; i < 8 && model.Session!.Policy.Waiting.Length == 0; i++)
+        {
+            await SyncAsync();
+            await Task.Delay(240);
+        }
+        if (!File.Exists(local) || model.Session!.Policy.Waiting.Single().OnServer)
+            throw new InvalidOperationException("Expected a pending local removal");
+        await CaptureAsync("review");
+        static void Invoke(Button button)
+        {
+            var peer = new ButtonAutomationPeer(button);
+            ((IInvokeProvider)peer.GetPattern(PatternInterface.Invoke)).Invoke();
+        }
+        foreach (bool accept in new[] { false, true })
+        {
+            var review = Descendants(PendingRows).OfType<Button>().Single(b => (string)b.Content == T("Review"));
+            Invoke(review);
+            Button? choice = null;
+            for (int i = 0; i < 60 && choice == null; i++)
+            {
+                await Task.Delay(80);
+                choice = VisualTreeHelper.GetOpenPopupsForXamlRoot(Shell.XamlRoot)
+                    .Where(p => p.Child != null).SelectMany(p => Descendants(p.Child))
+                    .OfType<Button>().FirstOrDefault(b => b.Content as string == T(accept ? "Approve" : "Cancel"));
+            }
+            if (choice == null) throw new InvalidOperationException("Confirmation not available");
+            await Task.Delay(330);
+            Invoke(choice);
+            for (int i = 0; i < 100 && (dialogOpen || operation != null); ++i) await Task.Delay(80);
+            if (accept)
+            {
+                for (int i = 0; i < 5 && File.Exists(local); ++i) { await Task.Delay(300); await SyncAsync(); }
+            }
+            if (File.Exists(local) == accept) throw new InvalidOperationException("Deletion choice not applied");
+        }
+        TraceTest("WinUI review dialog: cancel preserves file, approve removes only test placeholder");
+    }
+
+    private async Task CaptureAsync(string name, bool frame = false)
+    {
+        Shell.Background = new SolidColorBrush(Shell.ActualTheme == ElementTheme.Dark
+            ? Windows.UI.Color.FromArgb(255, 28, 30, 35) : Windows.UI.Color.FromArgb(255, 238, 242, 248));
+        if (!frame) await Task.Delay(750);
+        var bitmap = new RenderTargetBitmap();
+        await bitmap.RenderAsync(Shell, (int)Shell.ActualWidth, (int)Shell.ActualHeight);
+        var pixels = (await bitmap.GetPixelsAsync()).ToArray();
+        string path = Path.Combine(model.Home, name + ".png");
+        await using var output = File.Create(path);
+        using var data = output.AsRandomAccessStream();
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, data);
+        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, (uint)bitmap.PixelWidth, (uint)bitmap.PixelHeight, 96, 96, pixels);
+        await encoder.FlushAsync();
+        if (!frame) TraceTest(name + " " + TitleText.Text + " " + StatusTitle.Text);
+    }
+
+    // Render the actual WinUI storyboards on a fixed test clock so that slow
+    // screenshot encoding does not change their timing in the preview clip.
+    private async Task RecordPreviewAsync()
+    {
+        if (!motion.Runs) { TraceTest("System animation effects disabled"); return; }
+        var directory = Directory.CreateDirectory(Path.Combine(model.Home, "motion")).FullName;
+        int frame = 0;
+        var lines = new List<string> { "ffconcat version 1.0" };
+        async Task Frames(int count, int hold)
+        {
+            await Task.Delay(120);
+            for (int index = 0; index < count; ++index)
+            {
+                motion.Seek(index * 40);
+                Shell.UpdateLayout();
+                await Task.Delay(25);
+                string file = "frame-" + (++frame).ToString("D4", CultureInfo.InvariantCulture);
+                await CaptureAsync(Path.Combine("motion", file), frame: true);
+                lines.Add("file '" + file + ".png'");
+                var duration = (40 + (index + 1 == count ? hold : 0)) / 1000.0;
+                lines.Add("duration " + duration.ToString("F3", CultureInfo.InvariantCulture));
+            }
+            motion.Reset();
+        }
+        try
+        {
+            motion.Reset();
+            motion.ProbeHost = Shell;
+            motion.Sampling = true;
+            TraceTest("Starting native motion preview");
+            motion.Enter(Hero);
+            motion.Pop(Kitty);
+            motion.Meter(SpaceBar, quota!.Ratio!.Value * 100, true);
+            await Frames(15, 1050);
+            await RunAsync("Checking", async ct =>
+            {
+                await Task.Run(model.Session!.Engine.SyncNowAsync, ct);
+                await SampleAsync(true);
+                await Frames(40, 0);
+            });
+            await Frames(11, 600);
+            Navigation.SelectedItem = ActivityTab;
+            await Frames(9, 680);
+            Navigation.SelectedItem = SettingsTab;
+            await Frames(9, 760);
+            Themes.SelectedIndex = 2;
+            await Frames(2, 580);
+            Navigation.SelectedItem = HomeTab;
+            await Frames(15, 950);
+            lines.Add(lines[^2]);
+            await File.WriteAllLinesAsync(Path.Combine(directory, "frames.ffconcat"), lines, new System.Text.UTF8Encoding(false));
+            TraceTest("Recorded " + frame + " WinUI motion frames");
+        }
+        finally
+        {
+            motion.Sampling = false;
+            motion.Reset();
+            motion.ProbeHost = null;
+            Themes.SelectedIndex = 1;
+            Navigation.SelectedItem = HomeTab;
+        }
     }
 }
 #endif

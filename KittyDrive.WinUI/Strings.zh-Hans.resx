@@ -1,60 +1,217 @@
-<?xml version='1.0' encoding='utf-8'?>
+<?xml version="1.0" encoding="utf-8"?>
 <root>
-  <resheader name="resmimetype">
-    <value>text/microsoft-resx</value>
-  </resheader>
-  <resheader name="version">
-    <value>2.0</value>
-  </resheader>
-  <data name="Heading">
-    <value>网盘状态</value>
-  </data>
-  <data name="System">
-    <value>跟随系统</value>
-  </data>
-  <data name="Language">
-    <value>显示语言</value>
-  </data>
-  <data name="Drive">
-    <value>选择网盘</value>
-  </data>
-  <data name="Refresh">
-    <value>刷新状态</value>
-  </data>
-  <data name="Note">
-    <value>此页面仅查看状态。刷新不会启动同步或更改文件。</value>
-  </data>
-  <data name="Empty">
-    <value>尚未配置网盘</value>
-  </data>
-  <data name="Setup">
-    <value>请先在原桌面客户端中配置网盘，再回到这里刷新。</value>
-  </data>
-  <data name="Stopped">
-    <value>同步服务未运行</value>
-  </data>
-  <data name="Loading">
-    <value>正在查询服务…</value>
-  </data>
-  <data name="Error">
-    <value>无法读取网盘配置或服务状态。</value>
-  </data>
-  <data name="Starting">
-    <value>正在启动</value>
-  </data>
-  <data name="Syncing">
-    <value>已连接</value>
-  </data>
-  <data name="Offline">
-    <value>离线</value>
-  </data>
-  <data name="Unavailable">
-    <value>云文件服务不可用</value>
-  </data>
-  <data name="Failed">
-    <value>启动失败</value>
-  </data>
-  <data name="Counts">
-    <value>已跟踪 {0:N0} 项   ·   累计报告 {1:N0} 个问题</value>
-  </data>
+  <resheader name="resmimetype"><value>text/microsoft-resx</value></resheader>
+  <resheader name="version"><value>2.0</value></resheader>
+  <data name="Overview" xml:space="preserve"><value>概览</value></data>
+  <data name="Activity" xml:space="preserve"><value>活动</value></data>
+  <data name="Safety" xml:space="preserve"><value>同步保护</value></data>
+  <data name="Connection" xml:space="preserve"><value>连接</value></data>
+  <data name="Settings" xml:space="preserve"><value>设置</value></data>
+  <data name="ConnectGoogle" xml:space="preserve"><value>连接 Google Drive</value></data>
+  <data name="TryDemo" xml:space="preserve"><value>体验本机同步</value></data>
+  <data name="TryDemoTitle" xml:space="preserve"><value>打开本机体验盘？</value></data>
+  <data name="DemoDescription" xml:space="preserve"><value>Kitty Drive 会新建两个本地文件夹。一个作为云盘出现在资源管理器中，另一个模拟 Google Drive。无需登录，也不会上传到网络。</value></data>
+  <data name="DemoOpen" xml:space="preserve"><value>打开体验盘</value></data>
+  <data name="OnDemand" xml:space="preserve"><value>文件按需下载</value></data>
+  <data name="Welcome" xml:space="preserve"><value>在资源管理器中使用 Google Drive</value></data>
+  <data name="WelcomeText" xml:space="preserve"><value>保留熟悉的文件夹路径。打开文件时自动下载，不再需要时，右键即可释放本地空间。</value></data>
+  <data name="InExplorer" xml:space="preserve"><value>资源管理器中的文件状态</value></data>
+  <data name="OnlineOnly" xml:space="preserve"><value>仅联机</value></data>
+  <data name="OnlineHelp" xml:space="preserve"><value>文件只在云端保存内容，几乎不占本地空间。联网打开时自动下载。</value></data>
+  <data name="Local" xml:space="preserve"><value>在此设备上可用</value></data>
+  <data name="LocalHelp" xml:space="preserve"><value>可离线打开。右键选择“释放空间”，云端原件仍会保留。</value></data>
+  <data name="Pinned" xml:space="preserve"><value>始终保留在此设备上</value></data>
+  <data name="PinHelp" xml:space="preserve"><value>外出前，在资源管理器中右键选择此项，提前下载文件或整个文件夹。</value></data>
+  <data name="OpenFolder" xml:space="preserve"><value>打开文件夹</value></data>
+  <data name="SyncNow" xml:space="preserve"><value>立即同步</value></data>
+  <data name="Pause" xml:space="preserve"><value>暂停</value></data>
+  <data name="Resume" xml:space="preserve"><value>继续同步</value></data>
+  <data name="Paused" xml:space="preserve"><value>已暂停同步</value></data>
+  <data name="Offline" xml:space="preserve"><value>等待网络连接</value></data>
+  <data name="OfflineHelp" xml:space="preserve"><value>网络恢复后自动重试，已下载的文件仍可离线打开。</value></data>
+  <data name="PausedHelp" xml:space="preserve"><value>已下载的文件仍可打开。继续同步后可打开仅联机文件。</value></data>
+  <data name="Syncing" xml:space="preserve"><value>正在同步文件</value></data>
+  <data name="Ready" xml:space="preserve"><value>同步已完成</value></data>
+  <data name="Checking" xml:space="preserve"><value>正在检查更改</value></data>
+  <data name="Starting" xml:space="preserve"><value>正在连接云盘</value></data>
+  <data name="ReviewNeeded" xml:space="preserve"><value>有更改待确认</value></data>
+  <data name="NeedsHelp" xml:space="preserve"><value>部分文件需要处理</value></data>
+  <data name="Demo" xml:space="preserve"><value>本机体验盘</value></data>
+  <data name="DriveDetails" xml:space="preserve"><value>{0}   ·   已跟踪 {1:N0} 项</value></data>
+  <data name="Checked" xml:space="preserve"><value>上次检查 {0:t}</value></data>
+  <data name="GoogleQuota" xml:space="preserve"><value>Google 账号存储空间</value></data>
+  <data name="LabQuota" xml:space="preserve"><value>体验盘所在磁盘</value></data>
+  <data name="ReloadSpace" xml:space="preserve"><value>刷新容量</value></data>
+  <data name="Used" xml:space="preserve"><value>已用 {0} / {1}  ·  {2:P1}</value></data>
+  <data name="Left" xml:space="preserve"><value>剩余 {0}</value></data>
+  <data name="UsedOnly" xml:space="preserve"><value>已用 {0}</value></data>
+  <data name="Unavailable" xml:space="preserve"><value>暂时无法获取容量</value></data>
+  <data name="NoLimit" xml:space="preserve"><value>未报告上限</value></data>
+  <data name="Recent" xml:space="preserve"><value>最近活动</value></data>
+  <data name="SeeAll" xml:space="preserve"><value>查看全部</value></data>
+  <data name="NoActivity" xml:space="preserve"><value>暂无传输记录</value></data>
+  <data name="NoActivityText" xml:space="preserve"><value>打开或修改文件后，传输记录会出现在这里。</value></data>
+  <data name="Active" xml:space="preserve"><value>正在传输 {0:N0} 项</value></data>
+  <data name="Speeds" xml:space="preserve"><value>上传 {0}/秒   ·   下载 {1}/秒</value></data>
+  <data name="Uploaded" xml:space="preserve"><value>已上传</value></data>
+  <data name="Downloaded" xml:space="preserve"><value>已下载</value></data>
+  <data name="Uploading" xml:space="preserve"><value>正在上传</value></data>
+  <data name="Downloading" xml:space="preserve"><value>正在下载</value></data>
+  <data name="Failed" xml:space="preserve"><value>传输失败</value></data>
+  <data name="PendingItem" xml:space="preserve"><value>等待重试</value></data>
+  <data name="History" xml:space="preserve"><value>本次运行的传输记录</value></data>
+  <data name="SafetyIntro" xml:space="preserve"><value>确认前请查看文件名与删除方向。Google Drive 端的删除会移入回收站。</value></data>
+  <data name="Waiting" xml:space="preserve"><value>待确认的删除</value></data>
+  <data name="Attention" xml:space="preserve"><value>冲突与错误</value></data>
+  <data name="Ignored" xml:space="preserve"><value>排除路径</value></data>
+  <data name="NothingPending" xml:space="preserve"><value>没有待确认的删除</value></data>
+  <data name="NoIssues" xml:space="preserve"><value>暂未发现同步问题</value></data>
+  <data name="Conflict" xml:space="preserve"><value>已保留冲突副本</value></data>
+  <data name="LocalDelete" xml:space="preserve"><value>从本机移除 {0:N0} 项</value></data>
+  <data name="RemoteDelete" xml:space="preserve"><value>将云端的 {0:N0} 项移入回收站</value></data>
+  <data name="Review" xml:space="preserve"><value>查看</value></data>
+  <data name="Approve" xml:space="preserve"><value>仅允许这一次</value></data>
+  <data name="DeletionWarning" xml:space="preserve"><value>文件夹内的所有内容也会受到影响。清单发生变化时需要重新确认。</value></data>
+  <data name="Rules" xml:space="preserve"><value>Google Drive 临时目录和 Cryptomator 保险库标识受保护。连接前请排除整个保险库目录。</value></data>
+  <data name="DeleteStrict" xml:space="preserve"><value>每批删除都需要确认，包括文件夹。</value></data>
+  <data name="DeleteThreshold" xml:space="preserve"><value>删除文件夹或一分钟内累计删除达到 5 项时需确认。</value></data>
+  <data name="StartFirst" xml:space="preserve"><value>请先连接 Google Drive，或打开本机体验盘。</value></data>
+  <data name="ImportClient" xml:space="preserve"><value>导入客户端 JSON</value></data>
+  <data name="ClientMissing" xml:space="preserve"><value>请先导入 Google 桌面应用的 OAuth 客户端 JSON。</value></data>
+  <data name="ClientReady" xml:space="preserve"><value>桌面客户端已配置，请选择登录方式。</value></data>
+  <data name="Logout" xml:space="preserve"><value>退出登录</value></data>
+  <data name="SignInRead" xml:space="preserve"><value>登录并只读预检</value></data>
+  <data name="SignInWrite" xml:space="preserve"><value>授权双向同步</value></data>
+  <data name="Reauthorize" xml:space="preserve"><value>重新授权</value></data>
+  <data name="ReadGranted" xml:space="preserve"><value>只读预检权限</value></data>
+  <data name="WriteGranted" xml:space="preserve"><value>已授权双向读写</value></data>
+  <data name="AccessNote" xml:space="preserve"><value>Google 按账号授予访问权限。Kitty Drive 只同步你确认的文件夹。预检不会改动文件。</value></data>
+  <data name="SelectFolders" xml:space="preserve"><value>选择要同步的文件夹</value></data>
+  <data name="CloudFolder" xml:space="preserve"><value>Google Drive 文件夹链接或 ID</value></data>
+  <data name="CloudHint" xml:space="preserve"><value>粘贴 drive.google.com 中的文件夹链接</value></data>
+  <data name="LocalFolder" xml:space="preserve"><value>本机 NTFS 文件夹</value></data>
+  <data name="Browse" xml:space="preserve"><value>浏览</value></data>
+  <data name="ExcludeNote" xml:space="preserve"><value>每行填写一条相对路径。排除文件夹后，不扫描或同步其中内容。</value></data>
+  <data name="AllDeletes" xml:space="preserve"><value>每批删除都要确认（推荐）</value></data>
+  <data name="RootWarning" xml:space="preserve"><value>请先在 Google Drive 桌面版中解除该文件夹的同步。仅暂停仍可能让两个客户端管理同一路径。</value></data>
+  <data name="Inspect" xml:space="preserve"><value>预检更改</value></data>
+  <data name="Inspecting" xml:space="preserve"><value>已检查 {0:N0} 项</value></data>
+  <data name="StartDrive" xml:space="preserve"><value>开始双向同步</value></data>
+  <data name="ViewPlan" xml:space="preserve"><value>查看清单</value></data>
+  <data name="Preview" xml:space="preserve"><value>预检结果 · {0}</value></data>
+  <data name="PlanCounts" xml:space="preserve"><value>内容一致 {0:N0} 项   ·   仅联机 {1:N0} 项   ·   待上传 {2:N0} 项（{3}）   ·   已排除 {4:N0} 项</value></data>
+  <data name="PlanProblem" xml:space="preserve"><value>还有 {0:N0} 项冲突或受保护的路径。请查看清单，处理后重新预检。</value></data>
+  <data name="QuotaTooSmall" xml:space="preserve"><value>云端剩余容量不足，暂时无法上传这些文件。</value></data>
+  <data name="NeedWrite" xml:space="preserve"><value>如需开始同步，请授权双向读写并重新预检。</value></data>
+  <data name="ConfirmDrive" xml:space="preserve"><value>开始同步这两个文件夹？</value></data>
+  <data name="ConfirmMessage" xml:space="preserve"><value>{0}&#xA;↕&#xA;{1}&#xA;&#xA;内容一致的文件留在本地，仅本地存在的文件会上传。云端独有的文件将在打开时下载。此后的更改会双向同步。</value></data>
+  <data name="Folder" xml:space="preserve"><value>对应目录</value></data>
+  <data name="Match" xml:space="preserve"><value>内容一致</value></data>
+  <data name="Online" xml:space="preserve"><value>仅联机</value></data>
+  <data name="Upload" xml:space="preserve"><value>待上传</value></data>
+  <data name="Skip" xml:space="preserve"><value>已排除</value></data>
+  <data name="Blocked" xml:space="preserve"><value>受保护或无写入权限</value></data>
+  <data name="LinkedLab" xml:space="preserve"><value>另一个本地目录模拟云端。可以打开它，检查两边的文件变化。</value></data>
+  <data name="OpenCloud" xml:space="preserve"><value>在网页中打开</value></data>
+  <data name="OpenLab" xml:space="preserve"><value>打开模拟云端</value></data>
+  <data name="Detach" xml:space="preserve"><value>解除关联</value></data>
+  <data name="DetachTitle" xml:space="preserve"><value>解除此文件夹的关联？</value></data>
+  <data name="DetachInfo" xml:space="preserve"><value>将停止同步并移除侧栏入口。云端原件保留，仅联机条目从本机消失，已下载的文件保留在本地。继续前请检查本地改动。</value></data>
+  <data name="Appearance" xml:space="preserve"><value>外观与语言</value></data>
+  <data name="Language" xml:space="preserve"><value>界面语言</value></data>
+  <data name="System" xml:space="preserve"><value>跟随系统</value></data>
+  <data name="Theme" xml:space="preserve"><value>应用主题</value></data>
+  <data name="Light" xml:space="preserve"><value>浅色</value></data>
+  <data name="Dark" xml:space="preserve"><value>深色</value></data>
+  <data name="Motion" xml:space="preserve"><value>界面动效</value></data>
+  <data name="MotionText" xml:space="preserve"><value>切换页面、同步状态变化和容量更新时显示过渡动画。</value></data>
+  <data name="MotionOff" xml:space="preserve"><value>系统动画已关闭，状态变化将直接显示。</value></data>
+  <data name="Windows" xml:space="preserve"><value>Windows 集成</value></data>
+  <data name="Startup" xml:space="preserve"><value>登录 Windows 时在托盘启动</value></data>
+  <data name="Tray" xml:space="preserve"><value>关闭窗口后在托盘运行</value></data>
+  <data name="TrayHelp" xml:space="preserve"><value>后台继续同步，仍可按需打开仅联机文件。</value></data>
+  <data name="About" xml:space="preserve"><value>关于</value></data>
+  <data name="Credits" xml:space="preserve"><value>原生 WinUI 3 客户端。基于 OpenCfDrive 开发，沿用 MIT 许可证。</value></data>
+  <data name="Show" xml:space="preserve"><value>打开 Kitty Drive</value></data>
+  <data name="Quit" xml:space="preserve"><value>退出 Kitty Drive</value></data>
+  <data name="Cancel" xml:space="preserve"><value>取消</value></data>
+  <data name="Done" xml:space="preserve"><value>完成</value></data>
+  <data name="Close" xml:space="preserve"><value>关闭</value></data>
+  <data name="Ok" xml:space="preserve"><value>继续</value></data>
+  <data name="Saving" xml:space="preserve"><value>正在保存</value></data>
+  <data name="Working" xml:space="preserve"><value>正在处理…</value></data>
+  <data name="Stopped" xml:space="preserve"><value>已停止</value></data>
+  <data name="Browser" xml:space="preserve"><value>请在浏览器中完成授权</value></data>
+  <data name="PausedAction" xml:space="preserve"><value>正在暂停同步…</value></data>
+  <data name="Processing" xml:space="preserve"><value>正在核对文件夹…</value></data>
+  <data name="FailedAction" xml:space="preserve"><value>操作未完成</value></data>
+  <data name="Timeout" xml:space="preserve"><value>操作超时，请重试。</value></data>
+  <data name="Error" xml:space="preserve"><value>请检查文件夹权限与网络连接后重试。</value></data>
+  <data name="Legacy" xml:space="preserve"><value>旧版 OpenCfDrive 服务</value></data>
+  <data name="LegacyNote" xml:space="preserve"><value>这里只显示运行状态。原有网盘的配置仍由旧客户端管理。</value></data>
+  <data name="LegacyRefresh" xml:space="preserve"><value>刷新状态</value></data>
+  <data name="LegacyCounts" xml:space="preserve"><value>{0}  ·  已跟踪 {1:N0} 项  ·  累计 {2:N0} 个问题</value></data>
+  <data name="LegacyFailed" xml:space="preserve"><value>启动失败</value></data>
+  <data name="LegacyUnavailable" xml:space="preserve"><value>云文件服务不可用</value></data>
+  <data name="LegacyStarting" xml:space="preserve"><value>正在启动</value></data>
+  <data name="LegacySyncing" xml:space="preserve"><value>已连接</value></data>
+  <data name="LegacyStopped" xml:space="preserve"><value>服务已停止</value></data>
+  <data name="LegacyOffline" xml:space="preserve"><value>离线</value></data>
+  <data name="LegacyError" xml:space="preserve"><value>无法查询同步服务</value></data>
+  <data name="LegacyLoading" xml:space="preserve"><value>正在查询旧版网盘…</value></data>
+  <data name="TrayUnavailable" xml:space="preserve"><value>Windows 托盘暂时不可用。同步时请保留窗口或将其最小化。</value></data>
+  <data name="UnavailableClose" xml:space="preserve"><value>托盘暂不可用，要先最小化窗口吗？</value></data>
+  <data name="UnavailableDetail" xml:space="preserve"><value>最小化后会继续同步。选择退出则停止后台服务。</value></data>
+  <data name="Minimize" xml:space="preserve"><value>最小化</value></data>
+  <data name="TrayTryAgain" xml:space="preserve"><value>托盘暂不可用，正在自动重试。</value></data>
+  <data name="ShellWaiting" xml:space="preserve"><value>等待上传</value></data>
+  <data name="ShellBusy" xml:space="preserve"><value>其他程序正在使用</value></data>
+  <data name="ShellState" xml:space="preserve"><value>Kitty Drive 状态</value></data>
+  <data name="BadRoot" xml:space="preserve"><value>请选择独立的本地文件夹，避开其他同步盘和系统目录。</value></data>
+  <data name="NeedNtfs" xml:space="preserve"><value>请选择 NTFS 磁盘。</value></data>
+  <data name="ForeignRoot" xml:space="preserve"><value>此文件夹已由其他同步程序管理。</value></data>
+  <data name="BadExclusion" xml:space="preserve"><value>请每行填写一条相对路径，不要使用上级目录符号。</value></data>
+  <data name="FileBusy" xml:space="preserve"><value>文件正在使用或已变化。请关闭相关程序后重新预检。</value></data>
+  <data name="OldState" xml:space="preserve"><value>已有索引与当前云盘不匹配，已停止自动连接。</value></data>
+  <data name="RegistrationFailed" xml:space="preserve"><value>Windows 无法注册或连接此同步目录。</value></data>
+  <data name="ReviewAgain" xml:space="preserve"><value>文件或设置已经变化，请重新预检。</value></data>
+  <data name="BadPath" xml:space="preserve"><value>存在 Windows 不支持的文件名，或路径不安全。</value></data>
+  <data name="DuplicateName" xml:space="preserve"><value>有多个文件在 Windows 上被视为同名。请先在云端重命名。</value></data>
+  <data name="ReadOnly" xml:space="preserve"><value>当前授权仅支持读取。</value></data>
+  <data name="Protected" xml:space="preserve"><value>目录中有受保护内容。请排除整个目录。</value></data>
+  <data name="Credentials" xml:space="preserve"><value>请选择从 Google Cloud 下载的桌面应用客户端 JSON。</value></data>
+  <data name="DisconnectFirst" xml:space="preserve"><value>请先解除当前同步目录的关联，再更换账号。</value></data>
+  <data name="Consent" xml:space="preserve"><value>未获得所需的 Google 权限。</value></data>
+  <data name="WrongAccount" xml:space="preserve"><value>请使用与此文件夹原先关联的 Google 账号。</value></data>
+  <data name="SignIn" xml:space="preserve"><value>Google 授权不存在或已过期。请重新登录。</value></data>
+  <data name="Endpoint" xml:space="preserve"><value>无法验证服务地址，已停止请求。</value></data>
+  <data name="Permission" xml:space="preserve"><value>Google Drive 拒绝了操作，请检查账号和目录权限。</value></data>
+  <data name="RemoteMissing" xml:space="preserve"><value>找不到云端文件或目录，或已无权访问。</value></data>
+  <data name="Changed" xml:space="preserve"><value>云端内容发生了变化，请刷新后重试。</value></data>
+  <data name="Expired" xml:space="preserve"><value>服务会话已过期，请重试。</value></data>
+  <data name="Range" xml:space="preserve"><value>服务器返回的数据范围不符，已停止传输。</value></data>
+  <data name="RateLimit" xml:space="preserve"><value>Google 正在限制请求频率，请稍后重试。</value></data>
+  <data name="DriveRequest" xml:space="preserve"><value>Google Drive 返回了无法识别的响应。</value></data>
+  <data name="BadFolderId" xml:space="preserve"><value>请粘贴 Google Drive 文件夹链接或文件夹 ID。</value></data>
+  <data name="NotFolder" xml:space="preserve"><value>目标必须是可列出内容的文件夹。</value></data>
+  <data name="Incomplete" xml:space="preserve"><value>目录清单或传输不完整，不会据此推断删除。</value></data>
+  <data name="NativeDocument" xml:space="preserve"><value>存在 Google 原生文档或快捷方式。请将其排除，或选择其他目录。</value></data>
+  <data name="ChooseFolder" xml:space="preserve"><value>请选择具体的文件夹，避免关联整个账号。</value></data>
+  <data name="Pending" xml:space="preserve"><value>请等传输完成并处理待确认的更改后再操作。</value></data>
+  <data name="Interrupted" xml:space="preserve"><value>同步需要处理。请前往“连接”检查账号和授权。</value></data>
+  <data name="Older" xml:space="preserve"><value>当前显示前 {0} 项，共 {1:N0} 项。</value></data>
+  <data name="Dismiss" xml:space="preserve"><value>暂不处理</value></data>
+  <data name="ConflictPlan" xml:space="preserve"><value>内容冲突</value></data>
+  <data name="LabTrash" xml:space="preserve"><value>模拟回收站</value></data>
+  <data name="ShowFolder" xml:space="preserve"><value>打开所在位置</value></data>
+  <data name="NotConnected" xml:space="preserve"><value>暂未连接</value></data>
+  <data name="Setup" xml:space="preserve"><value>连接文件夹后即可开始同步。</value></data>
+  <data name="ViewChanges" xml:space="preserve"><value>处理更改</value></data>
+  <data name="ReadyNote" xml:space="preserve"><value>预检完成，请核对两端路径和清单后再继续。</value></data>
+  <data name="SettingsChanged" xml:space="preserve"><value>无法保存当前设置。</value></data>
+  <data name="RenewGrant" xml:space="preserve"><value>请先暂停同步，在“连接”中重新授权同一 Google 账号，再继续同步。</value></data>
+  <data name="SyncWarning" xml:space="preserve"><value>有同步操作失败，请检查网络和目录权限，再点击“立即同步”。</value></data>
+  <data name="OpenProtection" xml:space="preserve"><value>请在“同步保护”中查看待确认的更改和需要处理的文件。</value></data>
+  <data name="ReviewingRemoval" xml:space="preserve"><value>正在核对文件夹内容…</value></data>
+  <data name="ReviewExpired" xml:space="preserve"><value>待处理的更改已变化，请在“同步保护”中重新核对清单。</value></data>
 </root>

@@ -1,131 +1,302 @@
-using System.Globalization;
-using System.Resources;
+using KittyDrive.Sync;
+using KittyDrive.Sync.Host;
+using KittyDrive.Sync.Safety;
+using KittyDrive.WinUI.Desktop;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
-using OpenCfDrive.Core.Configuration;
 using OpenCfDrive.Core.Control;
+using Windows.Graphics;
+using static KittyDrive.WinUI.Words;
 
 namespace KittyDrive.WinUI;
 
 public sealed partial class MainWindow : Window
 {
-    private static readonly ResourceManager Texts = new("KittyDrive.WinUI.Strings", typeof(MainWindow).Assembly);
-    private static readonly string Preference = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KittyDrive", "language.txt");
-    private CultureInfo culture = CultureInfo.CurrentUICulture;
-    private EffectiveSettings[] entries = [];
-    private ServiceStatus? status;
-    private string state = "Loading";
-    private readonly bool preview;
-    private bool updating;
-    private int revision;
+    private readonly Workspace model;
+    private readonly bool test;
+    private readonly nint handle;
+    private readonly Motion motion = new();
+    private readonly DispatcherTimer poll = new() { Interval = TimeSpan.FromMilliseconds(950) };
+    private readonly CancellationTokenSource lifetime = new();
+    private readonly FrameworkElement[] pages;
+    private readonly NavigationViewItem[] tabs;
+    private readonly string[] headings = ["Overview", "Activity", "Safety", "Connection", "Settings"];
+    private readonly TrayIcon? tray;
+    private readonly ExplorerStatus explorer;
+    private CancellationTokenSource? operation;
+    private bool loaded;
+    private bool closing;
+    private bool canClose;
+    private bool updating = true;
+    private bool sampling;
+    private bool dialogOpen;
+    private int page;
+    private CloudCapacity? quota;
+    private Review? review;
+    private TransferList transfers = TransferList.Empty;
+    private DateTimeOffset nextQuota, nextCount;
+    private DateTimeOffset? lastSync;
+    private int tracked;
+    private string? lastRender;
+    private string? lastBadge;
+    private string? previousSafety;
+    private string? problem;
+    private string currentLabel = "";
+    private long lastBytes;
+    private DateTimeOffset previousPoll;
+    private double downloadSpeed;
 
-    public MainWindow(bool preview = false)
+    public MainWindow(Workspace model, bool test)
     {
-        this.preview = preview;
+        this.model = model;
+        model.Translate = key => T(key);
+        this.test = test;
         InitializeComponent();
-        AppWindow.Resize(new Windows.Graphics.SizeInt32(860, 650));
-        string? saved = null;
-        try { if (!preview && File.Exists(Preference)) saved = File.ReadAllText(Preference); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        updating = true;
-        Languages.SelectedIndex = saved switch { "zh-Hans" => 1, "en" => 2, _ => 0 };
-        updating = false;
-        Render();
-        Closed += (_, _) => revision++;
-        if (preview) { state = "Empty"; Render(); }
-        else _ = ReloadAsync();
-    }
-
-    private string T(string key) => Texts.GetString(key, culture) ?? key;
-
-    private void Render()
-    {
-        culture = Languages.SelectedIndex switch
+        explorer = new ExplorerStatus(() => DispatcherQueue.TryEnqueue(BringToFront));
+        try { explorer.Register(); }
+        catch (Exception) when (!test) { /* A portable copy can run without the package extension. */ }
+        handle = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        ExtendsContentIntoTitleBar = true;
+        SetTitleBar(TitleBar);
+        AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "Kitty.ico"));
+        var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
+        var scale = GetDpiForWindow(handle) / 96.0;
+        var width = Math.Min((int)(1060 * scale), area.Width);
+        var height = Math.Min((int)(784 * scale), area.Height);
+        AppWindow.MoveAndResize(new RectInt32(area.X + (area.Width - width) / 2, area.Y + (area.Height - height) / 2, width, height));
+        if (AppWindow.Presenter is OverlappedPresenter presenter)
         {
-            1 => CultureInfo.GetCultureInfo("zh-Hans"),
-            2 => CultureInfo.GetCultureInfo("en-US"),
-            _ => CultureInfo.CurrentUICulture
+            presenter.PreferredMinimumWidth = Math.Min((int)(685 * scale), area.Width);
+            presenter.PreferredMinimumHeight = Math.Min((int)(510 * scale), area.Height);
+        }
+        pages = [OverviewPage, ActivityPage, SafetyPage, ConnectionPage, SettingsPage];
+        tabs = [HomeTab, ActivityTab, SafetyTab, DriveTab, SettingsTab];
+        var options = model.Settings;
+        Navigation.SelectedItem = HomeTab;
+        Languages.SelectedIndex = options.Language switch { "zh-Hans" => 1, "en" => 2, _ => 0 };
+        Themes.SelectedIndex = options.Theme switch { "light" => 1, "dark" => 2, _ => 0 };
+        Animations.IsOn = options.Motion;
+        TrayToggle.IsOn = options.ToTray;
+        StartupToggle.IsOn = !test && Startup.Enabled();
+        if (!test) tray = new TrayIcon(handle, command => DispatcherQueue.TryEnqueue(() => TrayCommand(command)));
+        poll.Tick += async (_, _) =>
+        {
+            tray?.Check();
+            TrayHelp.Text = T(tray is { Active: false } ? "TrayUnavailable" : "TrayHelp");
+            if (!closing && tray is { Active: false } && !AppWindow.IsVisible) BringToFront();
+            await SampleAsync();
         };
-        Heading.Text = T("Heading");
-        SystemLanguage.Content = T("System");
-        AutomationProperties.SetName(Languages, T("Language"));
-        Drives.Header = T("Drive");
-        Drives.Visibility = entries.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
-        Refresh.Content = T("Refresh");
-        Note.Text = T("Note");
-        StateLabel.Text = T(state);
-        Detail.Text = state == "Empty" ? T("Setup") : Drives.SelectedIndex < 0 ? "" :
-            entries[Drives.SelectedIndex].SyncRoot.Value;
-        if (status != null)
-            Detail.Text += Environment.NewLine + string.Format(culture, T("Counts"), status.ItemsTracked, status.ProblemsReported);
+        AppWindow.Closing += Closing;
+        Closed += (_, _) => { motion.Reset(); tray?.Dispose(); explorer.Dispose(); lifetime.Cancel(); poll.Stop(); };
+        Shell.Loaded += (_, _) =>
+        {
+            if (loaded) return;
+            loaded = true;
+            motion.Enter(Hero);
+            motion.Pop(Kitty);
+        };
+        updating = false;
+        ApplySettings(false);
     }
 
-    private void LanguageChanged(object sender, SelectionChangedEventArgs args)
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(nint handle);
+
+    private async void SelfCheck()
     {
-        if (updating || Languages.SelectedIndex < 0) return;
-        Render();
-        if (preview) return;
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(Preference)!);
-            File.WriteAllText(Preference, Languages.SelectedIndex switch { 1 => "zh-Hans", 2 => "en", _ => "system" });
+            for (int i = 0; i < 100 && (!loaded || Shell.ActualWidth == 0); i++) await Task.Delay(100);
+            Languages.SelectedIndex = 1;
+            Navigation.SelectedItem = DriveTab;
+            bool valid = TitleText.Text == "连接" && (string)HomeTab.Content == "概览" && loaded;
+            Languages.SelectedIndex = 2;
+            Navigation.SelectedItem = SettingsTab;
+            valid &= TitleText.Text == "Settings" && (string)HomeTab.Content == "Overview";
+            valid &= File.Exists(Path.Combine(AppContext.BaseDirectory, "Assets", "Cloud.svg"));
+            await Task.Run(async () => await model.DisposeAsync());
+            Environment.ExitCode = valid ? 0 : 2;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        catch { Environment.ExitCode = 2; }
+        finally { Close(); }
     }
 
-    private async Task ReloadAsync()
+    internal void Begin(bool background)
     {
-        updating = true;
-        revision++;
-        try
+        if (test && Environment.GetCommandLineArgs().Contains("--self-check"))
         {
-            var previous = Drives.SelectedIndex < 0 ? null : entries[Drives.SelectedIndex].SyncRoot.Value;
-            entries = DriveSettingsFile.ResolveDrives(DriveSettingsFile.Load()).Where(d => d.HasRemote).ToArray();
-            Drives.ItemsSource = entries.Select(d => d.DisplayName).ToArray();
-            Drives.SelectedIndex = entries.Length == 0 ? -1 :
-                Math.Max(0, Array.FindIndex(entries, d => d.SyncRoot.Value == previous));
-        }
-        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
-        {
-            entries = [];
-            Drives.ItemsSource = null;
-            status = null;
-            state = "Error";
-            Render();
+            AppWindow.Move(new PointInt32(-13000, 100));
+            Activate();
+            DispatcherQueue.TryEnqueue(SelfCheck);
             return;
         }
-        finally { updating = false; }
-        await QueryAsync();
+#if DEBUG
+        if (test)
+        {
+            AppWindow.Move(new PointInt32(-13000, 100));
+            Activate();
+            DispatcherQueue.TryEnqueue(CheckWindow);
+            return;
+        }
+#endif
+        if (background && tray is { Active: true }) AppWindow.Hide();
+        else Activate();
+        poll.Start();
+        if (model.Profile is { Paused: false }) DispatcherQueue.TryEnqueue(async () => await ResumeAsync());
     }
 
-    private async Task QueryAsync()
+    internal void BringToFront()
     {
-        int request = ++revision;
-        status = null;
-        state = Drives.SelectedIndex < 0 ? "Empty" : "Loading";
+        if (closing) return;
+        if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
+            presenter.Restore();
+        AppWindow.Show();
+        Activate();
+        TrayIcon.SetForegroundWindow(handle);
         Render();
-        if (Drives.SelectedIndex < 0) return;
+    }
+
+    private void Closing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (canClose || test) return;
+        args.Cancel = true;
+        if (closing) return;
+        if (!model.Settings.ToTray) _ = QuitAsync();
+        else if (tray is { Active: true }) AppWindow.Hide();
+        else DispatcherQueue.TryEnqueue(OfferMinimize);
+    }
+
+    private async void OfferMinimize()
+    {
+        if (dialogOpen || closing) return;
+        dialogOpen = true;
         try
         {
-            var root = entries[Drives.SelectedIndex].SyncRoot.Value;
-            var result = await ServiceControl.GetStatusAsync(root, TimeSpan.FromSeconds(2));
-            if (request != revision) return;
-            status = result;
-            state = result?.State.ToString() ?? (ServiceControl.IsRunning(root) ? "Error" : "Stopped");
+            var dialog = new ContentDialog
+            {
+                XamlRoot = Shell.XamlRoot, RequestedTheme = Shell.ActualTheme, Title = T("UnavailableClose"),
+                Content = T("UnavailableDetail"), PrimaryButtonText = T("Minimize"),
+                SecondaryButtonText = T("Quit"), CloseButtonText = T("Cancel"), DefaultButton = ContentDialogButton.Primary
+            };
+            var action = await dialog.ShowAsync();
+            if (action == ContentDialogResult.Primary && AppWindow.Presenter is OverlappedPresenter presenter) presenter.Minimize();
+            else if (action == ContentDialogResult.Secondary) await QuitAsync();
         }
-        catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException or UnauthorizedAccessException)
-        {
-            if (request != revision) return;
-            state = "Error";
-        }
-        Render();
+        finally { dialogOpen = false; }
     }
 
-    private async void RefreshClicked(object sender, RoutedEventArgs args) => await ReloadAsync();
-    private async void DriveChanged(object sender, SelectionChangedEventArgs args)
+    private async Task QuitAsync()
     {
-        if (!updating) await QueryAsync();
+        if (closing) return;
+        closing = true;
+        lifetime.Cancel();
+        operation?.Cancel();
+        poll.Stop();
+        while (operation != null || sampling) await Task.Delay(40);
+        try { await Task.Run(async () => await model.DisposeAsync()); }
+        finally { tray?.Dispose(); canClose = true; Close(); }
+    }
+
+    private void TrayCommand(TrayAction action)
+    {
+        if (closing) return;
+        switch (action)
+        {
+            case TrayAction.Show: BringToFront(); break;
+            case TrayAction.Folder: OpenFolder(); break;
+            case TrayAction.Sync: _ = SyncAsync(); break;
+            case TrayAction.Pause: _ = ToggleAsync(); break;
+            case TrayAction.Settings: BringToFront(); Navigation.SelectedItem = SettingsTab; break;
+            case TrayAction.Exit: _ = QuitAsync(); break;
+        }
+    }
+
+    private void Navigate(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
+    {
+        if (updating || args.SelectedItem is not NavigationViewItem next) return;
+        int index = Array.IndexOf(tabs, next);
+        if (index < 0 || index == page) return;
+        var direction = index > page ? 1 : -1;
+        pages[page].Visibility = Visibility.Collapsed;
+        page = index;
+        pages[page].Visibility = Visibility.Visible;
+        Scroller.ChangeView(null, 0, null, true);
+        Render(force: true);
+        motion.Enter(pages[page], false, direction);
+        if (page == 3 && !test) _ = LoadLegacyAsync();
+        if (page == 0 && quota?.Ratio != null) motion.Meter(SpaceBar, quota.Ratio.Value * 100, true);
+    }
+
+    private void GoConnect(object sender, RoutedEventArgs e) => Navigation.SelectedItem = DriveTab;
+    private void GoActivity(object sender, RoutedEventArgs e) => Navigation.SelectedItem = ActivityTab;
+
+    private void SizeChangedPage(object sender, SizeChangedEventArgs e)
+    {
+        double width = e.NewSize.Width;
+        AdaptHero(width);
+    }
+
+    private void AdaptHero(double width)
+    {
+        ArtBox.Visibility = Show(width > (Chinese ? 605 : 710));
+        ArtBox.Width = width < 780 ? 165 : 215;
+        Hero.Padding = new Thickness(width < 610 ? 15 : 25, 20, width < 610 ? 15 : 25, 20);
+        SyncLabel.Visibility = Show(width > 580);
+    }
+
+    private static Visibility Show(bool visible) => visible ? Visibility.Visible : Visibility.Collapsed;
+
+    private void PreferenceChanged(object sender, RoutedEventArgs e)
+    {
+        if (!updating) ApplySettings(true);
+    }
+
+    private void ApplySettings(bool persist)
+    {
+        updating = true;
+        var language = Languages.SelectedIndex switch { 1 => "zh-Hans", 2 => "en", _ => "system" };
+        var theme = Themes.SelectedIndex switch { 1 => "light", 2 => "dark", _ => "system" };
+        Change(language);
+        Shell.Language = Chinese ? "zh-CN" : "en-US";
+        Shell.RequestedTheme = theme switch { "light" => ElementTheme.Light, "dark" => ElementTheme.Dark, _ => ElementTheme.Default };
+        motion.Enabled = Animations.IsOn;
+        if (!motion.Runs) motion.Reset();
+        if (persist)
+        {
+            try { model.SetPreferences(language, theme, Animations.IsOn, TrayToggle.IsOn); }
+            catch (Exception ex) { Report(ex); }
+        }
+        foreach (var (control, key) in new (DependencyObject, string)[] {
+            (ReloadSpace, "ReloadSpace"), (Languages, "Language"), (Themes, "Theme"), (Animations, "Motion"),
+            (StartupToggle, "Startup"), (TrayToggle, "Tray"), (SyncButton, "SyncNow"), (ExcludeBox, "Ignored") })
+        {
+            AutomationProperties.SetName(control, T(key));
+            ToolTipService.SetToolTip(control, T(key));
+        }
+        MotionHelp.Text = T(motion.Allowed ? "MotionText" : "MotionOff");
+        CloudBox.Header = T("CloudFolder");
+        CloudBox.PlaceholderText = T("CloudHint");
+        PathBox.Header = T("LocalFolder");
+        PathBox.PlaceholderText = @"D:\Kitty Drive";
+        ExcludeBox.PlaceholderText = Chinese ? "工作/临时文件\n保险库" : "Work/Temp\nVault";
+        updating = false;
+        if (PageHost.ActualWidth > 0) AdaptHero(PageHost.ActualWidth);
+        Render(force: true);
+        if (review != null) RenderPlan(review);
+    }
+
+    private void StartupChanged(object sender, RoutedEventArgs e)
+    {
+        if (updating || test) return;
+        try { Startup.Set(StartupToggle.IsOn); }
+        catch (Exception ex)
+        {
+            updating = true;
+            StartupToggle.IsOn = Startup.Enabled();
+            updating = false;
+            Report(ex);
+        }
     }
 }

@@ -1,60 +1,217 @@
-<?xml version='1.0' encoding='utf-8'?>
+<?xml version="1.0" encoding="utf-8"?>
 <root>
-  <resheader name="resmimetype">
-    <value>text/microsoft-resx</value>
-  </resheader>
-  <resheader name="version">
-    <value>2.0</value>
-  </resheader>
-  <data name="Heading">
-    <value>Drive status</value>
-  </data>
-  <data name="System">
-    <value>System default</value>
-  </data>
-  <data name="Language">
-    <value>Language</value>
-  </data>
-  <data name="Drive">
-    <value>Drive</value>
-  </data>
-  <data name="Refresh">
-    <value>Refresh status</value>
-  </data>
-  <data name="Note">
-    <value>Read-only view. Refreshing does not start sync or change files.</value>
-  </data>
-  <data name="Empty">
-    <value>No drive configured</value>
-  </data>
-  <data name="Setup">
-    <value>Set up a drive in the original desktop client, then refresh here.</value>
-  </data>
-  <data name="Stopped">
-    <value>Sync service is not running</value>
-  </data>
-  <data name="Loading">
-    <value>Checking service…</value>
-  </data>
-  <data name="Error">
-    <value>Could not read the drive configuration or service status.</value>
-  </data>
-  <data name="Starting">
-    <value>Starting</value>
-  </data>
-  <data name="Syncing">
-    <value>Connected</value>
-  </data>
-  <data name="Offline">
-    <value>Offline</value>
-  </data>
-  <data name="Unavailable">
-    <value>Cloud Files is unavailable</value>
-  </data>
-  <data name="Failed">
-    <value>Startup failed</value>
-  </data>
-  <data name="Counts">
-    <value>Items tracked: {0:N0}   ·   Problems reported: {1:N0}</value>
-  </data>
+  <resheader name="resmimetype"><value>text/microsoft-resx</value></resheader>
+  <resheader name="version"><value>2.0</value></resheader>
+  <data name="Overview" xml:space="preserve"><value>Overview</value></data>
+  <data name="Activity" xml:space="preserve"><value>Activity</value></data>
+  <data name="Safety" xml:space="preserve"><value>Sync protection</value></data>
+  <data name="Connection" xml:space="preserve"><value>Connection</value></data>
+  <data name="Settings" xml:space="preserve"><value>Settings</value></data>
+  <data name="ConnectGoogle" xml:space="preserve"><value>Connect Google Drive</value></data>
+  <data name="TryDemo" xml:space="preserve"><value>Try the playground</value></data>
+  <data name="TryDemoTitle" xml:space="preserve"><value>Open a local playground?</value></data>
+  <data name="DemoDescription" xml:space="preserve"><value>Kitty Drive will create two new local folders. One will appear in File Explorer as a cloud drive. The other simulates Google Drive. No Google account or network access is needed.</value></data>
+  <data name="DemoOpen" xml:space="preserve"><value>Open playground</value></data>
+  <data name="OnDemand" xml:space="preserve"><value>Files on demand</value></data>
+  <data name="Welcome" xml:space="preserve"><value>Google Drive in File Explorer</value></data>
+  <data name="WelcomeText" xml:space="preserve"><value>Keep the folder you know. Open files to download them, then free up space when you’re done.</value></data>
+  <data name="InExplorer" xml:space="preserve"><value>File status in Explorer</value></data>
+  <data name="OnlineOnly" xml:space="preserve"><value>Online-only</value></data>
+  <data name="OnlineHelp" xml:space="preserve"><value>The file uses almost no space here. Open it while connected to download it.</value></data>
+  <data name="Local" xml:space="preserve"><value>Available on this device</value></data>
+  <data name="LocalHelp" xml:space="preserve"><value>Open offline, or right-click and choose Free up space to keep only the cloud copy.</value></data>
+  <data name="Pinned" xml:space="preserve"><value>Always keep on this device</value></data>
+  <data name="PinHelp" xml:space="preserve"><value>Pin a file or folder in Explorer before you go offline.</value></data>
+  <data name="OpenFolder" xml:space="preserve"><value>Open folder</value></data>
+  <data name="SyncNow" xml:space="preserve"><value>Sync now</value></data>
+  <data name="Pause" xml:space="preserve"><value>Pause</value></data>
+  <data name="Resume" xml:space="preserve"><value>Resume</value></data>
+  <data name="Paused" xml:space="preserve"><value>Sync paused</value></data>
+  <data name="Offline" xml:space="preserve"><value>Waiting for network</value></data>
+  <data name="OfflineHelp" xml:space="preserve"><value>We’ll retry automatically. Downloaded files still open offline.</value></data>
+  <data name="PausedHelp" xml:space="preserve"><value>Downloaded files are available. Resume to open online-only files.</value></data>
+  <data name="Syncing" xml:space="preserve"><value>Syncing files</value></data>
+  <data name="Ready" xml:space="preserve"><value>Up to date</value></data>
+  <data name="Checking" xml:space="preserve"><value>Checking for changes</value></data>
+  <data name="Starting" xml:space="preserve"><value>Connecting to your drive</value></data>
+  <data name="ReviewNeeded" xml:space="preserve"><value>Review needed</value></data>
+  <data name="NeedsHelp" xml:space="preserve"><value>Some files need attention</value></data>
+  <data name="Demo" xml:space="preserve"><value>Local playground</value></data>
+  <data name="DriveDetails" xml:space="preserve"><value>{0}   ·   {1:N0} items tracked</value></data>
+  <data name="Checked" xml:space="preserve"><value>Checked at {0:t}</value></data>
+  <data name="GoogleQuota" xml:space="preserve"><value>Google account storage</value></data>
+  <data name="LabQuota" xml:space="preserve"><value>Local disk · playground</value></data>
+  <data name="ReloadSpace" xml:space="preserve"><value>Refresh storage</value></data>
+  <data name="Used" xml:space="preserve"><value>{0} of {1} used  ·  {2:P1}</value></data>
+  <data name="Left" xml:space="preserve"><value>{0} free</value></data>
+  <data name="UsedOnly" xml:space="preserve"><value>{0} used</value></data>
+  <data name="Unavailable" xml:space="preserve"><value>Storage unavailable</value></data>
+  <data name="NoLimit" xml:space="preserve"><value>No limit reported</value></data>
+  <data name="Recent" xml:space="preserve"><value>Recent activity</value></data>
+  <data name="SeeAll" xml:space="preserve"><value>View all</value></data>
+  <data name="NoActivity" xml:space="preserve"><value>No transfers yet</value></data>
+  <data name="NoActivityText" xml:space="preserve"><value>Files you open or change will appear here.</value></data>
+  <data name="Active" xml:space="preserve"><value>{0:N0} transferring</value></data>
+  <data name="Speeds" xml:space="preserve"><value>Upload {0}/s   ·   Download {1}/s</value></data>
+  <data name="Uploaded" xml:space="preserve"><value>Uploaded</value></data>
+  <data name="Downloaded" xml:space="preserve"><value>Downloaded</value></data>
+  <data name="Uploading" xml:space="preserve"><value>Uploading</value></data>
+  <data name="Downloading" xml:space="preserve"><value>Downloading</value></data>
+  <data name="Failed" xml:space="preserve"><value>Transfer failed</value></data>
+  <data name="PendingItem" xml:space="preserve"><value>Waiting to retry</value></data>
+  <data name="History" xml:space="preserve"><value>Recent transfers in this session</value></data>
+  <data name="SafetyIntro" xml:space="preserve"><value>Check exactly what will be removed before allowing a deletion. Google Drive deletions go to Trash.</value></data>
+  <data name="Waiting" xml:space="preserve"><value>Pending deletions</value></data>
+  <data name="Attention" xml:space="preserve"><value>Conflicts and errors</value></data>
+  <data name="Ignored" xml:space="preserve"><value>Excluded paths</value></data>
+  <data name="NothingPending" xml:space="preserve"><value>No deletions to review</value></data>
+  <data name="NoIssues" xml:space="preserve"><value>No sync issues reported</value></data>
+  <data name="Conflict" xml:space="preserve"><value>Conflict copy saved</value></data>
+  <data name="LocalDelete" xml:space="preserve"><value>Remove {0:N0} items from this PC</value></data>
+  <data name="RemoteDelete" xml:space="preserve"><value>Move {0:N0} cloud items to Trash</value></data>
+  <data name="Review" xml:space="preserve"><value>Review</value></data>
+  <data name="Approve" xml:space="preserve"><value>Allow once</value></data>
+  <data name="DeletionWarning" xml:space="preserve"><value>This also affects everything inside the folders shown. If the list changes, a new confirmation is required.</value></data>
+  <data name="Rules" xml:space="preserve"><value>Staging folders used by Drive for desktop and Cryptomator vault markers are protected. Exclude vault folders before connecting.</value></data>
+  <data name="DeleteStrict" xml:space="preserve"><value>Confirm each deletion batch and all folder deletions.</value></data>
+  <data name="DeleteThreshold" xml:space="preserve"><value>Confirm folder deletions and batches of 5 or more items within a minute.</value></data>
+  <data name="StartFirst" xml:space="preserve"><value>Connect Google Drive or try the playground first.</value></data>
+  <data name="ImportClient" xml:space="preserve"><value>Import client JSON</value></data>
+  <data name="ClientMissing" xml:space="preserve"><value>Import a Google desktop OAuth client to get started.</value></data>
+  <data name="ClientReady" xml:space="preserve"><value>Desktop client ready. Choose a sign-in option.</value></data>
+  <data name="Logout" xml:space="preserve"><value>Sign out</value></data>
+  <data name="SignInRead" xml:space="preserve"><value>Sign in for read-only preview</value></data>
+  <data name="SignInWrite" xml:space="preserve"><value>Authorize two-way sync</value></data>
+  <data name="Reauthorize" xml:space="preserve"><value>Sign in again</value></data>
+  <data name="ReadGranted" xml:space="preserve"><value>Read-only preview</value></data>
+  <data name="WriteGranted" xml:space="preserve"><value>Two-way access granted</value></data>
+  <data name="AccessNote" xml:space="preserve"><value>Google grants access at the account level. Kitty Drive syncs only the folder you confirm. Checking a folder makes no changes.</value></data>
+  <data name="SelectFolders" xml:space="preserve"><value>Choose folders</value></data>
+  <data name="CloudFolder" xml:space="preserve"><value>Google Drive folder link or ID</value></data>
+  <data name="CloudHint" xml:space="preserve"><value>Paste a folder link from drive.google.com</value></data>
+  <data name="LocalFolder" xml:space="preserve"><value>Local NTFS folder</value></data>
+  <data name="Browse" xml:space="preserve"><value>Browse</value></data>
+  <data name="ExcludeNote" xml:space="preserve"><value>One relative path per line. Excluding a folder leaves its contents untouched.</value></data>
+  <data name="AllDeletes" xml:space="preserve"><value>Confirm every deletion batch (recommended)</value></data>
+  <data name="RootWarning" xml:space="preserve"><value>First disconnect this folder from Drive for desktop. Pausing it alone leaves two providers managing the same path.</value></data>
+  <data name="Inspect" xml:space="preserve"><value>Preview changes</value></data>
+  <data name="Inspecting" xml:space="preserve"><value>Checked {0:N0} items</value></data>
+  <data name="StartDrive" xml:space="preserve"><value>Start two-way sync</value></data>
+  <data name="ViewPlan" xml:space="preserve"><value>View list</value></data>
+  <data name="Preview" xml:space="preserve"><value>Preview · {0}</value></data>
+  <data name="PlanCounts" xml:space="preserve"><value>Already matched {0:N0}   ·   Online-only {1:N0}   ·   To upload {2:N0} ({3})   ·   Excluded {4:N0}</value></data>
+  <data name="PlanProblem" xml:space="preserve"><value>Resolve {0:N0} conflicts or protected paths before connecting. Check the list for details.</value></data>
+  <data name="QuotaTooSmall" xml:space="preserve"><value>There is not enough storage for the files to upload.</value></data>
+  <data name="NeedWrite" xml:space="preserve"><value>Authorize two-way sync and repeat the preview to connect.</value></data>
+  <data name="ConfirmDrive" xml:space="preserve"><value>Start syncing these folders?</value></data>
+  <data name="ConfirmMessage" xml:space="preserve"><value>{0}&#xA;↕&#xA;{1}&#xA;&#xA;Matching files will stay on disk. Local-only files will upload. Online-only files will download when opened. Future changes sync both ways.</value></data>
+  <data name="Folder" xml:space="preserve"><value>Matched folder</value></data>
+  <data name="Match" xml:space="preserve"><value>Matched</value></data>
+  <data name="Online" xml:space="preserve"><value>Online-only</value></data>
+  <data name="Upload" xml:space="preserve"><value>Upload</value></data>
+  <data name="Skip" xml:space="preserve"><value>Excluded</value></data>
+  <data name="Blocked" xml:space="preserve"><value>Protected or not writable</value></data>
+  <data name="LinkedLab" xml:space="preserve"><value>The other folder simulates the cloud on this PC. Open it to check changes in both directions.</value></data>
+  <data name="OpenCloud" xml:space="preserve"><value>Open Google Drive</value></data>
+  <data name="OpenLab" xml:space="preserve"><value>Simulated cloud</value></data>
+  <data name="Detach" xml:space="preserve"><value>Disconnect</value></data>
+  <data name="DetachTitle" xml:space="preserve"><value>Disconnect this folder?</value></data>
+  <data name="DetachInfo" xml:space="preserve"><value>This stops syncing and removes the Explorer entry. Cloud files are kept. Online-only entries disappear from this PC. Downloaded files remain here. Check local changes before continuing.</value></data>
+  <data name="Appearance" xml:space="preserve"><value>Appearance and language</value></data>
+  <data name="Language" xml:space="preserve"><value>Language</value></data>
+  <data name="System" xml:space="preserve"><value>Use system setting</value></data>
+  <data name="Theme" xml:space="preserve"><value>Theme</value></data>
+  <data name="Light" xml:space="preserve"><value>Light</value></data>
+  <data name="Dark" xml:space="preserve"><value>Dark</value></data>
+  <data name="Motion" xml:space="preserve"><value>Animations</value></data>
+  <data name="MotionText" xml:space="preserve"><value>Animate page changes, sync status and storage updates.</value></data>
+  <data name="MotionOff" xml:space="preserve"><value>Windows animation effects are off. Changes take effect instantly.</value></data>
+  <data name="Windows" xml:space="preserve"><value>Windows integration</value></data>
+  <data name="Startup" xml:space="preserve"><value>Start in the tray when I sign in to Windows</value></data>
+  <data name="Tray" xml:space="preserve"><value>Keep running when the window closes</value></data>
+  <data name="TrayHelp" xml:space="preserve"><value>Keep syncing and opening online-only files in the background.</value></data>
+  <data name="About" xml:space="preserve"><value>About</value></data>
+  <data name="Credits" xml:space="preserve"><value>Native WinUI 3 client. Based on OpenCfDrive, licensed under MIT.</value></data>
+  <data name="Show" xml:space="preserve"><value>Open Kitty Drive</value></data>
+  <data name="Quit" xml:space="preserve"><value>Exit Kitty Drive</value></data>
+  <data name="Cancel" xml:space="preserve"><value>Cancel</value></data>
+  <data name="Done" xml:space="preserve"><value>Done</value></data>
+  <data name="Close" xml:space="preserve"><value>Close</value></data>
+  <data name="Ok" xml:space="preserve"><value>Continue</value></data>
+  <data name="Saving" xml:space="preserve"><value>Saving</value></data>
+  <data name="Working" xml:space="preserve"><value>Working…</value></data>
+  <data name="Stopped" xml:space="preserve"><value>Stopped</value></data>
+  <data name="Browser" xml:space="preserve"><value>Complete sign-in in your browser</value></data>
+  <data name="PausedAction" xml:space="preserve"><value>Pausing sync…</value></data>
+  <data name="Processing" xml:space="preserve"><value>Checking your folders…</value></data>
+  <data name="FailedAction" xml:space="preserve"><value>That operation couldn’t be completed</value></data>
+  <data name="Timeout" xml:space="preserve"><value>The operation timed out. Try again.</value></data>
+  <data name="Error" xml:space="preserve"><value>Check folder permissions and the network, then try again.</value></data>
+  <data name="Legacy" xml:space="preserve"><value>Earlier OpenCfDrive services</value></data>
+  <data name="LegacyNote" xml:space="preserve"><value>Status only. Settings for these drives stay in the original client.</value></data>
+  <data name="LegacyRefresh" xml:space="preserve"><value>Refresh</value></data>
+  <data name="LegacyCounts" xml:space="preserve"><value>{0}  ·  {1:N0} items  ·  {2:N0} issues</value></data>
+  <data name="LegacyFailed" xml:space="preserve"><value>Startup failed</value></data>
+  <data name="LegacyUnavailable" xml:space="preserve"><value>Cloud Files unavailable</value></data>
+  <data name="LegacyStarting" xml:space="preserve"><value>Starting</value></data>
+  <data name="LegacySyncing" xml:space="preserve"><value>Connected</value></data>
+  <data name="LegacyStopped" xml:space="preserve"><value>Service stopped</value></data>
+  <data name="LegacyOffline" xml:space="preserve"><value>Offline</value></data>
+  <data name="LegacyError" xml:space="preserve"><value>Unable to read service status</value></data>
+  <data name="LegacyLoading" xml:space="preserve"><value>Checking earlier drives…</value></data>
+  <data name="TrayUnavailable" xml:space="preserve"><value>Windows isn’t responding to tray requests. Keep this window open or minimize it while syncing.</value></data>
+  <data name="UnavailableClose" xml:space="preserve"><value>Minimize while the system tray is unavailable?</value></data>
+  <data name="UnavailableDetail" xml:space="preserve"><value>Minimizing keeps sync active. Exit to stop the background provider.</value></data>
+  <data name="Minimize" xml:space="preserve"><value>Minimize</value></data>
+  <data name="TrayTryAgain" xml:space="preserve"><value>Tray unavailable. Retrying automatically.</value></data>
+  <data name="ShellWaiting" xml:space="preserve"><value>Waiting to upload</value></data>
+  <data name="ShellBusy" xml:space="preserve"><value>Open in another program</value></data>
+  <data name="ShellState" xml:space="preserve"><value>Kitty Drive status</value></data>
+  <data name="BadRoot" xml:space="preserve"><value>Choose a separate local folder outside other drives and system directories.</value></data>
+  <data name="NeedNtfs" xml:space="preserve"><value>Select an NTFS volume.</value></data>
+  <data name="ForeignRoot" xml:space="preserve"><value>Another provider already manages this folder.</value></data>
+  <data name="BadExclusion" xml:space="preserve"><value>Use one relative path per line without parent references.</value></data>
+  <data name="FileBusy" xml:space="preserve"><value>A file changed or is open. Close it and run the preview again.</value></data>
+  <data name="OldState" xml:space="preserve"><value>The saved index does not match this drive. Automatic setup stopped.</value></data>
+  <data name="RegistrationFailed" xml:space="preserve"><value>Windows could not connect this sync folder.</value></data>
+  <data name="ReviewAgain" xml:space="preserve"><value>The files or settings changed. Run the preview again.</value></data>
+  <data name="BadPath" xml:space="preserve"><value>A name is unsafe or unsupported on Windows.</value></data>
+  <data name="DuplicateName" xml:space="preserve"><value>This folder contains names that Windows treats as identical. Rename one on Google Drive.</value></data>
+  <data name="ReadOnly" xml:space="preserve"><value>The current grant is read-only.</value></data>
+  <data name="Protected" xml:space="preserve"><value>This folder contains protected items. Exclude the whole folder.</value></data>
+  <data name="Credentials" xml:space="preserve"><value>Choose the original desktop client JSON from Google Cloud.</value></data>
+  <data name="DisconnectFirst" xml:space="preserve"><value>Disconnect the current drive before changing its account.</value></data>
+  <data name="Consent" xml:space="preserve"><value>Google did not grant all required permissions.</value></data>
+  <data name="WrongAccount" xml:space="preserve"><value>Sign in with the account originally linked to this folder.</value></data>
+  <data name="SignIn" xml:space="preserve"><value>Google authorization is missing or expired. Sign in again.</value></data>
+  <data name="Endpoint" xml:space="preserve"><value>The requested service endpoint could not be verified.</value></data>
+  <data name="Permission" xml:space="preserve"><value>Google Drive denied this operation. Check your account and folder permissions.</value></data>
+  <data name="RemoteMissing" xml:space="preserve"><value>The folder or file was not found or is no longer accessible.</value></data>
+  <data name="Changed" xml:space="preserve"><value>A remote item changed. Refresh before trying again.</value></data>
+  <data name="Expired" xml:space="preserve"><value>The remote session expired. Retry the operation.</value></data>
+  <data name="Range" xml:space="preserve"><value>The downloaded range did not match the requested bytes. The transfer stopped.</value></data>
+  <data name="RateLimit" xml:space="preserve"><value>Google is limiting requests. Try again later.</value></data>
+  <data name="DriveRequest" xml:space="preserve"><value>Google Drive returned an unexpected response.</value></data>
+  <data name="BadFolderId" xml:space="preserve"><value>Paste a Google Drive folder link or a folder ID.</value></data>
+  <data name="NotFolder" xml:space="preserve"><value>The target must be a folder you can list.</value></data>
+  <data name="Incomplete" xml:space="preserve"><value>The listing or transfer was incomplete. No deletion was inferred.</value></data>
+  <data name="NativeDocument" xml:space="preserve"><value>The folder includes a Google document or shortcut. Exclude it or choose a different folder.</value></data>
+  <data name="ChooseFolder" xml:space="preserve"><value>Choose a specific folder instead of the whole account.</value></data>
+  <data name="Pending" xml:space="preserve"><value>Finish active transfers and review pending changes first.</value></data>
+  <data name="Interrupted" xml:space="preserve"><value>A change needs attention. Open Connection to check your account.</value></data>
+  <data name="Older" xml:space="preserve"><value>Showing the first {0} of {1:N0} items.</value></data>
+  <data name="Dismiss" xml:space="preserve"><value>Keep waiting</value></data>
+  <data name="ConflictPlan" xml:space="preserve"><value>Different content</value></data>
+  <data name="LabTrash" xml:space="preserve"><value>Simulated trash</value></data>
+  <data name="ShowFolder" xml:space="preserve"><value>Show in folder</value></data>
+  <data name="NotConnected" xml:space="preserve"><value>Not connected</value></data>
+  <data name="Setup" xml:space="preserve"><value>Connect a folder to start syncing.</value></data>
+  <data name="ViewChanges" xml:space="preserve"><value>Review changes</value></data>
+  <data name="ReadyNote" xml:space="preserve"><value>Your preview is ready. Check both paths and the list before continuing.</value></data>
+  <data name="SettingsChanged" xml:space="preserve"><value>The setting could not be saved.</value></data>
+  <data name="RenewGrant" xml:space="preserve"><value>Pause sync, open Connection and reauthorize the same Google account. Then resume sync.</value></data>
+  <data name="SyncWarning" xml:space="preserve"><value>A sync operation failed. Check your connection and folder permissions, then select Sync now.</value></data>
+  <data name="OpenProtection" xml:space="preserve"><value>Open Sync protection to review changes and files that need attention.</value></data>
+  <data name="ReviewingRemoval" xml:space="preserve"><value>Checking folder contents…</value></data>
+  <data name="ReviewExpired" xml:space="preserve"><value>This change is no longer current. Open Sync protection and review it again.</value></data>
 </root>
