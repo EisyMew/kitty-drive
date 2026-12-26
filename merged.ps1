@@ -1,9 +1,11 @@
+param([switch]$Offline)
 $ErrorActionPreference='Stop'
+Set-Location -LiteralPath $PSScriptRoot
 $interop=Get-Content OpenCfDrive/OpenCfDrive.Core/Interop/CfApi.cs -Raw
 $test=Get-Content OpenCfDrive/OpenCfDrive.Tests/EditedPlaceholderContractTest.cs -Raw
 $cb=$test.Substring($test.IndexOf('var callback ='),$test.IndexOf('Assert.True(CfApi.Succeeded(connect)')-$test.IndexOf('var callback ='))
 $tail=$test.Substring($test.IndexOf('private static bool FreeWithoutTheSize'))
-$cb=$cb.Replace('var content = server;', 'byte[] content; try {content=Download(root,python,args);} catch {Execute(info,IntPtr.Zero,fetch.RequiredFileOffset,fetch.RequiredLength,StatusUnsuccessful);return;}')
+$cb=$cb.Replace('var content = server;', 'byte[] content; try {content=offline ? server : Download(root,python,args);} catch {Execute(info,IntPtr.Zero,fetch.RequiredFileOffset,fetch.RequiredLength,StatusUnsuccessful);return;}')
 $code=@"
 using System;
 using System.IO;
@@ -27,7 +29,9 @@ public static class KittyLab {
  using var proc=System.Diagnostics.Process.Start(st);proc.WaitForExit();if(proc.ExitCode!=0)throw new Exception(action);
  }
  public static void Run(string root,string python,string[] args){
- var server=Download(root,python,args);
+ bool offline=string.IsNullOrEmpty(python);
+ var server=offline ? new byte[1048593] : Download(root,python,args);
+ if(offline) new Random(88).NextBytes(server);
  var syncRoot=Path.Combine(root,Guid.NewGuid().ToString("N"));
  Directory.CreateDirectory(syncRoot);
  var localPath=Path.Combine(syncRoot,"sample.bin");
@@ -35,10 +39,10 @@ public static class KittyLab {
  var requests=new List<string>();
  var id=Guid.NewGuid().ToByteArray();
  var ptr=Marshal.AllocHGlobal(16);Marshal.Copy(id,0,ptr,16);
- var reg=new CF_SYNC_REGISTRATION{StructSize=(uint)Marshal.SizeOf<CF_SYNC_REGISTRATION>(),ProviderName="Kitty Local Test",ProviderVersion="1",SyncRootIdentity=ptr,SyncRootIdentityLength=16};
- var pol=new CF_SYNC_POLICIES{StructSize=(uint)Marshal.SizeOf<CF_SYNC_POLICIES>(),Hydration=new CF_HYDRATION_POLICY{Primary=2},InSync=CF_INSYNC_POLICY.CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME,Population=new CF_POPULATION_POLICY{Primary=3}};
- Shell(root,syncRoot,"register");
+ bool registered=false;
  try{
+ Shell(root,syncRoot,"register");
+ registered=true;
  $cb
  Check("connect",connect);
  try{
@@ -46,7 +50,7 @@ public static class KittyLab {
  Check("convert",CfApi.CfConvertToPlaceholder(h.DangerousGetHandle(),ptr,16,CF_CONVERT_FLAGS.CF_CONVERT_FLAG_MARK_IN_SYNC,out _,IntPtr.Zero));
  Console.WriteLine("before "+GetCompressedFileSizeW(localPath,IntPtr.Zero));
 
- Shell(root,syncRoot,"inspect");
+ Shell(root,syncRoot,offline ? "inspect-local" : "inspect");
  using var stop=new System.Threading.CancellationTokenSource();
  int frees=0,pins=0;
  var worker=System.Threading.Tasks.Task.Run(()=>{
@@ -80,16 +84,40 @@ public static class KittyLab {
   if(!File.ReadAllBytes(localPath).AsSpan().SequenceEqual(server)||count!=requests.Count||count<1)throw new Exception("cache");
   Console.WriteLine("cached read OK callbacks="+count);
   Shell(root,syncRoot,"free");WaitUntil(()=>frees==2);
+  if(GetCompressedFileSizeW(localPath,IntPtr.Zero)!=0)throw new Exception("second release failed");
   if(!File.ReadAllBytes(localPath).AsSpan().SequenceEqual(server)||requests.Count<=count)throw new Exception("open");
   Console.WriteLine("on demand read OK callbacks="+requests.Count);
  }finally{stop.Cancel();worker.GetAwaiter().GetResult();}
  }finally{Check("disconnect",CfApi.CfDisconnectSyncRoot(key));GC.KeepAlive(callback);}
- }finally{Shell(root,syncRoot,"remove");Marshal.FreeHGlobal(ptr);File.Delete(localPath);Directory.Delete(syncRoot);Console.WriteLine("cleaned");}
+ // Exercise the refusal path only on the synthetic copy, after stopping the watcher.
+ if(offline){
+  var edited=(byte[])server.Clone();
+  edited[0]^=255;
+  using(var edit=new FileStream(localPath,FileMode.Open,FileAccess.Write,FileShare.ReadWrite|FileShare.Delete))
+   edit.WriteByte(edited[0]);
+  using(var file=File.OpenHandle(localPath,FileMode.Open,FileAccess.ReadWrite,FileShare.ReadWrite|FileShare.Delete)){
+   int hr=CfDehydratePlaceholder(file,0,-1,0,IntPtr.Zero);
+   if(hr!=unchecked((int)0x80070179))throw new Exception("unexpected dirty-file result "+hr.ToString("X8"));
+  }
+  if(!File.ReadAllBytes(localPath).AsSpan().SequenceEqual(edited))throw new Exception("lost local edit");
+  Console.WriteLine("unsynced edit protected");
+ }
+ }finally{
+  Marshal.FreeHGlobal(ptr);
+  if(registered) Shell(root,syncRoot,"remove");
+  File.Delete(localPath);
+  Directory.Delete(syncRoot);
+  Console.WriteLine("cleaned");
+ }
 
  }
  $tail
 "@
 Add-Type -TypeDefinition $code -IgnoreWarnings -WarningAction SilentlyContinue
+if($Offline){
+ [OpenCfDrive.Core.Interop.KittyLab]::Run($PWD.Path,'',@())
+ return
+}
 $sample=python mergedfetch.py
 if($LASTEXITCODE -ne 0 -or !$sample){throw 'sample selection failed'}
 [OpenCfDrive.Core.Interop.KittyLab]::Run($PWD.Path,(Get-Command python).Source,($sample -split ' '))

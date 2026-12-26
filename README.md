@@ -23,3 +23,17 @@ Windows 11 云文件实验。用独立临时目录验证资源管理器导航入
 ## 源码来源
 
 OpenCfDrive 目录仅包含 [dkgs2000/OpenCfDrive](https://github.com/dkgs2000/OpenCfDrive/tree/7bfb12a960725190b4a903ed2abc67ff77218549) 的互操作定义、测试回调源码及其 MIT 许可。脚本按源码片段构建测试，升级这两个文件时应重新验证。仓库默认只跟踪明确列出的文件，新增源码时请同步更新 .gitignore。
+
+### 离线合并测试
+
+在 Windows 11 的交互式桌面会话中，使用独立的 PowerShell 7 进程运行
+
+```powershell
+pwsh -NoProfile -File ./merged.ps1 -Offline
+```
+
+这个模式仅使用 1,048,593 字节的合成文件和模拟容量，无需 Python、Google 凭据或网络。它会短暂注册 Kitty Drive Lab 导航入口，通过 Shell 调用两次释放和一次固定，并核对每次回读的内容。断开提供程序后，测试还会改写合成副本的一个字节，检查 Windows 返回 0x80070179 并保留修改。成功时输出 unsynced edit protected 和 cleaned，进程退出码为 0。测试覆盖配额对象的数值，未检查地址栏浮窗的视觉呈现。当前菜单匹配支持中文和英文。
+
+### 仓库关系
+
+Kitty Drive 使用独立的 Git 历史。上游的两份 C# 文件按固定版本随仓库保存，没有引入 OpenCfDrive 的完整后台服务、界面或同步数据库。更新上游文件时保留许可证，核对回调片段，并重跑离线合并测试。
