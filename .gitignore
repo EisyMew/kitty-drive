@@ -1,0 +1,15 @@
+*
+!/.gitignore
+!/README.md
+!/merged.ps1
+!/mergedshell.ps1
+!/mergedfetch.py
+!/readtest.py
+!/lab.ps1
+!/OpenCfDrive/
+!/OpenCfDrive/LICENSE
+!/OpenCfDrive/OpenCfDrive.Core/
+!/OpenCfDrive/OpenCfDrive.Core/Interop/
+!/OpenCfDrive/OpenCfDrive.Core/Interop/CfApi.cs
+!/OpenCfDrive/OpenCfDrive.Tests/
+!/OpenCfDrive/OpenCfDrive.Tests/EditedPlaceholderContractTest.cs
