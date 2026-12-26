@@ -30,6 +30,11 @@ internal sealed partial class MainForm
     private readonly Label _remote = Theme.Text();
     private readonly Label _storage = Theme.Text();
     private readonly Label _space = Theme.Text();
+    private readonly ProgressBar _quota = new()
+    {
+        AccessibleName = "Cloud storage used", Maximum = 10000, Visible = false,
+        Dock = DockStyle.Top, Height = 8, Margin = new Padding(0, 0, 0, 6),
+    };
     private readonly Label _items = Theme.Text();
     private readonly Label _serverChecks = Theme.Text();
     private readonly FileList _notSynced = new("Files not synced", shown: 3);
@@ -86,8 +91,10 @@ internal sealed partial class MainForm
         _headline.Font = _titleFont;
         var hero = new Card(2) { Padding = new Padding(20, 16, 20, 14) };
         hero.AddRow(_heroIcon, _headline);
-        hero.SetRowSpan(_heroIcon, 3);
+        hero.SetRowSpan(_heroIcon, 5);
         hero.AddRow(null, _headlineDetail);
+        hero.AddRow(null, _space);
+        hero.AddRow(null, _quota);
         hero.AddRow(null, Theme.ButtonRow(_setUp, _openFolder, _syncNow, _start, _stop, _restart, _troubleshoot));
         _headlineDetail.Margin = new Padding(0, 0, 0, 6);
 
@@ -95,7 +102,6 @@ internal sealed partial class MainForm
         drive.AddRow(Theme.Caption("Folder"), _folder);
         drive.AddRow(Theme.Caption("Remote"), _remote);
         drive.AddRow(Theme.Caption("Storage"), _storage);
-        drive.AddRow(Theme.Caption("Space"), _space);
         drive.AddRow(Theme.Caption("Items"), _items);
         drive.AddRow(Theme.Caption("Server checks"), _serverChecks);
 
@@ -206,6 +212,19 @@ internal sealed partial class MainForm
             : snapshot.Rclone is { Usable: true } && (setUp || snapshot.Status is not null)
                 ? ("Asking rclone...", "Asking the server...")
                 : ("-", "-");
+        _space.Visible = _space.Text != "-";
+        if (snapshot.RemoteInfo is { Problem: null, Space.PercentUsed: decimal percent })
+        {
+            _quota.Value = (int)Math.Round(Math.Min(percent, 100m) * 100m);
+            _quota.AccessibleDescription = _space.Text;
+            _quota.Visible = true;
+        }
+        else
+        {
+            _quota.Visible = false;
+            _quota.Value = 0;
+            _quota.AccessibleDescription = null;
+        }
         _storage.ForeColor = snapshot.RemoteInfo?.Problem is null ? SystemColors.ControlText : Theme.Problem;
         _items.Text = ItemsText(snapshot.Status);
         _serverChecks.Text = ServerChecksText(snapshot.Status);

@@ -274,11 +274,27 @@ internal static class RcloneProbe
         }
     }
 
-    private static RemoteSpace SpaceOf(JsonElement about)
+    internal static RemoteSpace SpaceOf(JsonElement about)
     {
         long? Number(string property) =>
-            about.TryGetProperty(property, out var value) && value.TryGetInt64(out var number) ? number : null;
-        return new RemoteSpace(Number("total"), Number("used"), Number("free"));
+            about.ValueKind == JsonValueKind.Object && about.TryGetProperty(property, out var value) &&
+            value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var number) && number >= 0 ? number : null;
+
+        var total = Number("total");
+        var free = Number("free");
+        var used = Number("used");
+        // A shared account quota can include storage outside the current drive.
+        // Prefer the provider's remaining capacity over the file-only usage.
+        if (total is long limit)
+        {
+            if (free > limit) free = null;
+            if (free is long available && (used is null || used <= limit))
+                used = limit - available;
+            else if (used is long taken)
+                free = Math.Max(0, limit - taken);
+        }
+
+        return new RemoteSpace(total, used, free);
     }
 
     private static string SpaceProblem(string error) =>
@@ -343,4 +359,9 @@ internal static class RcloneProbe
 /// <param name="Problem">Why there is nothing to show at all.</param>
 internal sealed record RemoteInfo(string Remote, string? Kind, RemoteSpace? Space, string? SpaceProblem, string? Problem);
 
-internal sealed record RemoteSpace(long? Total, long? Used, long? Free);
+internal sealed record RemoteSpace(long? Total, long? Used, long? Free)
+{
+    public decimal? PercentUsed => Total is > 0 && Used is >= 0
+        ? 100m * Used.Value / Total.Value
+        : null;
+}

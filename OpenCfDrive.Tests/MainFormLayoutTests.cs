@@ -22,6 +22,31 @@ namespace OpenCfDrive.Tests;
 /// </summary>
 public sealed partial class MainFormLayoutTests
 {
+    [Fact]
+    public void KittyQuotaMeter_ClearsWhenCapacityIsUnavailable() => Sta.Run(() =>
+    {
+        var app = Samples.App("syncing");
+        using var form = new MainForm(app) { Opacity = 0 };
+        form.PlaceOn(Screen.PrimaryScreen!);
+        form.ShowDrive(app.Drives[0]);
+        form.ShowTransfers(Samples.Transfers());
+        form.Show();
+        Application.DoEvents();
+        var bar = Descendants(form).OfType<ProgressBar>().Single(b => b.AccessibleName == "Cloud storage used");
+        Assert.True(bar.Visible);
+        Assert.Equal(3000, bar.Value);
+        Assert.Contains("30%", bar.AccessibleDescription);
+        Assert.True(form.RectangleToScreen(form.ClientRectangle).Contains(bar.RectangleToScreen(bar.ClientRectangle)));
+        if (Pictures is { Length: > 0 })
+            Save(form, Path.Combine(Pictures, "kitty-quota.png"));
+
+        app.Latest = app.Latest! with { RemoteInfo = null };
+        form.ShowDrive(app.Drives[0]);
+        Application.DoEvents();
+        Assert.False(bar.Visible);
+        Assert.Equal(0, bar.Value);
+    });
+
     private static readonly string? Pictures = Environment.GetEnvironmentVariable("OPENCFDRIVE_UI_PICTURES");
 
     public static TheoryData<string> States => new(Samples.Names);

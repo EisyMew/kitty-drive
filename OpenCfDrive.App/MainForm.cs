@@ -569,7 +569,9 @@ internal sealed partial class MainForm : Form
         var parts = new List<string>();
         if (space.Used is { } used)
         {
-            parts.Add($"{FormatBytes(used)} used");
+            parts.Add(space.PercentUsed is decimal percent
+                ? $"{FormatBytes(used)} used ({percent:0.##}%)"
+                : $"{FormatBytes(used)} used");
         }
 
         if (space.Free is { } free)
