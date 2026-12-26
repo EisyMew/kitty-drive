@@ -21,3 +21,22 @@ rclone.exe
 .vs/
 .idea/
 .vscode/
+
+# Private OAuth and lab state
+*.dpapi
+*.url.txt
+.env
+.env.*
+client_secret*.json
+credentials.json
+token*.json
+rclone.conf
+__pycache__/
+*.pyc
+/experiments/kitty-drive/*
+!/experiments/kitty-drive/README.md
+!/experiments/kitty-drive/lab.ps1
+!/experiments/kitty-drive/merged.ps1
+!/experiments/kitty-drive/mergedshell.ps1
+!/experiments/kitty-drive/mergedfetch.py
+!/experiments/kitty-drive/readtest.py
