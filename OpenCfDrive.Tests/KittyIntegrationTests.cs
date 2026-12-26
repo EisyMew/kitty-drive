@@ -53,13 +53,16 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
 
     // The provider's own I/O never triggers Windows Cloud Files callbacks.
     // Execute Explorer-equivalent actions in a separate, non-interactive process.
-    private async Task UserAction(string operation)
+    private Task UserAction(string operation) => InExplorerAsync(Root, operation);
+
+    internal static async Task InExplorerAsync(string folder, string operation)
     {
         var start = new System.Diagnostics.ProcessStartInfo("powershell.exe")
         {
-            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Root,
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = folder,
             RedirectStandardOutput = true, RedirectStandardError = true
         };
+        start.Environment["KITTY_SHELL_ID"] = DrivePolicy.ShellId(folder);
         foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; " + operation })
             start.ArgumentList.Add(arg);
         using var process = System.Diagnostics.Process.Start(start)!;
@@ -220,5 +223,156 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
         Assert.Equal(2, blocked.Count(IntakeKind.Blocked));
         Assert.DoesNotContain(blocked.Items, item => item.Relative.EndsWith("hidden.txt"));
         Assert.Empty(Directory.EnumerateFiles(Cloud));
+    }
+
+    [Fact]
+    public async Task ExplorerSidebarPinReleaseAndReopenUseTheKittyProvider()
+    {
+        string path = Path.Combine(Root, "sample.bin");
+        byte[] content = new byte[1024 * 1024];
+        new Random(887).NextBytes(content);
+        File.WriteAllBytes(Path.Combine(Cloud, "sample.bin"), content);
+        await StartAsync();
+        await UserAction("""
+            $dir=(Get-Location).Path
+            $key="HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\$env:KITTY_SHELL_ID"
+            $cls=(Get-ItemProperty -LiteralPath $key).NamespaceCLSID
+            if ((Get-ItemProperty "Registry::HKEY_CLASSES_ROOT\CLSID\$cls").'System.IsPinnedToNameSpaceTree' -ne 1) {throw 'Sidebar not pinned'}
+            $shell=New-Object -ComObject Shell.Application
+            if(@($shell.Namespace(0).Items() | Where-Object {$_.Path -eq $dir}).Count -lt 1){throw 'Shell namespace entry missing'}
+            Get-ChildItem -Force | Out-Null
+            """);
+        var cf = new CloudPlaceholderService();
+        await Until(() => cf.QueryState(path).Partial);
+        await UserAction("""
+            $item=(New-Object -ComObject Shell.Application).Namespace((Get-Location).Path).ParseName('sample.bin')
+            $verb=$item.Verbs() | Where-Object { ($_.Name -replace '&','') -match '始终保留|Always keep' } | Select-Object -First 1
+            if(!$verb){throw 'Pin verb missing'}
+            $verb.DoIt()
+            """);
+        await Until(() => !cf.QueryState(path).Partial && (cf.QueryState(path).RawAttributes & 0x80000) != 0);
+        Assert.Equal(content, File.ReadAllBytes(path));
+        long before = session!.Engine.BytesFetched;
+        Assert.True(before >= content.Length);
+        await UserAction("""
+            $item=(New-Object -ComObject Shell.Application).Namespace((Get-Location).Path).ParseName('sample.bin')
+            $verb=$item.Verbs() | Where-Object { ($_.Name -replace '&','') -match '释放空间|Free up space' } | Select-Object -First 1
+            if(!$verb){throw 'Release verb missing'}
+            $verb.DoIt()
+            """);
+        await Until(() => cf.QueryState(path).Partial);
+        Assert.Equal(content, File.ReadAllBytes(Path.Combine(Cloud, "sample.bin")));
+        await UserAction("[void][IO.File]::ReadAllBytes('sample.bin')");
+        Assert.Equal(content, File.ReadAllBytes(path));
+        Assert.True(session.Engine.BytesFetched > before);
+    }
+
+    [Fact]
+    public async Task ProtectedChildrenCannotBeRemovedWithTheirParent()
+    {
+        await StartAsync();
+        var dir = Path.Combine(Root, "folder");
+        Directory.CreateDirectory(dir);
+        Directory.CreateDirectory(Path.Combine(dir, ".tmp.driveupload"));
+        Assert.True(session!.Policy.ProtectedTree("folder/"));
+        Assert.False(session.Policy.CanApplyDeletes(false, ["folder/"]));
+        var batch = Assert.Single(session.Policy.Waiting);
+        Assert.True(batch.Protected);
+        Assert.False(session.Policy.Approve(batch.Key));
+        string safe = Path.Combine(Root, "private");
+        Directory.CreateDirectory(safe);
+        File.WriteAllText(Path.Combine(safe, "vault.cryptomator"), "synthetic");
+        File.WriteAllText(Path.Combine(safe, "keys.txt"), "synthetic");
+        Assert.True(session.Policy.LocalProtected("private/keys.txt"));
+        await Sync();
+        Assert.False(File.Exists(Path.Combine(Cloud, "private", "keys.txt")));
+    }
+
+    [Fact]
+    public async Task NewLocalChildrenInvalidateAnApprovedFolderRemoval()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(Root, "folder")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(folder, "a.txt"), "test");
+        await StartAsync();
+        var rules = session!.Policy;
+        Assert.False(rules.CanApplyDeletes(false, ["folder/"], "fixture"));
+        var first = await rules.ReviewAsync(Assert.Single(rules.Waiting));
+        Assert.Contains("folder/a.txt", first.Paths);
+        Assert.True(rules.Approve(first));
+        await File.WriteAllTextAsync(Path.Combine(folder, "b.txt"), "new content");
+        Assert.False(rules.CanApplyDeletes(false, ["folder/"], "fixture"));
+        var revised = await rules.ReviewAsync(Assert.Single(rules.Waiting));
+        Assert.Contains("folder/b.txt", revised.Paths);
+        Assert.True(File.Exists(Path.Combine(folder, "b.txt")));
+    }
+
+    [Fact]
+    public async Task FolderReviewNamesUnopenedFilesBeforeMovingToLabTrash()
+    {
+        var nested = Directory.CreateDirectory(Path.Combine(Cloud, "outer", "inside")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(nested, "example.txt"), "test content");
+        await StartAsync();
+        await UserAction("Get-ChildItem -Force | Out-Null");
+        await Until(() => Directory.Exists(Path.Combine(Root, "outer")));
+        await UserAction("Remove-Item -LiteralPath outer -Recurse -Force");
+        await Until(() => session!.Policy.Waiting.Length > 0);
+        var rules = session!.Policy;
+        var batch = Assert.Single(rules.Waiting);
+        var review = await rules.ReviewAsync(batch);
+        Assert.Contains("outer/inside/example.txt", review.Paths);
+        Assert.True(rules.Approve(review));
+        await Until(() => !Directory.Exists(Path.Combine(Cloud, "outer")));
+        Assert.Equal("test content", File.ReadAllText(Directory.EnumerateFiles(Path.Combine(Lab, "Trash"),
+            "example.txt", SearchOption.AllDirectories).Single()));
+    }
+
+    [Fact]
+    public async Task UnopenedLabVaultStaysInPlace()
+    {
+        var vault = Directory.CreateDirectory(Path.Combine(Cloud, "outer", "nested")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(vault, "vault.cryptomator"), "synthetic");
+        using var drive = new LabBackend(Lab, policy);
+        var deletion = await Assert.ThrowsAsync<DriveException>(() => drive.DeleteDirectoryAsync("", "outer"));
+        var rename = await Assert.ThrowsAsync<DriveException>(() => drive.MoveDirectoryAsync("", "outer", "moved"));
+        Assert.Equal("Protected", deletion.Code);
+        Assert.Equal("Protected", rename.Code);
+        Assert.True(File.Exists(Path.Combine(vault, "vault.cryptomator")));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(Lab, "Trash")));
+    }
+
+    [Fact]
+    public async Task PausedWorkspaceSurvivesRestartAndCanDisconnect()
+    {
+        var location = Path.Combine(home, "Desktop");
+        string path;
+        await using (var first = new Workspace(location))
+        {
+            first.SetPreferences("zh-Hans", "dark", false, true);
+            await first.StartLabAsync(true, default);
+            path = first.Profile!.Root;
+            await first.Session!.Engine.SyncNowAsync();
+            await first.PauseAsync();
+            Assert.Null(first.Session);
+            Assert.True(DrivePolicy.Registered(path));
+        }
+        try
+        {
+            await using var second = new Workspace(location);
+            Assert.True(second.Profile!.Paused);
+            Assert.Equal("zh-Hans", second.Settings.Language);
+            Assert.Equal("dark", second.Settings.Theme);
+            Assert.False(second.Settings.Motion);
+            await second.ResumeAsync(default);
+            await second.Session!.Engine.SyncNowAsync();
+            Assert.True(File.Exists(Path.Combine(second.LabCloud!, "本地笔记.txt")));
+            Assert.True(File.Exists(Path.Combine(path, "仅本机", "不会上传.txt")));
+            Assert.False(Directory.Exists(Path.Combine(second.LabCloud!, "仅本机")));
+            string copy = File.ReadAllText(Path.Combine(path, "本地笔记.txt"));
+            await second.DetachAsync();
+            Assert.Null(second.Profile);
+            Assert.False(DrivePolicy.Registered(path));
+            Assert.Equal(copy, File.ReadAllText(Path.Combine(path, "本地笔记.txt")));
+        }
+        finally { DrivePolicy.Unregister(path); }
     }
 }

@@ -1,0 +1,233 @@
+using System.Text.Json;
+using KittyDrive.Sync.Google;
+using KittyDrive.Sync.Safety;
+using OpenCfDrive.Core.CloudFiles;
+
+namespace KittyDrive.Sync.Host;
+
+public sealed record DriveProfile(string Key, string Root, string Label, string[] Exclusions, string FolderId,
+    string AccountId, bool Demo, bool Paused = false, int DeleteThreshold = 1);
+public sealed record Preferences(string Language = "system", string Theme = "system", bool Motion = true,
+    bool ToTray = true, DriveProfile? Drive = null);
+public sealed record Review(DriveProfile Profile, IntakePlan Plan, CloudCapacity? Capacity);
+
+/// <summary>The UI and tray share one owner. Closing the window never starts another provider or another watcher.</summary>
+public sealed class Workspace : IAsyncDisposable
+{
+    private readonly SemaphoreSlim changes = new(1);
+    public string Home { get; }
+    public Func<string, string>? Translate { get; set; }
+    private string SettingsPath => Path.Combine(Home, "settings.json");
+    public Preferences Settings { get; private set; }
+    public DriveProfile? Profile => Settings.Drive;
+    public DriveSession? Session { get; private set; }
+    public GoogleLogin Google { get; }
+    public string? LabCloud => Profile is { Demo: true } p ? Path.Combine(Playground(p.Key), "Simulator", "Cloud") : null;
+    public string? LabTrash => Profile is { Demo: true } p ? Path.Combine(Playground(p.Key), "Simulator", "Trash") : null;
+    private string Playground(string key) => Path.Combine(Home, "Playground", key);
+    private string State(string key) => Path.Combine(Home, "Profiles", key);
+
+    public Workspace(string home)
+    {
+        Home = Path.GetFullPath(home);
+        Settings = File.Exists(SettingsPath)
+            ? JsonSerializer.Deserialize<Preferences>(File.ReadAllText(SettingsPath)) ?? throw new DriveException("OldState")
+            : new();
+        string language = Path.Combine(Home, "language.txt");
+        if (!File.Exists(SettingsPath) && File.Exists(language) && File.ReadAllText(language).Trim() is "zh-Hans" or "en")
+            Settings = Settings with { Language = File.ReadAllText(language).Trim() };
+        if (Profile is { } profile) Validate(profile);
+        Google = new(Path.Combine(Home, "Google"));
+    }
+
+    private void Validate(DriveProfile profile)
+    {
+        if (!Guid.TryParseExact(profile.Key, "N", out _) || !Path.IsPathFullyQualified(profile.Root) ||
+            (profile.Demo
+                ? profile.Root != Path.Combine(Playground(profile.Key), "Files")
+                : Intake.Under(Home, profile.Root) || Intake.Under(profile.Root, Home)))
+            throw new DriveException("BadRoot");
+    }
+
+    private readonly object settingsLock = new();
+    private void Update(Func<Preferences, Preferences> apply)
+    {
+        lock (settingsLock)
+        {
+            Directory.CreateDirectory(Home);
+            var next = apply(Settings);
+            var tmp = SettingsPath + ".new";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(next, new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(tmp, SettingsPath, true);
+            Settings = next;
+        }
+    }
+
+    public void SetPreferences(string language, string theme, bool motion, bool tray) =>
+        Update(p => p with { Language = language, Theme = theme, Motion = motion, ToTray = tray });
+
+    private void SetProfile(DriveProfile? profile) => Update(p => p with { Drive = profile });
+
+    public static string[] Exclusions(string? value)
+    {
+        var rows = (value ?? "").Split(['\n','\r'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (rows.Any(r => Path.IsPathRooted(r) || r.Split('\\', '/').Any(s => s is "." or ".."))) throw new DriveException("BadExclusion");
+        var paths = rows.Select(DrivePolicy.Normalize).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        try { _ = new DrivePolicy(paths); }
+        catch (ArgumentException) { throw new DriveException("BadExclusion"); }
+        return paths;
+    }
+
+    public async Task<Review> PreviewAsync(string localFolder, string folderId, string? exclude,
+        bool write, int deleteThreshold, IProgress<int>? progress, CancellationToken ct)
+    {
+        if (Profile != null) throw new DriveException("DisconnectFirst");
+        var root = Intake.RootPath(localFolder);
+        if (Intake.Under(Home, root) || Intake.Under(root, Home)) throw new DriveException("BadRoot");
+        var rules = Exclusions(exclude);
+        var policy = new DrivePolicy(rules);
+        using var backend = new GoogleDrive(Google, folderId, policy, write);
+        var description = await backend.DescribeAsync(ct).ConfigureAwait(false);
+        if (description.IsDriveRoot) throw new DriveException("ChooseFolder");
+        var capacity = await backend.CapacityAsync(ct).ConfigureAwait(false);
+        var plan = await Intake.InspectAsync(root, backend, policy, progress, ct).ConfigureAwait(false);
+        var profile = new DriveProfile(Guid.NewGuid().ToString("N"), root, description.Name, rules, GoogleDrive.ParseId(folderId),
+            Google.Account!.Id, false, DeleteThreshold: deleteThreshold);
+        return new(profile, plan, capacity);
+    }
+
+    public async Task StartLabAsync(bool chinese, CancellationToken ct)
+    {
+        if (Profile != null) throw new DriveException("DisconnectFirst");
+        var id = Guid.NewGuid().ToString("N");
+        var lab = Playground(id);
+        var profile = new DriveProfile(id, Path.Combine(lab, "Files"), chinese ? "本机体验盘" : "Playground",
+            [chinese ? "仅本机" : "Local only"], "", "", true);
+        Directory.CreateDirectory(profile.Root);
+        string localOnly = Directory.CreateDirectory(Path.Combine(profile.Root, profile.Exclusions[0])).FullName;
+        await File.WriteAllTextAsync(Path.Combine(localOnly, chinese ? "不会上传.txt" : "Not uploaded.txt"),
+            chinese ? "这是排除目录。这里的改动只保留在本机，不会上传到模拟云端。"
+                    : "This folder is excluded. Edits here stay on this PC and do not upload to the simulated cloud.", ct);
+        var cloud = Directory.CreateDirectory(Path.Combine(lab, "Simulator", "Cloud")).FullName;
+        string folder = Directory.CreateDirectory(Path.Combine(cloud, chinese ? "离线资料" : "Keep offline")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(cloud, chinese ? "从这里开始.txt" : "Start here.txt"),
+            chinese ? "这是一个隔离体验盘。打开文件可以下载，右键选择“释放空间”可以移除本地内容。云端由本机另一个目录模拟。"
+                    : "Open a file to download it. Use Free up space in Explorer to return it to online-only. This drive uses a local simulator.", ct);
+        await File.WriteAllTextAsync(Path.Combine(folder, chinese ? "请尝试右键.txt" : "Try the context menu.txt"),
+            chinese ? "选择“始终保留在此设备上”，再查看资源管理器中的状态。" : "Try Always keep on this device, then check Status in Explorer.", ct);
+        byte[] sample = new byte[4 * 1024 * 1024];
+        new Random(42).NextBytes(sample);
+        await File.WriteAllBytesAsync(Path.Combine(cloud, chinese ? "空间测试.bin" : "Free space test.bin"), sample, ct);
+        await File.WriteAllTextAsync(Path.Combine(profile.Root, chinese ? "本地笔记.txt" : "My notes.txt"),
+            chinese ? "修改这份笔记，然后查看模拟云端中的副本。" : "Edit this note and check the other copy on the simulated server.", ct);
+        using var preview = new LabBackend(Path.Combine(lab, "Simulator"), new(profile.Exclusions));
+        var plan = await Intake.InspectAsync(profile.Root, preview, new(profile.Exclusions), ct: ct).ConfigureAwait(false);
+        await AttachAsync(new(profile, plan, null), ct).ConfigureAwait(false);
+    }
+
+    private IKittyBackend Backend(DriveProfile profile)
+    {
+        Validate(profile);
+        var policy = new DrivePolicy(profile.Exclusions, profile.DeleteThreshold);
+        if (profile.Demo)
+        {
+            var lab = Path.Combine(Playground(profile.Key), "Simulator");
+            if (!Directory.Exists(Path.Combine(lab, "Cloud"))) throw new DriveException("RemoteMissing");
+            return new LabBackend(lab, policy);
+        }
+        if (Google.Account == null) throw new DriveException("SignIn");
+        if (Google.Account.Id != profile.AccountId) throw new DriveException("WrongAccount");
+        return new GoogleDrive(Google, profile.FolderId, policy, true);
+    }
+
+    public async Task AttachAsync(Review review, CancellationToken ct)
+    {
+        await changes.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (Session != null || Profile != null) throw new DriveException("DisconnectFirst");
+            if (!review.Plan.CanAttach || review.Capacity?.Remaining < review.Plan.UploadBytes)
+                throw new DriveException("ReviewAgain");
+            var profile = review.Profile;
+            Validate(profile);
+            if (DrivePolicy.Registered(profile.Root)) throw new DriveException("ForeignRoot");
+            SetProfile(profile with { Paused = true });
+            try { await StartAsync(profile, review.Plan, ct).ConfigureAwait(false); }
+            catch
+            {
+                if (!DrivePolicy.Registered(profile.Root)) SetProfile(null);
+                throw;
+            }
+        }
+        finally { changes.Release(); }
+    }
+
+    private async Task StartAsync(DriveProfile profile, IntakePlan? plan, CancellationToken ct)
+    {
+        var backend = Backend(profile);
+        try
+        {
+            Session = await DriveSession.StartAsync(new(profile.Root, "Kitty Drive · " + profile.Label,
+                State(profile.Key), profile.Exclusions, profile.DeleteThreshold) { Translate = Translate }, backend, plan, ct: ct).ConfigureAwait(false);
+            SetProfile(profile with { Paused = false });
+        }
+        catch
+        {
+            if (Session != null) await StopAsync().ConfigureAwait(false);
+            else backend.Dispose();
+            throw;
+        }
+    }
+
+    public async Task ResumeAsync(CancellationToken ct)
+    {
+        await changes.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (Profile is { } profile && Session == null)
+                await StartAsync(profile, null, ct).ConfigureAwait(false);
+        }
+        finally { changes.Release(); }
+    }
+
+    private async Task StopAsync()
+    {
+        var current = Session;
+        Session = null;
+        if (current != null) await current.DisposeAsync().ConfigureAwait(false);
+    }
+
+    public async Task PauseAsync()
+    {
+        await changes.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (Profile is { } p) SetProfile(p with { Paused = true });
+            await StopAsync().ConfigureAwait(false);
+        }
+        finally { changes.Release(); }
+    }
+
+    public async Task DetachAsync()
+    {
+        await changes.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (Profile is not { } p) return;
+            if (Session is { } live && (live.Engine.Activity.Busy || live.Engine.Activity.Unsent ||
+                live.Engine.Activity.Failing > 0 || live.Policy.Waiting.Length > 0)) throw new DriveException("Pending");
+            SetProfile(p with { Paused = true });
+            await StopAsync().ConfigureAwait(false);
+            DrivePolicy.Unregister(p.Root);
+            SetProfile(null);
+        }
+        finally { changes.Release(); }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await changes.WaitAsync().ConfigureAwait(false);
+        try { await StopAsync().ConfigureAwait(false); }
+        finally { changes.Release(); }
+    }
+}

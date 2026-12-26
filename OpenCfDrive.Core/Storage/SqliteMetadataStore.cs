@@ -85,10 +85,7 @@ public sealed class SqliteMetadataStore
         // A disposed connection stays open in Microsoft.Data.Sqlite's pool and
         // keeps the file in use, so this process's own earlier reads would make
         // the delete fail as if another process held it.
-        using (var connection = new SqliteConnection($"Data Source={dbPath}"))
-        {
-            SqliteConnection.ClearPool(connection);
-        }
+        ReleasePool(dbPath);
 
         foreach (var path in new[] { dbPath, dbPath + "-journal", dbPath + "-wal", dbPath + "-shm" })
         {
@@ -99,6 +96,13 @@ public sealed class SqliteMetadataStore
         {
             Directory.Delete(DownloadsFolder(dbPath), recursive: true);
         }
+    }
+
+    /// <summary>Release only this drive's file handles when its session is closed.</summary>
+    public static void ReleasePool(string dbPath)
+    {
+        using var connection = new SqliteConnection($"Data Source={dbPath}");
+        SqliteConnection.ClearPool(connection);
     }
 
     public void Initialize()

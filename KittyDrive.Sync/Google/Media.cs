@@ -70,7 +70,8 @@ public sealed partial class GoogleDrive
     private async Task<Node?> BeforeWriteAsync(string path, CancellationToken ct)
     {
         RequireWritable();
-        observed.TryGetValue(path, out var expected);
+        if (!observed.TryGetValue(path, out var expected) && paths.TryGetValue(path, out var listed))
+            expected = new(listed.Id, listed.Version);
         var node = await ResolveAsync(path, ct, true).ConfigureAwait(false);
         if (expected != null && (expected.Id != node?.Id || expected.Version != node?.Version))
             throw new DriveException("Changed");

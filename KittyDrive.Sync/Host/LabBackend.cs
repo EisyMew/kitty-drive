@@ -11,10 +11,12 @@ public sealed class LabBackend : DriveBackend
     private readonly string server;
     private readonly string trash;
     private readonly string staging;
+    private readonly DrivePolicy filter;
     public override string RemoteKey { get; }
 
     public LabBackend(string lab, DrivePolicy policy, bool writable = true) : base(policy, writable)
     {
+        filter = policy;
         lab = Path.GetFullPath(lab);
         server = Path.Combine(lab, "Cloud");
         trash = Path.Combine(lab, "Trash");
@@ -69,10 +71,12 @@ public sealed class LabBackend : DriveBackend
     protected override async Task<IReadOnlyList<CloudItem>> ListAsync(string folder, CancellationToken ct)
     {
         var result = new List<CloudItem>();
-        foreach (string path in Directory.EnumerateFileSystemEntries(Resolve(folder)))
+        var paths = Directory.GetFileSystemEntries(Resolve(folder));
+        if (paths.Any(p => p.EndsWith(".cryptomator", StringComparison.OrdinalIgnoreCase))) throw new DriveException("Protected");
+        foreach (string path in paths)
         {
             ct.ThrowIfCancellationRequested();
-            if (DrivePolicy.IsTemporary(Path.GetFileName(path))) continue;
+            if (filter.Excluded(Join(folder, Path.GetFileName(path)))) continue;
             if (await FindAsync(Join(folder, Path.GetFileName(path)), ct).ConfigureAwait(false) is { } item) result.Add(item);
         }
         return result;
@@ -110,11 +114,18 @@ public sealed class LabBackend : DriveBackend
         finally { File.Delete(partial); }
     }
 
+    internal override Task<RemovalEntry[]> InspectRemovalAsync(string path, CancellationToken ct) =>
+        Task.FromResult(RemovalReview.OnDisk(server, Checked(path), filter, ct));
+
     protected override Task MoveAsync(string from, string to, bool directory, CancellationToken ct)
     {
         var a = Resolve(from);
         var b = Resolve(to);
-        if (directory) Directory.Move(a, b);
+        if (directory)
+        {
+            _ = RemovalReview.OnDisk(server, from, filter, ct);
+            Directory.Move(a, b);
+        }
         else if (File.Exists(b) && !a.Equals(b, StringComparison.OrdinalIgnoreCase)) File.Replace(a, b, BackupPath());
         else File.Move(a, b);
         return Task.CompletedTask;
@@ -125,7 +136,9 @@ public sealed class LabBackend : DriveBackend
         var full = Resolve(path);
         if (directory && Directory.Exists(full))
         {
-            if (!onlyEmpty || !Directory.EnumerateFileSystemEntries(full).Any()) Directory.Move(full, BackupPath());
+            if (onlyEmpty && Directory.EnumerateFileSystemEntries(full).Any()) return Task.CompletedTask;
+            if (!onlyEmpty) VerifyRemoval(path, RemovalReview.OnDisk(server, path, filter, ct));
+            Directory.Move(full, BackupPath());
         }
         else if (!directory && File.Exists(full)) File.Move(full, BackupPath());
         return Task.CompletedTask;

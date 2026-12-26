@@ -10,6 +10,7 @@ namespace KittyDrive.Sync.Host;
 
 public sealed record SessionOptions(string Folder, string Label, string DataDirectory, string[] Exclusions, int DeleteThreshold = 5)
 {
+    public Func<string, string>? Translate { get; init; }
     public string StateFile => Path.Combine(DataDirectory, "state", SyncStatePaths.NameOf(Folder) + ".db");
     internal string RuleKey => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
         string.Join('\0', Exclusions.Select(DrivePolicy.Normalize).Order(StringComparer.OrdinalIgnoreCase)))));
@@ -20,6 +21,7 @@ public sealed class DriveSession : IAsyncDisposable
     private readonly FileStream singleton;
     private readonly ConcurrentQueue<string> errors = new();
     private readonly CancellationTokenSource stop = new();
+    private readonly ChangeMonitor monitor;
     private Task? changeReader;
     private bool disposed;
     public SessionOptions Options { get; }
@@ -27,7 +29,10 @@ public sealed class DriveSession : IAsyncDisposable
     public CloudSyncEngine Engine { get; }
     public DrivePolicy Policy { get; }
     public string[] RecentErrors => errors.ToArray();
-    public DateTimeOffset? LastCheck { get; private set; }
+    public DateTimeOffset? LastCheck => monitor.State.LastSuccess;
+    public string? CheckError => monitor.State.Error;
+    public bool HasSyncErrors => monitor.HasSyncErrors;
+    public Task CheckNowAsync(CancellationToken ct) => monitor.CheckAsync(true, ct);
     public int Tracked => new SqliteMetadataStore(Options.StateFile).Count();
 
     private DriveSession(SessionOptions options, IKittyBackend backend, FileStream lease, DrivePolicy policy, Action<string>? log)
@@ -38,8 +43,10 @@ public sealed class DriveSession : IAsyncDisposable
         singleton = lease;
         Engine = new CloudSyncEngine(options.Folder, backend.RemoteKey, null, options.StateFile, log, driveName: options.Label,
             windows: new ExplorerWindows(log), reads: new FolderReads(log), backend: backend, policy: policy);
+        monitor = new ChangeMonitor(backend, Engine.SyncNowAsync);
         Engine.ProblemReported += message =>
         {
+            monitor.ReportSyncIssue();
             errors.Enqueue(message);
             while (errors.Count > 12) errors.TryDequeue(out _);
         };
@@ -49,6 +56,7 @@ public sealed class DriveSession : IAsyncDisposable
         Action<string>? log = null, CancellationToken ct = default)
     {
         // New roots require an approved plan, including empty roots. Reconnect only to a registration we own.
+        if (!backend.Writable) throw new DriveException("ReadOnly");
         Intake.ExposePlaceholders();
         string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.Folder));
         if (Intake.Under(options.DataDirectory, root) || Intake.Under(root, options.DataDirectory))
@@ -84,7 +92,7 @@ public sealed class DriveSession : IAsyncDisposable
                 store.SetConfig("KittyRules", options.RuleKey);
                 store.SetConfig("KittyReady", "yes");
                 attached = true;
-            });
+            }) { Translate = options.Translate, Server = backend as DriveBackend };
             running = new DriveSession(options, backend, lease, policy, log);
             var initialized = await running.Engine.InitializeAsync(ct).ConfigureAwait(false);
             if (!initialized.Connected || !initialized.Registered) throw new DriveException("RegistrationFailed");
@@ -114,16 +122,7 @@ public sealed class DriveSession : IAsyncDisposable
         {
             do
             {
-                try
-                {
-                    if (await Backend.ChangedAsync(stop.Token).ConfigureAwait(false))
-                        await Engine.SyncNowAsync().ConfigureAwait(false);
-                    LastCheck = DateTimeOffset.Now;
-                }
-                catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException)
-                {
-                    // The engine still polls opened folders and tracks connectivity itself.
-                }
+                await monitor.CheckAsync(false, stop.Token).ConfigureAwait(false);
             } while (await timer.WaitForNextTickAsync(stop.Token).ConfigureAwait(false));
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
@@ -143,6 +142,7 @@ public sealed class DriveSession : IAsyncDisposable
         }
         finally
         {
+            SqliteMetadataStore.ReleasePool(Options.StateFile);
             singleton.Dispose();
             stop.Dispose();
         }

@@ -6,16 +6,30 @@ using Windows.Storage.Provider;
 
 namespace KittyDrive.Sync.Safety;
 
-public sealed record PendingDeletion(string Key, bool OnServer, IReadOnlyList<string> Paths, string Scope);
+public sealed record PendingDeletion(string Key, bool OnServer, IReadOnlyList<string> Paths, string Scope, bool Protected = false);
 
 /// <summary>Never authorize a future delete with a blanket "yes". Approval is for one exact plan.</summary>
 public sealed class DrivePolicy : ISyncPolicy
 {
     public const string Provider = "KittyDrive";
     private readonly string[] exclusions;
+    private string? mounted;
+    public Func<string, string>? Translate { get; init; }
+    public string FormatItemState(string value, bool failure)
+    {
+        if (Translate == null) return value;
+        return Translate(failure ? "Failed" : value switch
+        {
+            "Waiting to upload" => "ShellWaiting",
+            "Open in another program" => "ShellBusy",
+            "Conflict copy" => "Conflict",
+            _ => "Syncing"
+        });
+    }
     private readonly object gate = new();
     private readonly Dictionary<string, PendingDeletion> pending = [];
-    private readonly HashSet<string> approved = [];
+    private readonly Dictionary<string, RemovalReview> approved = [];
+    internal DriveBackend? Server { get; init; }
     private readonly Queue<DateTime> recent = new();
     private readonly int threshold;
     private readonly Action? afterRegister;
@@ -54,18 +68,91 @@ public sealed class DrivePolicy : ISyncPolicy
         return exclusions.Any(x => Names.Equals(x, path) || path.StartsWith(x + "/", StringComparison.OrdinalIgnoreCase));
     }
 
+    public bool LocalProtected(string relative)
+    {
+        if (Excluded(relative)) return true;
+        if (mounted == null || relative is "" or ".") return false;
+        string path = mounted;
+        foreach (var component in Normalize(relative).Split('/'))
+        {
+            if (CloudPlaceholderService.IsLink(path) || Vault(path)) return true;
+            path = Path.Combine(path, component);
+        }
+        return CloudPlaceholderService.IsLink(path) || (Directory.Exists(path) && Vault(path));
+    }
+
+    internal static bool Vault(string folder) => File.Exists(Path.Combine(folder, "vault.cryptomator")) ||
+        File.Exists(Path.Combine(folder, "masterkey.cryptomator"));
+
+    // The engine's recursive folder removal is safe only when it owns every item.
+    // Inspect names first and never follow a reparse point to a different tree.
+    public bool ProtectedTree(string relative)
+    {
+        if (ContainsExclusion(relative) || LocalProtected(relative)) return true;
+        if (mounted == null) return false;
+        var start = Path.Combine(mounted, Normalize(relative).Replace('/', '\\'));
+        if (!Directory.Exists(start)) return false;
+        var pending = new Stack<string>();
+        pending.Push(start);
+        try
+        {
+            while (pending.TryPop(out var folder))
+            {
+                if (CloudPlaceholderService.IsLink(folder) || Vault(folder)) return true;
+                foreach (var path in Directory.EnumerateFileSystemEntries(folder))
+                {
+                    if (Excluded(Path.GetRelativePath(mounted, path)) || CloudPlaceholderService.IsLink(path)) return true;
+                    if (Directory.Exists(path)) pending.Push(path);
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return true; }
+        return false;
+    }
+
     public bool ContainsExclusion(string relative) =>
         exclusions.Any(x => x.StartsWith(Normalize(relative) + "/", StringComparison.OrdinalIgnoreCase));
 
     public PendingDeletion[] Waiting { get { lock (gate) return pending.Values.ToArray(); } }
 
-    public bool Approve(string key)
+    public async Task<RemovalReview> ReviewAsync(PendingDeletion batch, CancellationToken ct = default)
     {
-        lock (gate) return pending.ContainsKey(key) && approved.Add(key);
+        lock (gate)
+        {
+            if (!pending.TryGetValue(batch.Key, out var current) || !ReferenceEquals(current, batch))
+                throw new DriveException("Changed");
+            if (batch.Protected) throw new DriveException("Protected");
+        }
+
+        var trees = new Dictionary<string, RemovalEntry[]>(StringComparer.Ordinal);
+        foreach (var name in batch.Paths.Where(n => n.EndsWith('/')))
+        {
+            string path = Normalize(name);
+            if (batch.OnServer && Server != null)
+                trees[path] = await Server.InspectRemovalAsync(path, ct).ConfigureAwait(false);
+            else if (!batch.OnServer && mounted != null)
+                trees[path] = RemovalReview.OnDisk(mounted, path, this, ct);
+            else throw new DriveException("ReviewAgain");
+        }
+        return new RemovalReview(batch, trees);
+    }
+
+    public bool Approve(RemovalReview review)
+    {
+        var batch = review.Batch;
+        lock (gate) return pending.TryGetValue(batch.Key, out var item) && ReferenceEquals(item, batch) &&
+            !item.Protected && approved.TryAdd(batch.Key, review);
+    }
+
+    internal bool Approve(string key)
+    {
+        lock (gate) return pending.TryGetValue(key, out var batch) && !batch.Paths.Any(n => n.EndsWith('/')) &&
+            Approve(new RemovalReview(batch, new()));
     }
 
     public bool CanApplyDeletes(bool onServer, IReadOnlyList<string> paths, string scope = "")
     {
+        bool blocked = paths.Any(p => p.EndsWith('/') ? ProtectedTree(p) : LocalProtected(p));
         lock (gate)
         {
             // A local plan is a complete snapshot; upstream listings describe just one directory.
@@ -74,13 +161,30 @@ public sealed class DrivePolicy : ISyncPolicy
                 RemoveStale(onServer, scope, null);
                 return true;
             }
-            if (paths.Any(Excluded) || paths.Any(ContainsExclusion)) return false;
             var names = paths.Order(StringComparer.Ordinal).ToArray();
             var id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
                 (onServer ? "server" : "local") + "\0" + string.Join('\0', names))));
             RemoveStale(onServer, scope, id);
-            if (approved.Remove(id))
+            if (blocked)
             {
+                approved.Remove(id);
+                pending[id] = new(id, onServer, names, scope, true);
+                return false;
+            }
+            if (pending.TryGetValue(id, out var previous) && previous.Protected) pending.Remove(id);
+            if (approved.Remove(id, out var confirmation))
+            {
+                if (onServer) Server?.SetRemovalReview(confirmation);
+                else
+                {
+                    try
+                    {
+                        foreach (var (path, snapshot) in confirmation.Trees)
+                            if (mounted == null || !snapshot.SequenceEqual(RemovalReview.OnDisk(mounted, path, this, default)))
+                                return false;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+                }
                 pending.Remove(id);
                 return true;
             }
@@ -114,8 +218,9 @@ public sealed class DrivePolicy : ISyncPolicy
     {
         if (SyncRootRegistrar.IsSyncRoot(path) && !Registered(path))
             throw new InvalidOperationException("Foreign sync root");
+        mounted = Path.GetFullPath(path);
         var name = string.IsNullOrWhiteSpace(label) ? "Kitty Drive" : label;
-        SyncRootRegistrar.RegisterWithShell(path, ShellId(path), name, [..rootId.ToByteArray(), ..providerId.ToByteArray()]);
+        SyncRootRegistrar.RegisterWithShell(path, ShellId(path), name, [..rootId.ToByteArray(), ..providerId.ToByteArray()], Translate?.Invoke("ShellState") ?? "Kitty Drive");
         afterRegister?.Invoke();
         return new(true, "Kitty Drive registered.", true);
     }

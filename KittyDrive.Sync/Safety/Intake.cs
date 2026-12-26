@@ -12,7 +12,8 @@ public sealed record IntakeRow(string Relative, IntakeKind Kind, long Size, Loca
 public sealed record IntakePlan(string Root, string Remote, IReadOnlyList<IntakeRow> Items)
 {
     public int Count(IntakeKind kind) => Items.Count(i => i.Kind == kind);
-    public bool CanAttach => !Items.Any(i => i.Kind is IntakeKind.Blocked or IntakeKind.Conflict);
+    public bool ReadOnly { get; init; }
+    public bool CanAttach => !ReadOnly && !Items.Any(i => i.Kind is IntakeKind.Blocked or IntakeKind.Conflict);
     public bool Existing => Items.Any(i => i.Kind is not IntakeKind.Online);
     public long UploadBytes => Items.Where(i => i.Kind == IntakeKind.Upload).Sum(i => i.Size);
 
@@ -20,7 +21,7 @@ public sealed record IntakePlan(string Root, string Remote, IReadOnlyList<Intake
     public bool SameContents(IntakePlan next)
     {
         static object Key(IntakeRow r) => (r.Relative, r.Kind, r.Size, r.Local, r.Cloud?.Hash, r.Cloud?.ModifiedTime, r.Cloud?.IsDirectory);
-        return Root == next.Root && Remote == next.Remote && Items.Count == next.Items.Count &&
+        return Root == next.Root && Remote == next.Remote && ReadOnly == next.ReadOnly && Items.Count == next.Items.Count &&
             Items.OrderBy(r => r.Relative, StringComparer.Ordinal).Select(Key)
                 .SequenceEqual(next.Items.OrderBy(r => r.Relative, StringComparer.Ordinal).Select(Key));
     }
@@ -132,16 +133,14 @@ public static class Intake
 
                 if (directory)
                 {
-                    var kind = peer != null ? IntakeKind.Folder : backend.Writable ? IntakeKind.Upload : IntakeKind.Blocked;
+                    var kind = peer != null ? IntakeKind.Folder : IntakeKind.Upload;
                     rows.Add(new(relative, kind, 0, Cloud: peer));
                     queue.Enqueue((relative, peer != null));
                     continue;
                 }
 
                 var ver = LocalFileVersion.At(path) ?? throw new DriveException("FileBusy");
-                var decision = peer == null
-                    ? (backend.Writable ? IntakeKind.Upload : IntakeKind.Blocked)
-                    : IntakeKind.Conflict;
+                var decision = peer == null ? IntakeKind.Upload : IntakeKind.Conflict;
                 if (peer != null && peer.Size == ver.Length && peer.Hash != null)
                 {
                     await using var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -156,7 +155,7 @@ public static class Intake
                 rows.Add(new(item.Path, IntakeKind.Online, item.Size, Cloud: item));
             progress?.Report(rows.Count);
         }
-        return new(root, backend.RemoteKey, rows);
+        return new(root, backend.RemoteKey, rows) { ReadOnly = !backend.Writable };
     }
 
     /// <summary>Called only after the user approved an unchanged, clean plan. No dehydrate, delete or network write here.</summary>

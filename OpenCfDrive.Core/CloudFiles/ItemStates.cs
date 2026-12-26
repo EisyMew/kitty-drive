@@ -63,8 +63,8 @@ public sealed class ItemStates : IDisposable
 
     /// <param name="log">Told each state shown, and what could not be.</param>
     /// <param name="listing">Called with a folder before the shell lists it, to find a file in it; what it gives is disposed once that is over.</param>
-    public ItemStates(Action<string>? log = null, Func<string, IDisposable?>? listing = null)
-        : this(new ShellItemStateWriter(listing: listing), log)
+    public ItemStates(Action<string>? log = null, Func<string, IDisposable?>? listing = null, ISyncPolicy? policy = null)
+        : this(new ShellItemStateWriter(listing: listing, policy: policy), log)
     {
     }
 
@@ -350,7 +350,7 @@ public sealed class ItemStates : IDisposable
 /// </summary>
 /// <param name="itemChanged">Told the item's path once its state is written (default <see cref="ShellNotify.ItemChanged"/>).</param>
 /// <param name="listing">See <see cref="ItemStates"/>: the shell lists the folder an item is in to find it, as a program would.</param>
-internal sealed class ShellItemStateWriter(Action<string>? itemChanged = null, Func<string, IDisposable?>? listing = null) : IItemStateWriter
+internal sealed class ShellItemStateWriter(Action<string>? itemChanged = null, Func<string, IDisposable?>? listing = null, ISyncPolicy? policy = null) : IItemStateWriter
 {
     private readonly Action<string> _itemChanged = itemChanged ?? ShellNotify.ItemChanged;
 
@@ -376,7 +376,7 @@ internal sealed class ShellItemStateWriter(Action<string>? itemChanged = null, F
                 new StorageProviderItemProperty
                 {
                     Id = SyncRootRegistrar.StatePropertyId,
-                    Value = state.Value,
+                    Value = policy?.FormatItemState(state.Value, state.Failure) ?? state.Value,
                     IconResource = state.IconResource,
                 },
             ];

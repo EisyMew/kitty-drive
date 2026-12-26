@@ -314,7 +314,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             LookForUnsent();
             _scheduler?.RequestLocalRun();
         };
-        _itemStates = new ItemStates(log, listing: folder => _reads?.LetGoOf(folder));
+        _itemStates = new ItemStates(log, listing: folder => _reads?.LetGoOf(folder), policy);
         _itemStates.FailingChanged += OnActivityChanged;
 
         // The metadata DB and its SQLite side files are engine state, never
@@ -654,7 +654,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             var path = Path.GetFullPath(localPath);
             return _stateFiles.Contains(path) || _keptVersions.Holds(path) ||
-                   (_policy is not null && _policy.Excluded(Path.GetRelativePath(_syncRootPath, path)));
+                   (_policy is not null && _policy.LocalProtected(Path.GetRelativePath(_syncRootPath, path)));
         }
         catch (ArgumentException)
         {
@@ -2577,7 +2577,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     /// <summary>rclone's answer for a folder the server does not have (404).</summary>
     private static bool IsNotFound(Exception ex) =>
-        ex is System.Net.Http.HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound } ||
+        ex is DirectoryNotFoundException or System.Net.Http.HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound } ||
         (ex.InnerException is { } inner && IsNotFound(inner));
 
     /// <summary>
@@ -2815,6 +2815,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             if (Directory.Exists(record.LocalPath))
             {
+                if (_policy?.ProtectedTree(record.RemotePath) == true) return;
                 LocalDelete.Folder(record.LocalPath);
             }
 
@@ -4861,6 +4862,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private async Task<IReadOnlyList<string>> CreateRemoteFolderAsync(string localPath)
     {
+        if (_policy is not null && IsStateFile(localPath)) return [];
         if (!Directory.Exists(localPath))
         {
             return []; // renamed or deleted meanwhile
@@ -5095,6 +5097,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     public async Task<bool> UploadAsync(string localPath, CancellationToken cancellationToken = default)
     {
+        if (_policy is not null && IsStateFile(localPath)) return false;
         _notCopiedAside.TryRemove(localPath, out _);
         _conflicts.Found(localPath); // sent or not, it is one: also in a folder not sent yet that was moved
         if (!File.Exists(localPath))

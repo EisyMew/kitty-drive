@@ -120,7 +120,7 @@ public sealed class SyncRootRegistrar
         return $"{ProviderName}!{sid}!{hash}";
     }
 
-    internal static void RegisterWithShell(string syncRootPath, string shellId, string displayName, byte[] context)
+    internal static void RegisterWithShell(string syncRootPath, string shellId, string displayName, byte[] context, string? stateName = null)
     {
         var folder = StorageFolder.GetFolderFromPathAsync(Path.GetFullPath(syncRootPath)).AsTask().GetAwaiter().GetResult();
 
@@ -154,7 +154,7 @@ public sealed class SyncRootRegistrar
         info.StorageProviderItemPropertyDefinitions.Add(new StorageProviderItemPropertyDefinition
         {
             Id = StatePropertyId,
-            DisplayNameResource = StatePropertyDisplayName,
+            DisplayNameResource = stateName ?? StatePropertyDisplayName,
         });
 
         // Registering an id that already exists updates it in place, which

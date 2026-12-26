@@ -25,8 +25,14 @@ public sealed partial class GoogleDrive
         RequireWritable();
         var target = await BeforeWriteAsync(to, ct).ConfigureAwait(false);
         if (target != null) throw new DriveException("Changed");
-        var source = await ResolveAsync(from, ct, true).ConfigureAwait(false) ?? throw new DriveException("RemoteMissing");
+        var source = await BeforeWriteAsync(from, ct).ConfigureAwait(false) ?? throw new DriveException("RemoteMissing");
         if (source.Folder != directory || !source.CanRename) throw new DriveException("Permission");
+        if (directory)
+        {
+            await InspectTreeAsync(source, from, ct).ConfigureAwait(false);
+            await VerifyBeforeCommitAsync(from, source, ct).ConfigureAwait(false);
+            await VerifyBeforeCommitAsync(to, null, ct).ConfigureAwait(false);
+        }
         var parent = await FolderAsync(Parent(to), ct).ConfigureAwait(false);
         var options = Query;
         if (parent.Id != source.ParentId)
@@ -43,6 +49,41 @@ public sealed partial class GoogleDrive
         observed[to] = new(result.Id, result.Version);
     }
 
+    // A single Drive API call affects every child, including branches never expanded in Explorer.
+    // Read unfiltered names and capabilities, stop before descending into any protected subtree.
+    internal override async Task<RemovalEntry[]> InspectRemovalAsync(string path, CancellationToken ct)
+    {
+        var root = await ResolveAsync(Checked(path), ct, true).ConfigureAwait(false);
+        if (root is not { Folder: true }) throw new DriveException("Changed");
+        return await InspectTreeAsync(root, path, ct).ConfigureAwait(false);
+    }
+
+    private async Task<RemovalEntry[]> InspectTreeAsync(Node root, string path, CancellationToken ct)
+    {
+        static RemovalEntry Entry(string name, Node node) => new(name + (node.Folder ? "/" : ""), node.Id + "/" + node.Version);
+        var result = new List<RemovalEntry> { Entry(path, root) };
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var folders = new Stack<(Node Folder, string Path)>();
+        folders.Push((root, path));
+        while (folders.TryPop(out var item))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!seen.Add(item.Folder.Id)) throw new DriveException("Incomplete");
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var child in await ChildrenAsync(item.Folder, null, ct).ConfigureAwait(false))
+            {
+                string relative = Join(item.Path, child.Name);
+                if (!DrivePolicy.SafeComponent(child.Name) || filter.Excluded(relative))
+                    throw new DriveException("Protected");
+                if (!names.Add(child.Name)) throw new DriveException("DuplicateName");
+                Supported(child);
+                result.Add(Entry(relative, child));
+                if (child.Folder) folders.Push((child, relative));
+            }
+        }
+        return result.OrderBy(r => r.Path, StringComparer.Ordinal).ToArray();
+    }
+
     protected override async Task TrashAsync(string path, bool directory, bool onlyEmpty, CancellationToken ct)
     {
         var node = await BeforeWriteAsync(path, ct).ConfigureAwait(false);
@@ -50,9 +91,12 @@ public sealed partial class GoogleDrive
         if (node.Folder != directory || !node.CanTrash || node.Id == folder) throw new DriveException("Permission");
         if (directory)
         {
-            var children = await ChildrenAsync(node, null, ct).ConfigureAwait(false);
-            if (children.Count > 0 && onlyEmpty) return;
-            if (children.Any(n => filter.Excluded(Join(path, n.Name)))) throw new DriveException("Protected");
+            if (onlyEmpty)
+            {
+                if ((await ChildrenAsync(node, null, ct).ConfigureAwait(false)).Count != 0) return;
+            }
+            else VerifyRemoval(path, await InspectTreeAsync(node, path, ct).ConfigureAwait(false));
+            await VerifyBeforeCommitAsync(path, node, ct).ConfigureAwait(false);
         }
         var result = await api.WriteAsync(HttpMethod.Patch, "files/" + node.Id + "?supportsAllDrives=true&fields=id,trashed",
             new { trashed = true }, ct).ConfigureAwait(false);

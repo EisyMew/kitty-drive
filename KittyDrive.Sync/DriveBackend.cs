@@ -11,6 +11,22 @@ namespace KittyDrive.Sync;
 public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBackend
 {
     private long received;
+    private readonly ConcurrentDictionary<string, RemovalEntry[]> approvals = new(StringComparer.Ordinal);
+
+    internal abstract Task<RemovalEntry[]> InspectRemovalAsync(string path, CancellationToken ct);
+
+    internal void SetRemovalReview(RemovalReview review)
+    {
+        approvals.Clear();
+        foreach (var pair in review.Trees) approvals[pair.Key] = pair.Value;
+    }
+
+    private protected void VerifyRemoval(string path, RemovalEntry[] current)
+    {
+        if (!approvals.TryRemove(path, out var approved) || !approved.SequenceEqual(current))
+            throw new DriveException("Changed");
+    }
+
     private readonly ConcurrentDictionary<string, (long Bytes, double Speed)> transfers = new();
     public long BytesFetched => Interlocked.Read(ref received);
     public bool Writable { get; } = writable;

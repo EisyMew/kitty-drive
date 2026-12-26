@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Web;
 using KittyDrive.Sync;
 using KittyDrive.Sync.Google;
+using KittyDrive.Sync.Host;
 using KittyDrive.Sync.Safety;
 using OpenCfDrive.Core.Configuration;
 using OpenCfDrive.Core.Services;
@@ -24,7 +25,7 @@ public sealed class KittyGoogleTests : IDisposable
     private const string TestGrant = "synthetic-grant";
     private readonly string temp = Path.Combine(Environment.GetEnvironmentVariable("KITTY_TEST_HOME") ?? Path.GetTempPath(),
         "KittyDriveTests", Guid.NewGuid().ToString("N"));
-    private readonly Dictionary<string, object> entries = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> entries = new();
     private int writes;
     private Func<HttpRequestMessage, Task<HttpResponseMessage>>? handler;
     private readonly HttpClient client;
@@ -51,10 +52,10 @@ public sealed class KittyGoogleTests : IDisposable
     }
 
     private static object FileRow(string id, string name, long length = 5, string parent = Root, bool folder = false,
-        string version = "2", string? mime = null) => new
+        string version = "2", string? mime = null, string? digest = null, string? time = null) => new
     {
-        id, name, parents = new[] { parent }, size = length.ToString(), modifiedTime = "2026-02-03T14:35:45.003Z",
-        version, sha256Checksum = new string('a', 64), headRevisionId = Revision, trashed = false,
+        id, name, parents = new[] { parent }, size = length.ToString(), modifiedTime = time ?? "2026-02-03T14:35:45.003Z",
+        version, sha256Checksum = digest ?? new string('a', 64), headRevisionId = Revision, trashed = false,
         mimeType = mime ?? (folder ? "application/vnd.google-apps.folder" : "application/octet-stream"),
         capabilities = new { canListChildren = true, canDownload = true, canAddChildren = true, canEdit = true, canRename = true, canTrash = true }
     };
@@ -71,12 +72,201 @@ public sealed class KittyGoogleTests : IDisposable
         else if (path == "/drive/v3/files/" + Root) return Json(FileRow(Root, "Cat", parent: "parent", folder: true));
         else if (path == "/drive/v3/files" && HttpUtility.ParseQueryString(req.RequestUri.Query)["q"] is { } q)
         {
-            Assert.Contains($"'{Root}' in parents", q);
+            if (!q.StartsWith($"'{Root}' in parents")) return await handler!(req);
             Assert.Contains("trashed = false", q);
             if (q.Contains("name = '"))
                 return Json(new { files = entries.Where(kv => q.EndsWith("'" + kv.Key.Replace("'", "\\'") + "'")).Select(kv => kv.Value) });
         }
         return handler != null ? await handler(req) : throw new InvalidOperationException("Unexpected request: " + path);
+    }
+
+    [Fact]
+    public async Task ReadOnlyPlanShowsUploadCostWithoutAllowingAttachment()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(temp, "Mount")).FullName;
+        using var drive = Drive(write: false);
+        await File.WriteAllBytesAsync(Path.Combine(root, "local.txt"), new byte[137]);
+        handler = _ => Task.FromResult(Json(new { files = Array.Empty<object>() }));
+        var plan = await Intake.InspectAsync(root, drive, new DrivePolicy());
+        Assert.True(plan.ReadOnly);
+        Assert.False(plan.CanAttach);
+        Assert.Equal(1, plan.Count(IntakeKind.Upload));
+        Assert.Equal(137, plan.UploadBytes);
+        var error = await Assert.ThrowsAsync<DriveException>(() =>
+            DriveSession.StartAsync(new(root, "Preview", Path.Combine(temp, "Data"), []), drive, plan));
+        Assert.Equal("ReadOnly", error.Code);
+        Assert.False(DrivePolicy.Registered(root));
+        Assert.Equal(0, writes);
+    }
+
+    [Fact]
+    public async Task FailedPollKeepsLastSuccessfulCheckAndRecoversOnManualRetry()
+    {
+        using var drive = Drive();
+        int syncs = 0;
+        var monitor = new ChangeMonitor(drive, () => { syncs++; return Task.CompletedTask; });
+        handler = _ => Task.FromResult(Json(new { startPageToken = "100" }));
+        await monitor.CheckAsync(false, default);
+        var first = monitor.State.LastSuccess;
+        Assert.NotNull(first);
+        handler = _ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        await monitor.CheckAsync(true, default);
+        Assert.Equal("SignIn", monitor.State.Error);
+        Assert.Equal(first, monitor.State.LastSuccess);
+        handler = _ => throw new HttpRequestException("unreachable");
+        await monitor.CheckAsync(false, default);
+        Assert.Equal("Offline", monitor.State.Error);
+        Assert.Equal(first, monitor.State.LastSuccess);
+        Assert.Equal(0, syncs);
+        monitor.ReportSyncIssue();
+        handler = _ => Task.FromResult(Json(new { changes = Array.Empty<object>(), newStartPageToken = "101" }));
+        await monitor.CheckAsync(false, default);
+        Assert.Null(monitor.State.Error);
+        Assert.True(monitor.HasSyncErrors);
+        await monitor.CheckAsync(true, default);
+        Assert.False(monitor.HasSyncErrors);
+        Assert.Equal(1, syncs);
+    }
+
+    [Fact]
+    public async Task GoogleProtocolRoundTripUsesWindowsJournalHydrationAndTrashReview()
+    {
+        // The real Google adapter talks only to the in-memory HttpMessageHandler.
+        const string name = "draft.txt";
+        const string id = "entry123";
+        var root = Directory.CreateDirectory(Path.Combine(temp, "Mount")).FullName;
+        var path = Path.Combine(root, name);
+        var options = new SessionOptions(root, "Kitty Drive round trip", Path.Combine(temp, "Data"), [], 1);
+        var content = Encoding.UTF8.GetBytes("local draft");
+        await File.WriteAllBytesAsync(path, content);
+        string? sentTime = null;
+        int uploads = 0, downloads = 0, trashed = 0;
+        string Digest(byte[] data) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)).ToLowerInvariant();
+        using var drive = Drive();
+        var reply = Encoding.UTF8.GetBytes("new version from the server");
+        handler = async req =>
+        {
+            var uri = req.RequestUri!;
+            if (req.Method == HttpMethod.Get)
+            {
+                if (uri.AbsolutePath == "/drive/v3/files") return Json(new { files = entries.Values });
+                if (uri.AbsolutePath == "/drive/v3/changes/startPageToken") return Json(new { startPageToken = "first" });
+                if (uri.AbsolutePath == "/drive/v3/changes") return Json(new { changes = Array.Empty<object>(), newStartPageToken = "next" });
+                if (uri.AbsolutePath == "/drive/v3/files/" + id) return Json(entries[name]);
+                Assert.Equal("/drive/v3/files/" + id + "/revisions/" + Revision, uri.AbsolutePath);
+                Interlocked.Increment(ref downloads);
+                Assert.Equal($"bytes=0-{reply.Length - 1}", req.Headers.Range?.ToString());
+                var media = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(reply) };
+                media.Content.Headers.ContentRange = new(0, reply.Length - 1, reply.Length);
+                return media;
+            }
+            if (req.Method == HttpMethod.Post)
+            {
+                Assert.Equal("/upload/drive/v3/files", uri.AbsolutePath);
+                var meta = await req.Content!.ReadFromJsonAsync<JsonElement>();
+                Assert.Equal(name, meta.GetProperty("name").GetString());
+                Assert.Equal(Root, meta.GetProperty("parents")[0].GetString());
+                sentTime = meta.GetProperty("modifiedTime").GetString();
+                return new(HttpStatusCode.OK) { Headers = { Location = new Uri(DriveTransport.Upload + "?upload_id=local") } };
+            }
+            if (req.Method == HttpMethod.Put)
+            {
+                Assert.Equal(content, await req.Content!.ReadAsByteArrayAsync());
+                Interlocked.Increment(ref uploads);
+                return Json(entries[name] = FileRow(id, name, content.Length, digest: Digest(content), time: sentTime));
+            }
+            Assert.Equal(HttpMethod.Patch, req.Method);
+            Assert.Equal("/drive/v3/files/" + id, uri.AbsolutePath);
+            var metadata = await req.Content!.ReadFromJsonAsync<JsonElement>();
+            Assert.True(metadata.GetProperty("trashed").GetBoolean());
+            Interlocked.Increment(ref trashed);
+            entries.TryRemove(name, out _);
+            return Json(new { id, trashed = true });
+        };
+        try
+        {
+            var plan = await Intake.InspectAsync(root, drive, new DrivePolicy());
+            Assert.Equal(IntakeKind.Upload, Assert.Single(plan.Items).Kind);
+            await using var session = await DriveSession.StartAsync(options, drive, plan);
+            var cf = new OpenCfDrive.Core.CloudFiles.CloudPlaceholderService();
+            async Task Until(Func<bool> condition)
+            {
+                for (int n = 0; n < 20 && !condition(); ++n)
+                {
+                    await session.CheckNowAsync(default).WaitAsync(TimeSpan.FromSeconds(15));
+                    await Task.Delay(250);
+                }
+                Assert.True(condition(), string.Join(" | ", session.RecentErrors));
+            }
+            await KittyIntegrationTests.InExplorerAsync(root, "Get-ChildItem -Force | Out-Null");
+            await Until(() => entries.ContainsKey(name) && cf.QueryState(path).InSync);
+            Assert.Equal(1, uploads);
+            Assert.NotNull(sentTime);
+            entries[name] = FileRow(id, name, reply.Length, version: "3", digest: Digest(reply),
+                time: DateTime.UtcNow.AddMinutes(1).ToString("O"));
+            await Until(() => new FileInfo(path).Length == reply.Length);
+            await KittyIntegrationTests.InExplorerAsync(root, "[void][IO.File]::ReadAllBytes('draft.txt')");
+            Assert.Equal(reply, await File.ReadAllBytesAsync(path));
+            Assert.True(downloads > 0);
+            await KittyIntegrationTests.InExplorerAsync(root, "Remove-Item -LiteralPath draft.txt");
+            await Until(() => session.Policy.Waiting.Length != 0);
+            var batch = Assert.Single(session.Policy.Waiting);
+            Assert.True(batch.OnServer);
+            Assert.Equal(0, trashed);
+            Assert.True(session.Policy.Approve(await session.Policy.ReviewAsync(batch)));
+            await Until(() => !entries.ContainsKey(name));
+            Assert.Equal(1, uploads);
+            Assert.Equal(1, trashed);
+            Assert.Equal(3, writes);
+        }
+        finally { DrivePolicy.Unregister(root); }
+    }
+
+    [Fact]
+    public async Task WindowsHydratesARevisionThroughTheGoogleAdapterWithoutUploading()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(temp, "Mount")).FullName;
+        var options = new SessionOptions(root, "Kitty Drive test", Path.Combine(temp, "Data"), []);
+        using var drive = Drive();
+        byte[] data = new byte[524291];
+        new Random(8513).NextBytes(data);
+        string digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data));
+        entries["kitten.bin"] = FileRow("mew", "kitten.bin", data.Length, digest: digest.ToLowerInvariant());
+        int ranges = 0;
+        handler = req =>
+        {
+            var uri = req.RequestUri!;
+            if (uri.AbsolutePath == "/drive/v3/files") return Task.FromResult(Json(new { files = entries.Values }));
+            if (uri.AbsolutePath == "/drive/v3/changes/startPageToken") return Task.FromResult(Json(new { startPageToken = "first" }));
+            if (uri.AbsolutePath == "/drive/v3/changes") return Task.FromResult(Json(new { changes = Array.Empty<object>(), newStartPageToken = "next" }));
+            if (uri.AbsolutePath == "/drive/v3/files/mew") return Task.FromResult(Json(entries["kitten.bin"]));
+            Assert.Equal("/drive/v3/files/mew/revisions/" + Revision, uri.AbsolutePath);
+            var span = req.Headers.Range!.Ranges.Single();
+            int from = (int)span.From!.Value, to = (int)span.To!.Value;
+            Interlocked.Increment(ref ranges);
+            var response = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                { Content = new ByteArrayContent(data, from, to - from + 1) };
+            response.Content.Headers.ContentRange = new(from, to, data.Length);
+            return Task.FromResult(response);
+        };
+        try
+        {
+            var plan = await Intake.InspectAsync(root, drive, new DrivePolicy());
+            Assert.Equal(IntakeKind.Online, Assert.Single(plan.Items).Kind);
+            await using var session = await DriveSession.StartAsync(options, drive, plan);
+            await session.CheckNowAsync(default);
+            await KittyIntegrationTests.InExplorerAsync(root, "Get-ChildItem -Force | Out-Null");
+            Assert.Equal(0, ranges);
+            await KittyIntegrationTests.InExplorerAsync(root,
+                "$d = [IO.File]::ReadAllBytes((Join-Path $PWD 'kitten.bin')); " +
+                "if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($d)).Replace('-','') -ne '" +
+                digest + "') { throw 'bytes' }");
+            Assert.True(ranges >= 1);
+            Assert.True(drive.BytesFetched >= data.Length);
+            Assert.Null(session.CheckError);
+            Assert.Equal(0, writes);
+        }
+        finally { DrivePolicy.Unregister(root); }
     }
 
     [Theory]
@@ -260,7 +450,7 @@ public sealed class KittyGoogleTests : IDisposable
             if (json.TryGetProperty("name", out var newName))
             {
                 Assert.Equal("target", newName.GetString());
-                entries.Remove("old");
+                entries.TryRemove("old", out _);
                 return Json(entries["target"] = FileRow("abc", "target"));
             }
             Assert.True(json.GetProperty("trashed").GetBoolean());
@@ -269,6 +459,87 @@ public sealed class KittyGoogleTests : IDisposable
         await drive.MoveFileAsync("", "old", "target");
         Assert.True(await drive.TryDeleteFileAsync("", "target"));
         Assert.Equal(2, writes);
+    }
+
+    [Theory]
+    [InlineData(".tmp.driveupload", true)]
+    [InlineData("vault.cryptomator", false)]
+    public async Task UnopenedBranchesAreCheckedBeforeMovingOrTrashingParent(string marker, bool directory)
+    {
+        using var drive = Drive();
+        entries["outer"] = FileRow("outer-id", "outer", folder: true);
+        handler = req =>
+        {
+            Assert.Equal(HttpMethod.Get, req.Method);
+            var q = HttpUtility.ParseQueryString(req.RequestUri!.Query)["q"];
+            Assert.NotNull(q);
+            if (q.StartsWith("'outer-id' in parents"))
+                return Task.FromResult(Json(new { files = new[] { FileRow("nested-id", "inner", parent: "outer-id", folder: true) } }));
+            Assert.StartsWith("'nested-id' in parents", q);
+            return Task.FromResult(Json(new { files = new[] { FileRow("private-id", marker, parent: "nested-id", folder: directory) } }));
+        };
+        var deletion = await Assert.ThrowsAsync<DriveException>(() => drive.DeleteDirectoryAsync("", "outer"));
+        var rename = await Assert.ThrowsAsync<DriveException>(() => drive.MoveDirectoryAsync("", "outer", "moved"));
+        Assert.Equal("Protected", deletion.Code);
+        Assert.Equal("Protected", rename.Code);
+        Assert.Equal(0, writes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FolderRemovalRequiresTheSameReviewedChildrenAndRevisions(bool changeChild)
+    {
+        entries["outer"] = FileRow("outer-id", "outer", folder: true);
+        using var drive = Drive();
+        var rules = new DrivePolicy { Server = drive };
+        var child = FileRow("report-id", "notes", parent: "outer-id");
+        handler = req =>
+        {
+            if (req.Method == HttpMethod.Get)
+            {
+                var q = HttpUtility.ParseQueryString(req.RequestUri!.Query)["q"];
+                Assert.StartsWith("'outer-id' in parents", q);
+                return Task.FromResult(Json(new { files = new[] { child } }));
+            }
+            Assert.Equal(HttpMethod.Patch, req.Method);
+            Assert.Equal("/drive/v3/files/outer-id", req.RequestUri!.AbsolutePath);
+            return Task.FromResult(Json(new { id = "outer-id", trashed = true }));
+        };
+        Assert.False(rules.CanApplyDeletes(true, ["outer/"]));
+        var batch = Assert.Single(rules.Waiting);
+        var review = await rules.ReviewAsync(batch);
+        Assert.Equal(new[] { "outer/", "outer/notes" }, review.Paths);
+        Assert.False(rules.Approve(batch.Key));
+        Assert.True(rules.Approve(review));
+        Assert.True(rules.CanApplyDeletes(true, ["outer/"]));
+        if (changeChild)
+        {
+            child = FileRow("report-id", "notes", parent: "outer-id", version: "3");
+            var error = await Assert.ThrowsAsync<DriveException>(() => drive.DeleteDirectoryAsync("", "outer"));
+            Assert.Equal("Changed", error.Code);
+            Assert.Equal(0, writes);
+        }
+        else
+        {
+            await drive.DeleteDirectoryAsync("", "outer");
+            Assert.Equal(1, writes);
+        }
+        await Assert.ThrowsAsync<DriveException>(() => drive.DeleteDirectoryAsync("", "outer"));
+        Assert.Equal(changeChild ? 0 : 1, writes);
+    }
+
+    [Fact]
+    public async Task RenameRejectsReplacedSourceAfterListing()
+    {
+        using var drive = Drive();
+        entries["report"] = FileRow("original", "report");
+        handler = _ => Task.FromResult(Json(new { files = entries.Values }));
+        Assert.Single(await drive.ListDirectoryAsync("", "", new()));
+        entries["report"] = FileRow("replacement", "report");
+        var e = await Assert.ThrowsAsync<DriveException>(() => drive.MoveFileAsync("", "report", "edited"));
+        Assert.Equal("Changed", e.Code);
+        Assert.Equal(0, writes);
     }
 
     [Fact]
