@@ -213,4 +213,4 @@ public sealed class RcloneServeClient : IRangeSource
 /// to the second (Last-Modified). Each is null when the answer does not
 /// give it. rclone 1.76 sends both, and no ETag or hash.
 /// </summary>
-public readonly record struct ServedVersion(long? Size, DateTimeOffset? Modified);
+public readonly record struct ServedVersion(long? Size, DateTimeOffset? Modified, string? Hash = null);

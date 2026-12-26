@@ -1,0 +1,195 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+using OpenCfDrive.Core.Models;
+using OpenCfDrive.Core.Services;
+
+namespace KittyDrive.Sync.Google;
+
+public sealed partial class GoogleDrive
+{
+    internal const int ChunkSize = 4 * 1024 * 1024;
+
+    protected override async Task<Stream> DownloadAsync(string path, long offset, long length, Action<ServedVersion>? check, CancellationToken ct)
+    {
+        var node = await ResolveAsync(path, ct, true).ConfigureAwait(false) ?? throw new DriveException("RemoteMissing");
+        if (node.Folder || !node.CanDownload) throw new DriveException("Permission");
+        check?.Invoke(new(node.Size, node.Modified, node.Item(path).Hash));
+        if (offset > node.Size) throw new DriveException("Range");
+        if (offset == node.Size) return Stream.Null;
+        long count = length < 0 ? node.Size - offset : Math.Min(node.Size - offset, length);
+        var revision = node.Revision == null ? "" : "/revisions/" + Uri.EscapeDataString(node.Revision);
+        var url = DriveTransport.Base + $"files/{node.Id}{revision}?alt=media&supportsAllDrives=true";
+        var reply = await api.SendAsync(() =>
+        {
+            var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.Range = new RangeHeaderValue(offset, offset + count - 1);
+            return request;
+        }, ct).ConfigureAwait(false);
+        try
+        {
+            var range = reply.Content.Headers.ContentRange;
+            if (reply.StatusCode == HttpStatusCode.PartialContent)
+            {
+                if (range?.Unit != "bytes" || range.From != offset || range.To != offset + count - 1 || range.Length != node.Size)
+                    throw new DriveException("Range");
+            }
+            else if (reply.StatusCode != HttpStatusCode.OK || offset != 0 || count != node.Size)
+                throw new DriveException("Range");
+            if (reply.Content.Headers.ContentLength is { } n && n != count) throw new DriveException("Range");
+            if (node.Revision == null && (await ByIdAsync(node.Id, ct).ConfigureAwait(false)).Version != node.Version)
+                throw new DriveException("Changed");
+            return new MediaStream(reply, await reply.Content.ReadAsStreamAsync(ct).ConfigureAwait(false));
+        }
+        catch { reply.Dispose(); throw; }
+    }
+
+    private sealed class MediaStream(HttpResponseMessage owner, Stream source) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => source.Read(buffer, offset, count);
+        public override int Read(Span<byte> buffer) => source.Read(buffer);
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(90));
+            return await source.ReadAsync(buffer, timeout.Token).ConfigureAwait(false);
+        }
+        protected override void Dispose(bool disposing) { if (disposing) owner.Dispose(); base.Dispose(disposing); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private async Task<Node?> BeforeWriteAsync(string path, CancellationToken ct)
+    {
+        RequireWritable();
+        observed.TryGetValue(path, out var expected);
+        var node = await ResolveAsync(path, ct, true).ConfigureAwait(false);
+        if (expected != null && (expected.Id != node?.Id || expected.Version != node?.Version))
+            throw new DriveException("Changed");
+        return node;
+    }
+
+    private async Task VerifyBeforeCommitAsync(string path, Node? original, CancellationToken ct)
+    {
+        var now = await ResolveAsync(path, ct, true).ConfigureAwait(false);
+        if (now?.Id != original?.Id || now?.Version != original?.Version) throw new DriveException("Changed");
+    }
+
+    protected override async Task UploadAsync(string path, FileStream file, LocalFileVersion version,
+        Action<long> progress, CancellationToken ct)
+    {
+        var current = await BeforeWriteAsync(path, ct).ConfigureAwait(false);
+        if (current is { Folder: true } or { CanEdit: false }) throw new DriveException("Permission");
+        var parent = await FolderAsync(Parent(path), ct).ConfigureAwait(false);
+        if (current == null && !parent.CanAdd) throw new DriveException("Permission");
+        var meta = new Dictionary<string, object> { ["modifiedTime"] = version.WriteUtc.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture) };
+        if (current == null)
+        {
+            meta.Add("name", Path.GetFileName(path));
+            meta.Add("parents", new[] { parent.Id });
+        }
+        var method = current == null ? HttpMethod.Post : HttpMethod.Patch;
+        var url = DriveTransport.Upload + (current == null ? "" : "/" + current.Id) + "?" + Query + "&uploadType=";
+        if (version.Length == 0)
+        {
+            using var empty = await api.SendAsync(() =>
+            {
+                var data = new ByteArrayContent([]);
+                data.Headers.ContentType = new("application/octet-stream");
+                var multipart = new MultipartContent("related") { JsonContent.Create(meta), data };
+                return new HttpRequestMessage(method, url + "multipart") { Content = multipart };
+            }, ct).ConfigureAwait(false);
+            await CompleteAsync(empty).ConfigureAwait(false);
+            return;
+        }
+
+        using var init = await api.SendAsync(() =>
+        {
+            var r = new HttpRequestMessage(method, url + "resumable") { Content = JsonContent.Create(meta) };
+            r.Headers.Add("X-Upload-Content-Type", "application/octet-stream");
+            r.Headers.Add("X-Upload-Content-Length", version.Length.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            return r;
+        }, ct).ConfigureAwait(false);
+        var location = init.Headers.Location;
+        if (!DriveTransport.IsUpload(location)) throw new DriveException("Endpoint");
+
+        byte[] chunk = new byte[Math.Min(version.Length, ChunkSize)];
+        long offset = 0;
+        bool probe = false;
+        int failures = 0;
+        while (offset < version.Length)
+        {
+            ct.ThrowIfCancellationRequested();
+            int count = probe ? 0 : (int)Math.Min(chunk.Length, version.Length - offset);
+            if (!probe)
+            {
+                file.Position = offset;
+                await file.ReadExactlyAsync(chunk.AsMemory(0, count), ct).ConfigureAwait(false);
+                if (offset + count == version.Length)
+                {
+                    if (LocalFileVersion.Of(file.SafeFileHandle) != version) throw new DriveException("FileBusy");
+                    await VerifyBeforeCommitAsync(path, current, ct).ConfigureAwait(false);
+                }
+            }
+            HttpResponseMessage reply;
+            try
+            {
+                reply = await api.SendAsync(() =>
+                {
+                    var body = new ByteArrayContent(chunk, 0, count);
+                    body.Headers.ContentType = new("application/octet-stream");
+                    body.Headers.ContentRange = probe ? new(version.Length) : new(offset, offset + count - 1, version.Length);
+                    return new HttpRequestMessage(HttpMethod.Put, location) { Content = body };
+                }, ct, resume: true).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or DriveException { Code: "RateLimit" }
+                                        && !ct.IsCancellationRequested && failures < 4)
+            {
+                failures++;
+                await Task.Delay(TimeSpan.FromMilliseconds(300 * (1 << failures)), ct).ConfigureAwait(false);
+                probe = true;
+                continue;
+            }
+            using (reply)
+            {
+                if ((int)reply.StatusCode != 308)
+                {
+                    await CompleteAsync(reply).ConfigureAwait(false);
+                    return;
+                }
+                long next = 0;
+                if (reply.Headers.TryGetValues("Range", out var values))
+                {
+                    if (!RangeHeaderValue.TryParse(values.First(), out var ack) || ack.Ranges.Count != 1 ||
+                        ack.Ranges.First() is not { From: 0, To: { } last } || last >= version.Length)
+                        throw new DriveException("Range");
+                    next = last + 1;
+                }
+                if (!probe && (next > offset + count || next <= offset && ++failures > 3)) throw new DriveException("Range");
+                if (next > offset) failures = 0;
+                offset = next;
+                progress(offset);
+                probe = false;
+            }
+        }
+        throw new DriveException("Incomplete");
+
+        async Task CompleteAsync(HttpResponseMessage response)
+        {
+            Node sent = Decode(await DriveTransport.ParseAsync(response, ct).ConfigureAwait(false));
+            if (sent.Name != Path.GetFileName(path) || sent.ParentId != parent.Id || sent.Size != version.Length ||
+                current != null && current.Id != sent.Id) throw new DriveException("Changed");
+            Remember(path, sent);
+            observed[path] = new(sent.Id, sent.Version);
+            progress(sent.Size);
+        }
+    }
+}

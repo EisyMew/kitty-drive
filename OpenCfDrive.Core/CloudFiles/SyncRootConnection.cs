@@ -570,7 +570,7 @@ public sealed class SyncRootConnection : IDisposable
     internal static void CheckVersion(string remotePath, long placeholderSize, FileRecord? recorded, ServedVersion served)
     {
         var size = served.Size ?? placeholderSize;
-        if (size == placeholderSize && !FileVersions.Differs(size, recorded?.ModifiedUtc, null, size, served.Modified, null))
+        if (size == placeholderSize && !FileVersions.Differs(size, recorded?.ModifiedUtc, recorded?.Hash, size, served.Modified, served.Hash))
         {
             return;
         }
