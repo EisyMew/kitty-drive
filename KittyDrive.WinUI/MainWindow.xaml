@@ -266,7 +266,7 @@
         <Grid ColumnDefinitions="Auto,*" ColumnSpacing="15">
          <Image Source="ms-appx:///Assets/Kitty.png" Width="44" Height="44"/>
          <StackPanel Grid.Column="1" Spacing="5">
-          <TextBlock Text="Kitty Drive  ·  0.2.0" FontWeight="SemiBold"/>
+          <TextBlock Text="Kitty Drive  ·  0.2.1" FontWeight="SemiBold"/>
           <TextBlock k:Words.Key="Credits" Style="{StaticResource Muted}"/>
          </StackPanel>
         </Grid>

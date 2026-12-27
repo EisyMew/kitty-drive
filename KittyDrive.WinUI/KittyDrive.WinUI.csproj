@@ -3,11 +3,12 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
     <SupportedOSPlatformVersion>10.0.22000.0</SupportedOSPlatformVersion>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\Kitty.ico</ApplicationIcon>
     <AssemblyName>KittyDrive.WinUI</AssemblyName>
     <Product>Kitty Drive</Product>
     <Description>Kitty Drive for Windows</Description>
-    <Version>0.2.0</Version>
+    <Version>0.2.1</Version>
     <UseWinUI>true</UseWinUI>
     <WindowsPackageType>None</WindowsPackageType>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>

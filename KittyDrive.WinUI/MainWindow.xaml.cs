@@ -104,14 +104,24 @@ public sealed partial class MainWindow : Window
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(nint handle);
 
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern nint GetWindowDpiAwarenessContext(nint window);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool AreDpiAwarenessContextsEqual(nint first, nint second);
+
     private async void SelfCheck()
     {
         try
         {
             for (int i = 0; i < 100 && (!loaded || Shell.ActualWidth == 0); i++) await Task.Delay(100);
+            var dpi = GetDpiForWindow(handle);
+            var scale = Shell.XamlRoot.RasterizationScale;
+            bool perMonitor = AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(handle), -4);
+            File.WriteAllText(Path.Combine(model.Home, "dpi.txt"), $"PMv2={perMonitor} DPI={dpi} XAML={scale}");
             Languages.SelectedIndex = 1;
             Navigation.SelectedItem = DriveTab;
-            bool valid = TitleText.Text == "连接" && (string)HomeTab.Content == "概览" && loaded;
+            bool valid = perMonitor && dpi > 0 && Math.Abs(scale * 96 - dpi) < .1 && TitleText.Text == "连接" && (string)HomeTab.Content == "概览" && loaded;
             Languages.SelectedIndex = 2;
             Navigation.SelectedItem = SettingsTab;
             valid &= TitleText.Text == "Settings" && (string)HomeTab.Content == "Overview";

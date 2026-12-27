@@ -227,7 +227,7 @@ public sealed partial class MainWindow
             ? Windows.UI.Color.FromArgb(255, 28, 30, 35) : Windows.UI.Color.FromArgb(255, 238, 242, 248));
         if (!frame) await Task.Delay(750);
         var bitmap = new RenderTargetBitmap();
-        await bitmap.RenderAsync(Shell, (int)Shell.ActualWidth, (int)Shell.ActualHeight);
+        await bitmap.RenderAsync(Shell);
         var pixels = (await bitmap.GetPixelsAsync()).ToArray();
         string path = Path.Combine(model.Home, name + ".png");
         await using var output = File.Create(path);

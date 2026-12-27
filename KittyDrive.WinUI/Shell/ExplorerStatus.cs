@@ -13,6 +13,13 @@ internal sealed record ExplorerSnapshot(string RootId, StorageProviderState Stat
 public sealed partial class ExplorerStatus(Action open) : IStorageProviderStatusUISourceFactory, IDisposable
 {
     public const string ClassId = "23FD7BDD-7A39-4121-A253-BAD4058F4650";
+#if DEBUG
+    // A running desktop client owns the production CLSID and knows only its own sync root.
+    private readonly Guid registrationId = Environment.GetCommandLineArgs().Contains("--smoke-test")
+        ? Guid.NewGuid() : new Guid(ClassId);
+#else
+    private static readonly Guid registrationId = new(ClassId);
+#endif
     private readonly Factory factory = new();
     private readonly Source source = new(open);
     private uint cookie;
@@ -22,7 +29,7 @@ public sealed partial class ExplorerStatus(Action open) : IStorageProviderStatus
     {
         if (cookie != 0) return;
         factory.Target = this;
-        var key = new Guid(ClassId);
+        var key = registrationId;
         nint pointer = Marshal.GetComInterfaceForObject<Factory, IFactory>(factory);
         try
         {
@@ -137,7 +144,7 @@ public sealed partial class ExplorerStatus(Action open) : IStorageProviderStatus
 
     internal IStorageProviderStatusUISource ActivateForTest(string id)
     {
-        var key = new Guid(ClassId);
+        var key = registrationId;
         var iid = typeof(IStorageProviderStatusUISourceFactory).GUID;
         Marshal.ThrowExceptionForHR(CoCreateInstance(ref key, 0, 4, ref iid, out var ptr));
         try { return MarshalInterface<IStorageProviderStatusUISourceFactory>.FromAbi(ptr).GetStatusUISource(id); }
