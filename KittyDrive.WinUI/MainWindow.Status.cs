@@ -56,7 +56,13 @@ public sealed partial class MainWindow
         time.CancelAfter(TimeSpan.FromSeconds(15));
         try
         {
-            var capacity = await Task.Run(() => live.Backend.CapacityAsync(time.Token));
+            CloudCapacity? capacity;
+            if (model.Profile is { Demo: true, PreviewQuota: true } preview)
+            {
+                if (model.Google.Account?.Id != preview.AccountId) throw new DriveException("WrongAccount");
+                capacity = await model.Google.ReadCapacityAsync(time.Token);
+            }
+            else capacity = await Task.Run(() => live.Backend.CapacityAsync(time.Token));
             if (model.Session != live || closing || request != quotaRequest) return;
             bool first = quota == null;
             quota = capacity;
@@ -146,7 +152,7 @@ public sealed partial class MainWindow
         PauseIcon.Glyph = live == null ? "\uE768" : "\uE769";
         PauseLabel.Text = T(live == null ? "Resume" : "Pause");
         ReloadSpace.IsEnabled = live != null && !busy;
-        SpaceHeading.Text = T(drive?.Demo == true ? "LabQuota" : "GoogleQuota");
+        SpaceHeading.Text = T(drive is { Demo: true, PreviewQuota: true } ? "PreviewLabel" : drive?.Demo == true ? "LabQuota" : "GoogleQuota");
         SpaceBar.Visibility = Show(quota?.Ratio != null);
         if (quota?.Ratio is { } ratio)
         {
@@ -169,7 +175,7 @@ public sealed partial class MainWindow
         };
         var storage = SpaceDetail.Text + (SpaceFree.Text.Length == 0 ? "" : "   ·   " + SpaceFree.Text);
         explorer.Update(drive == null ? null : new ExplorerSnapshot(DrivePolicy.ShellId(drive.Root),
-            providerState, currentLabel, T("Show"), quota, storage));
+            providerState, currentLabel, T("Show"), quota, drive is { Demo: true, PreviewQuota: true } ? T("PreviewLabel") + " · " + storage : storage));
         tray?.Update(drive == null ? T("NotConnected") : currentLabel, SpaceFree.Text, drive != null, live != null, busy);
         SafetyTab.InfoBadge = pending || issue != null || activity.Conflicts + activity.Failing > 0
             ? SafetyTab.InfoBadge ?? new InfoBadge() : null;

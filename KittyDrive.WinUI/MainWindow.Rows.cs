@@ -148,13 +148,13 @@ public sealed partial class MainWindow
         var drive = model.Profile;
         var account = model.Google.Account;
         LinkedSection.Visibility = Show(drive != null);
-        GoogleCard.Visibility = Show(drive?.Demo != true);
+        GoogleCard.Visibility = Show(drive?.Demo != true || drive.PreviewQuota);
         SetupSection.Visibility = Show(drive == null);
         if (drive != null)
         {
             LinkedTitle.Text = drive.Demo ? T("Demo") : drive.Label;
             LinkedPath.Text = drive.Root;
-            LinkedNote.Text = drive.Demo ? T("LinkedLab") : drive.Label + "  ·  " + account?.Address;
+            LinkedNote.Text = drive.Demo ? T(drive.PreviewQuota ? "PreviewInfo" : "LinkedLab") : drive.Label + "  ·  " + account?.Address;
             PeerButton.Content = T(drive.Demo ? "OpenLab" : "OpenCloud");
         }
         AccountStorage.Visibility = Show(account != null && drive == null);
@@ -181,7 +181,7 @@ public sealed partial class MainWindow
         LogoutButton.Visibility = Show(account != null && drive == null);
         ClientButton.Visibility = Show(account == null);
         GoogleButton.Visibility = Show(drive == null && account == null);
-        LoginChoices.Visibility = Show(model.Google.Configured && model.Session == null);
+        LoginChoices.Visibility = Show(drive?.Demo != true && model.Google.Configured && model.Session == null);
         AuthorizeButton.Content = T(account?.Writable == true ? "Reauthorize" : "SignInWrite");
         PermissionNote.Visibility = Show(model.Google.Configured && drive == null);
         InspectButton.IsEnabled = operation == null && account != null && !string.IsNullOrWhiteSpace(CloudBox.Text)

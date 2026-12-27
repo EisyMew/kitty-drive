@@ -6,7 +6,7 @@ using OpenCfDrive.Core.CloudFiles;
 namespace KittyDrive.Sync.Host;
 
 public sealed record DriveProfile(string Key, string Root, string Label, string[] Exclusions, string FolderId,
-    string AccountId, bool Demo, bool Paused = false, int DeleteThreshold = 1);
+    string AccountId, bool Demo, bool Paused = false, int DeleteThreshold = 1, bool PreviewQuota = false);
 public sealed record Preferences(string Language = "system", string Theme = "system", bool Motion = true,
     bool ToTray = true, DriveProfile? Drive = null, string Backdrop = "mica-alt");
 public sealed record Review(DriveProfile Profile, IntakePlan Plan, CloudCapacity? Capacity);
@@ -96,13 +96,14 @@ public sealed class Workspace : IAsyncDisposable
         return new(profile, plan, capacity);
     }
 
-    public async Task StartLabAsync(bool chinese, CancellationToken ct)
+    public async Task StartLabAsync(bool chinese, CancellationToken ct, bool previewQuota = false)
     {
         if (Profile != null) throw new DriveException("DisconnectFirst");
+        if (previewQuota && Google.Account == null) throw new DriveException("SignIn");
         var id = Guid.NewGuid().ToString("N");
         var lab = Playground(id);
         var profile = new DriveProfile(id, Path.Combine(lab, "Files"), chinese ? "本机体验盘" : "Playground",
-            [chinese ? "仅本机" : "Local only"], "", "", true);
+            [chinese ? "仅本机" : "Local only"], "", previewQuota ? Google.Account!.Id : "", true, PreviewQuota: previewQuota);
         Directory.CreateDirectory(profile.Root);
         string localOnly = Directory.CreateDirectory(Path.Combine(profile.Root, profile.Exclusions[0])).FullName;
         await File.WriteAllTextAsync(Path.Combine(localOnly, chinese ? "不会上传.txt" : "Not uploaded.txt"),

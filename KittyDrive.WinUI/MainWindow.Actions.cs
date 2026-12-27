@@ -78,13 +78,14 @@ public sealed partial class MainWindow
     private async void DemoClick(object sender, RoutedEventArgs e)
     {
         if (model.Profile != null || operation != null) return;
-        if (!await ConfirmAsync(T("TryDemoTitle"), T("DemoDescription"), T("DemoOpen"))) return;
-        await StartLabAsync();
+        bool preview = ReferenceEquals(sender, PreviewShell);
+        if (!await ConfirmAsync(T("TryDemoTitle"), T(preview ? "PreviewInfo" : "DemoDescription"), T("DemoOpen"))) return;
+        await StartLabAsync(preview);
     }
 
-    private Task StartLabAsync() => RunAsync("Starting", async ct =>
+    private Task StartLabAsync(bool preview = false) => RunAsync("Starting", async ct =>
     {
-        await Task.Run(() => model.StartLabAsync(Chinese, ct));
+        await Task.Run(() => model.StartLabAsync(Chinese, ct, preview));
         await StartedAsync();
     });
 

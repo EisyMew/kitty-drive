@@ -177,6 +177,7 @@
            <Button Grid.Column="1" Click="RefreshAccount" k:Words.Key="ReloadSpace"/>
           </Grid>
           <ProgressBar x:Name="AccountMeter" Maximum="100"/>
+          <Button x:Name="PreviewShell" Click="DemoClick" k:Words.Key="PreviewShell"/>
           <TextBlock x:Name="AccountUsage" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
          </StackPanel>
          <StackPanel x:Name="LoginChoices" Orientation="Horizontal" Spacing="9">
@@ -282,7 +283,7 @@
         <Grid ColumnDefinitions="Auto,*" ColumnSpacing="15">
          <Image Source="ms-appx:///Assets/Kitty.png" Width="44" Height="44"/>
          <StackPanel Grid.Column="1" Spacing="5">
-          <TextBlock Text="Kitty Drive  ·  0.2.4" FontWeight="SemiBold"/>
+          <TextBlock Text="Kitty Drive  ·  0.2.5" FontWeight="SemiBold"/>
           <TextBlock k:Words.Key="Credits" Style="{StaticResource Muted}"/>
          </StackPanel>
         </Grid>
