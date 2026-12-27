@@ -77,7 +77,7 @@ public sealed class DriveSession : IAsyncDisposable
         if (approved is not null)
         {
             if (!approved.CanAttach || approved.Remote != backend.RemoteKey) throw new DriveException("ReviewAgain");
-            using var check = await Intake.InspectAsync(root, backend, rules, ct: ct).ConfigureAwait(false);
+            using var check = await Intake.InspectAsync(root, backend, rules, ct: ct, previous: approved).ConfigureAwait(false);
             if (!approved.SameContents(check))
                 throw new DriveException("ReviewAgain");
         }

@@ -209,7 +209,9 @@ public sealed partial class MainWindow
             if (page == 2 || force) RenderFolders(titles);
         }
         tray?.Update(drive == null ? T("NotConnected") : currentLabel, SpaceFree.Text, drive != null, live != null, busy);
-        SafetyTab.InfoBadge = pending || issue != null || activity.Conflicts + activity.Failing > 0
+        bool skippedNames = live?.Backend is KittyDrive.Sync.DriveBackend { OmittedCount: > 0 } ||
+            model.Companions.Any(f => f.Session?.Backend is KittyDrive.Sync.DriveBackend { OmittedCount: > 0 });
+        SafetyTab.InfoBadge = skippedNames || pending || issue != null || activity.Conflicts + activity.Failing > 0
             ? SafetyTab.InfoBadge ?? new InfoBadge() : null;
         if (force)
         {

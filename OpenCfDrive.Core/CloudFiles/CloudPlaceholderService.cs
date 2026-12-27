@@ -650,7 +650,9 @@ public sealed class CloudPlaceholderService
         };
 
     /// <summary>Reads the placeholder state and real Windows file id for a created item.</summary>
-    public PlaceholderState QueryState(string localPath)
+    public PlaceholderState QueryState(string localPath) => QueryState(localPath, includeId: true);
+
+    internal PlaceholderState QueryState(string localPath, bool includeId)
     {
         // Directories are placeholders too, and File.Exists is false for them.
         if (!CloudFilesCapability.Current.IsSupported ||
@@ -666,7 +668,7 @@ public sealed class CloudPlaceholderService
         // (as CfOpenFileWithOplock does) triggers implicit hydration, which
         // would defeat the whole point of a dehydrated placeholder and stall
         // the caller for the full hydration timeout.
-        var fileId = GetNtfsFileId(localPath);
+        var fileId = includeId ? GetNtfsFileId(localPath) : 0;
 
         return new PlaceholderState(
             IsPlaceholder: (state & CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PLACEHOLDER) != 0,

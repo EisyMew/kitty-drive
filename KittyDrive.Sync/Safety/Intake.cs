@@ -14,6 +14,8 @@ public sealed record IntakePlan(string Root, string Remote, IReadOnlyList<Intake
     public void Dispose() => (Items as IntakeRows)?.Dispose();
     public int Count(IntakeKind kind) => Items is IntakeRows rows ? rows.Total(kind) : Items.Count(i => i.Kind == kind);
     public bool AudioLimitReached => Items is IntakeRows { AudioLimitReached: true };
+    internal VerifiedContent Verified { get; init; } = new();
+    public int OmittedCount { get; init; }
     public bool ReadOnly { get; init; }
     public bool CanAttach => !ReadOnly && Count(IntakeKind.Blocked) == 0 && Count(IntakeKind.Conflict) == 0;
     public bool Existing => Items.Any(i => i.Kind is not IntakeKind.Online);
@@ -22,7 +24,7 @@ public sealed record IntakePlan(string Root, string Remote, IReadOnlyList<Intake
     // A confirmation covers this snapshot, not a newly arrived file or a newer version.
     public bool SameContents(IntakePlan next)
     {
-        if (Root != next.Root || Remote != next.Remote || ReadOnly != next.ReadOnly || Items.Count != next.Items.Count)
+        if (OmittedCount != next.OmittedCount || Root != next.Root || Remote != next.Remote || ReadOnly != next.ReadOnly || Items.Count != next.Items.Count)
             return false;
         static bool SameVersion(IntakeRow a, IntakeRow b) =>
             a.Cloud?.ObjectId == b.Cloud?.ObjectId && a.SimilarAudio == b.SimilarAudio && a.RelatedPath == b.RelatedPath && a.Kind == b.Kind && a.Size == b.Size && a.Local == b.Local && a.Cloud?.Hash == b.Cloud?.Hash &&
@@ -113,20 +115,21 @@ public static class Intake
 
     // Only enumerate cloud folders corresponding to local ones. Other branches stay online-only.
     public static async Task<IntakePlan> InspectAsync(string root, IKittyBackend backend, DrivePolicy policy,
-        IProgress<int>? progress = null, CancellationToken ct = default)
+        IProgress<int>? progress = null, CancellationToken ct = default, IntakePlan? previous = null)
     {
         root = RootPath(root);
+        var verified = previous?.Root == root && previous.Remote == backend.RemoteKey ? previous.Verified : new VerifiedContent();
         var rows = new IntakeRows();
         try
         {
-            await WalkAsync(root, backend, policy, rows, progress, ct).ConfigureAwait(false);
+            await WalkAsync(root, backend, policy, rows, verified, progress, ct).ConfigureAwait(false);
             rows.Complete();
-            return new(root, backend.RemoteKey, rows) { ReadOnly = !backend.Writable };
+            return new(root, backend.RemoteKey, rows) { Verified = verified, ReadOnly = !backend.Writable, OmittedCount = (backend as DriveBackend)?.OmittedCount ?? 0 };
         }
         catch { rows.Dispose(); throw; }
     }
 
-    private static async Task WalkAsync(string root, IKittyBackend backend, DrivePolicy policy, IntakeRows rows,
+    private static async Task WalkAsync(string root, IKittyBackend backend, DrivePolicy policy, IntakeRows rows, VerifiedContent verified,
         IProgress<int>? progress, CancellationToken ct)
     {
         long reportAt = 0;
@@ -208,7 +211,7 @@ public static class Intake
                 if (peer != null && peer.Size == ver.Length && peer.Hash != null)
                 {
                     await using var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                    var hash = "sha256:" + Convert.ToHexString(await DriveBackend.HashStreamAsync(file, ct).ConfigureAwait(false));
+                    var hash = await verified.HashAsync(file, ver, ct).ConfigureAwait(false);
                     if (LocalFileVersion.Of(file.SafeFileHandle) != ver) throw new DriveException("FileBusy");
                     if (FileVersions.SameHash(hash, peer.Hash) == true) decision = IntakeKind.Match;
                 }

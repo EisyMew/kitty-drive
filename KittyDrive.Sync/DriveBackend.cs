@@ -8,8 +8,19 @@ using OpenCfDrive.Core.Services;
 namespace KittyDrive.Sync;
 
 /// <summary>One remote bound to one folder. The same implementation serves CfAPI and the sync planner.</summary>
-public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBackend
+public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBackend, OpenCfDrive.Core.CloudFiles.IFilteredListing
 {
+    private readonly ConcurrentDictionary<string, int> omissions = new(StringComparer.OrdinalIgnoreCase);
+    public int OmittedCount => omissions.Values.Sum();
+    public bool HasOmissions(string folder) => omissions.ContainsKey(folder);
+    public string[] AffectedFolders => omissions.Keys.Take(3).Select(p => p.Length == 0 ? "/" : p).ToArray();
+
+    protected void RecordOmissions(string folder, int count)
+    {
+        if (count > 0) omissions[folder] = count;
+        else omissions.TryRemove(folder, out _);
+    }
+
     private long received;
     private readonly ConcurrentDictionary<string, RemovalEntry[]> approvals = new(StringComparer.Ordinal);
 

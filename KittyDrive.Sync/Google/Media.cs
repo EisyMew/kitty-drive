@@ -1,4 +1,5 @@
 using OpenCfDrive.Core.Configuration;
+using KittyDrive.Sync.Safety;
 using System.Net;
 using System.Security.Cryptography;
 using System.Net.Http.Headers;
@@ -110,7 +111,9 @@ public sealed partial class GoogleDrive
     }
 
     private sealed record UploadTarget(string Slot, string Parent, string? Id, string? Revision);
-    private sealed record UploadTicket(UploadTarget Target, string Binding, string Url);
+    private sealed record UploadTicket(UploadTarget Target, string Binding, string Url,
+        ContentStamp? Stamp = null, string? Sha256 = null);
+    internal long ReusedHashBytes { get; private set; }
 
     protected override async Task UploadAsync(string path, FileStream file, LocalFileVersion version,
         Action<long> progress, CancellationToken ct)
@@ -174,11 +177,22 @@ public sealed partial class GoogleDrive
 
         // A session URL is a credential. Bind it to both endpoints and the
         // actual bytes (timestamps and sizes can be restored by a tag editor).
+        ContentStamp? stamp = null;
         string? binding = null;
         Uri? location = null;
         if (index != null && version.Length > ChunkSize)
         {
-            checksum = Convert.ToHexString(await HashStreamAsync(file, ct).ConfigureAwait(false));
+            stamp = ContentStamp.Read(file, version);
+            if (stamp != null && ticket?.Stamp == stamp && ticket.Sha256 is { Length: 64 } known)
+            {
+                checksum = known;
+                ReusedHashBytes += version.Length;
+            }
+            else
+            {
+                checksum = Convert.ToHexString(await HashStreamAsync(file, ct).ConfigureAwait(false));
+                if (stamp != null && ContentStamp.Read(file, version) != stamp) throw new DriveException("FileBusy");
+            }
             hashed = version.Length;
             binding = JsonSerializer.Serialize(new { version, checksum });
             if (ticket?.Binding == binding)
@@ -200,7 +214,7 @@ public sealed partial class GoogleDrive
             var endpoint = init.Headers.Location;
             if (!DriveTransport.IsUpload(endpoint)) throw new DriveException("Endpoint");
             if (binding != null)
-                index!.SetConfig(slot, UserSecret.Protect(JsonSerializer.Serialize(new UploadTicket(target, binding, endpoint!.AbsoluteUri))));
+                index!.SetConfig(slot, UserSecret.Protect(JsonSerializer.Serialize(new UploadTicket(target, binding, endpoint!.AbsoluteUri, stamp, checksum))));
             return endpoint!;
         }
 

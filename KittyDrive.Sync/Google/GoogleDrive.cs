@@ -236,9 +236,10 @@ public sealed partial class GoogleDrive : DriveBackend, OpenCfDrive.Core.CloudFi
         var nodes = await ChildrenAsync(parent, null, ct).ConfigureAwait(false);
         var result = new List<CloudItem>(nodes.Count);
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int omitted = 0;
         foreach (Node node in nodes)
         {
-            if (!DrivePolicy.SafeComponent(node.Name)) throw new DriveException("BadPath");
+            if (!DrivePolicy.SafeComponent(node.Name)) { omitted++; continue; }
             if (node.Name.EndsWith(".cryptomator", StringComparison.OrdinalIgnoreCase)) throw new DriveException("Protected");
             string path = Join(folder, node.Name);
             if (filter.Excluded(path)) continue;
@@ -246,6 +247,7 @@ public sealed partial class GoogleDrive : DriveBackend, OpenCfDrive.Core.CloudFi
             Supported(node);
             result.Add(node.Item(path));
         }
+        RecordOmissions(folder, omitted);
         if (names.Count > 0) index?.RememberObjects(nodes.Where(n => names.Contains(n.Name)).Select(n => (Join(folder, n.Name), n.Id)));
         foreach (var node in nodes.Where(n => names.Contains(n.Name))) Remember(Join(folder, node.Name), node);
         return result;

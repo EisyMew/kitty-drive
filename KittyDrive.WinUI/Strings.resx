@@ -298,4 +298,5 @@
   <data name="MovedElsewhere" xml:space="preserve"><value>This item moved. Check the cloud path before syncing to avoid duplicates or overwrites.</value></data>
   <data name="SimilarAudio" xml:space="preserve"><value>Matching audio sample. Tags or artwork may differ. Compare local “{0}” with cloud “{1}”.</value></data>
   <data name="AudioLimit" xml:space="preserve"><value>Preview samples up to 64 cloud tracks. Some audio was not compared. Review the list.</value></data>
+  <data name="InvalidNames" xml:space="preserve"><value>Skipped {0} unsupported cloud names. Other files keep syncing. Local deletions from these listings are on hold. Rename the items in the cloud.</value></data>
 </root>

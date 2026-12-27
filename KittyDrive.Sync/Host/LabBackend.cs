@@ -167,9 +167,12 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
         using var guard = OpenListedEntry(parent.FullName, true, out _);
         var entries = parent.GetFileSystemInfos();
         if (entries.Any(p => p.Name.EndsWith(".cryptomator", StringComparison.OrdinalIgnoreCase))) throw new DriveException("Protected");
+        int omitted = 0;
         foreach (var entry in entries)
         {
             ct.ThrowIfCancellationRequested();
+            // Never resolve a malformed name, even to inspect its attributes.
+            if (!DrivePolicy.SafeComponent(entry.Name)) { omitted++; continue; }
             var path = Join(folder, entry.Name);
             if (filter.Excluded(path)) continue;
             if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) throw new DriveException("BadPath");
@@ -182,6 +185,7 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
             await using var stream = new FileStream(handle, FileAccess.Read);
             result.Add(await DescribeFileAsync(path, stream, change, ct).ConfigureAwait(false));
         }
+        RecordOmissions(folder, omitted);
         return result;
     }
 

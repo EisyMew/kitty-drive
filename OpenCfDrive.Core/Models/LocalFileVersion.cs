@@ -14,6 +14,13 @@ public readonly record struct LocalFileVersion(long FileId, long Length, DateTim
     public (long Length, DateTime WriteUtc) SizeAndTime => (Length, WriteUtc);
 
     /// <summary>Of the file that a handle is open on, wherever it is now.</summary>
+    public static LocalFileVersion? Of(SafeFileHandle handle, out uint volume)
+    {
+        bool success = GetFileInformationByHandle(handle, out var info);
+        volume = info.VolumeSerialNumber;
+        return success ? From(info) : null;
+    }
+
     public static LocalFileVersion? Of(SafeFileHandle handle) =>
         GetFileInformationByHandle(handle, out var info) ? From(info) : null;
 

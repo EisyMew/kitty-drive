@@ -47,10 +47,14 @@ public sealed partial class MainWindow
         var issue = ProblemFor(live);
         var pending = model.Companions.Select(f => f.Session).Prepend(live).OfType<DriveSession>()
             .SelectMany(owner => owner.Policy.Waiting.Select(item => (owner, item))).ToArray();
+        var omissions = model.Companions.Select(f => f.Session).Prepend(live).OfType<DriveSession>()
+            .Where(s => s.Backend is KittyDrive.Sync.DriveBackend { OmittedCount: > 0 })
+            .Select(s => (s.Options.Label, Server: (KittyDrive.Sync.DriveBackend)s.Backend))
+            .Select(x => (x.Label, Count: x.Server.OmittedCount, Folders: string.Join(" · ", x.Server.AffectedFolders))).ToArray();
         var conflicts = live?.Engine.Conflicts() ?? [];
         var failed = live?.Engine.NotSynced() ?? [];
         var key = string.Join('|', pending.Select(pair => pair.owner.Options.Folder + pair.item.Key + pair.item.Protected)) + string.Join('|', conflicts.Select(item => item.Path))
-            + string.Join('|', failed.Select(item => item.Path + item.Time)) + issue + (live != null);
+            + string.Join('|', failed.Select(item => item.Path + item.Time)) + issue + (live != null) + string.Join("|", omissions);
         if (!force && previousSafety == key) return;
         previousSafety = key;
         PendingRows.Children.Clear();
@@ -66,6 +70,8 @@ public sealed partial class MainWindow
         }
         if (pending.Length == 0)
             Row(PendingRows, "\uE73E", T(live == null ? drive == null ? "StartFirst" : "Paused" : "NothingPending"), color: "StatusGreen");
+        foreach (var item in omissions)
+            Row(ProblemRows, "\uE7BA", T("InvalidNames", item.Count), item.Label + " · " + item.Folders, color: "StatusAmber");
         foreach (var file in conflicts) Row(ProblemRows, "\uE8C8", file.Path, T("Conflict"), color: "StatusAmber");
         foreach (var file in failed) Row(ProblemRows, "\uE7BA", file.Path, T("PendingItem"), color: "StatusAmber");
         if (issue != null) Row(ProblemRows, "\uE7BA", T(issue), color: "StatusAmber");
@@ -211,10 +217,11 @@ public sealed partial class MainWindow
         if (issues > 0) warnings.Add(T("PlanProblem", issues));
         if (remaining < plan.UploadBytes) warnings.Add(T("QuotaTooSmall"));
         if (plan.ReadOnly || model.Google.Account?.Writable != true) warnings.Add(T("NeedWrite"));
+        AttachButton.IsEnabled = warnings.Count == 0;
+        if (plan.OmittedCount > 0) warnings.Add(T("InvalidNames", plan.OmittedCount));
         var message = string.Join("\n", warnings);
         PreviewProblems.Text = message;
         PreviewProblems.Visibility = Show(message != "");
-        AttachButton.IsEnabled = message == "";
     }
 
     private async Task<bool> ConfirmAsync(string title, string text, string? action = null, IEnumerable<string>? items = null)

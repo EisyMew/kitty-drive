@@ -1,5 +1,11 @@
 namespace OpenCfDrive.Core.CloudFiles;
 
+// Omitted names make absence ambiguous. A partial listing cannot authorize deletion.
+public interface IFilteredListing
+{
+    bool HasOmissions(string folder);
+}
+
 // Hints only affect latency. Lost events never suppress normal reconciliation.
 public interface IRemoteHints
 {

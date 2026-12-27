@@ -457,7 +457,6 @@ public sealed class KittyGoogleTests : IDisposable
 
     [Theory]
     [InlineData("DuplicateName", "same", "SAME")]
-    [InlineData("BadPath", "normal", "aux.txt")]
     [InlineData("Protected", "normal", "vault.cryptomator")]
     [InlineData("Incomplete", "file", "other")]
     [InlineData("NativeDocument", "file", "other")]
@@ -891,11 +890,40 @@ public sealed class KittyGoogleTests : IDisposable
     [InlineData("a\\b")]
     [InlineData("a\u0001b")]
     [InlineData("a?b*")]
-    public async Task InvalidRemoteDirectoryStopsListingBeforeWrites(string name)
+    public async Task InvalidRemoteDirectoryIsIsolatedWithoutWrites(string name)
     {
         using var drive = Drive();
-        handler = _ => Task.FromResult(Json(new { files = new[] { FileRow("bad", name, folder: true) } }));
-        await Assert.ThrowsAsync<DriveException>(() => drive.ListDirectoryAsync("", "", new()));
+        handler = _ => Task.FromResult(Json(new { files = new[] {
+            FileRow("bad", name, folder: true), FileRow("ok", "正常 music.mp3") } }));
+        Assert.Equal("正常 music.mp3", Assert.Single(await drive.ListDirectoryAsync("", "", new())).Name);
+        Assert.True(drive.HasOmissions(""));
+        Assert.Equal(1, drive.OmittedCount);
+        Assert.Equal(0, writes);
+    }
+
+    [Fact]
+    public async Task MixedPagesContinueAndClearWarningAfterRepair()
+    {
+        using var drive = Drive();
+        var names = new[] { "aux.txt", "NUL", "a/b", "folder.", "file:ads", "..", new string('x', 256) };
+        bool repaired = false;
+        handler = req =>
+        {
+            var query = HttpUtility.ParseQueryString(req.RequestUri!.Query);
+            int page = int.Parse(query["pageToken"] ?? "0");
+            var files = Enumerable.Range(page * 999, 999)
+                .Select(i => FileRow($"id{i}", $"正常 {i}.txt")).ToList();
+            if (page % 3 == 0)
+                files.Insert(page * 50, FileRow("special" + page, repaired ? $"fixed{page}" : names[page / 3], folder: page % 2 == 0));
+            return Task.FromResult(Json(new { files, nextPageToken = page == 20 ? null : (page + 1).ToString() }));
+        };
+        var ok = await drive.ListDirectoryAsync("", "", new());
+        Assert.Equal(20979, ok.Count);
+        Assert.Equal("正常 20978.txt", ok.Last().Name);
+        Assert.Equal(7, drive.OmittedCount);
+        repaired = true;
+        Assert.Equal(20986, (await drive.ListDirectoryAsync("", "", new())).Count);
+        Assert.False(drive.HasOmissions(""));
         Assert.Equal(0, writes);
     }
 
@@ -986,6 +1014,7 @@ public sealed class KittyGoogleTests : IDisposable
                 return;
             }
             await second.UploadFileAsync("", "", file);
+            if (scenario == "local-edit") Assert.Equal(0, second.ReusedHashBytes);
             Assert.Equal(scenario == "local-edit" ? 0 : 1, probes);
             Assert.Equal(scenario == "resume" ? 1 : 2, sessions);
             Assert.Equal(1, tails);

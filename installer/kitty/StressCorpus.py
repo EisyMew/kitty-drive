@@ -19,7 +19,10 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("destination", type=Path)
 parser.add_argument("--verify", action="store_true")
 parser.add_argument("--seed", type=int, default=331)
+parser.add_argument("--flat", type=int, default=10000, help="size of the large directory")
 args = parser.parse_args()
+if not 100 <= args.flat <= 100000:
+    parser.error("choose 100 to 100000 files")
 home = args.destination.resolve()
 a = home / "Kitty20GB"
 b = home / "Simulator" / "Cloud"
@@ -27,7 +30,7 @@ b = home / "Simulator" / "Cloud"
 if args.verify:
     lines = (home / "manifest.txt").read_text(encoding="utf8").splitlines()
     manifest = {line[65:]: line[:64] for line in lines}
-    if len(manifest) != 15984:
+    if len(manifest) != args.flat + 5984:
         raise SystemExit("Incomplete manifest")
     for root in (a, b):
         seen = set()
@@ -89,9 +92,11 @@ def add(path, data, remaining=0):
 
 
 with (home / "manifest.txt").open("x", encoding="utf8") as manifest:
-    for i in range(12000):
+    for i in range(args.flat + 2000):
+        if i % 2000 == 0:
+            print(i, total, flush=True)
         ext = ["log", "py", "dll", "cache"][i % 4]
-        folder = "Kitty20GB-Flat" if i < 10000 else f"nested/group{i % 100:03}"
+        folder = "Kitty20GB-Flat" if i < args.flat else f"nested/group{i % 100:03}"
         size = rng.randint(128, 32768)
         if ext in ("log", "py"):
             data = (("# " + rng.randbytes(48).hex() + "\n") * 340).encode()[:size]

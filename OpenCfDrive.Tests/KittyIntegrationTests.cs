@@ -88,6 +88,63 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
     }
 
     [Fact]
+    public async Task InvalidRenameDoesNotDeleteOrBlockAdjacentTransfers()
+    {
+        var normal = Path.Combine(Cloud, "original.txt");
+        var malformed = @"\\?\" + normal + ".";
+        await File.WriteAllTextAsync(normal, "safe");
+        await File.WriteAllTextAsync(Path.Combine(Root, "original.txt"), "safe");
+        await StartAsync();
+        File.Move(@"\\?\" + normal, malformed);
+        try
+        {
+            await Sync();
+            var backend = Assert.IsType<LabBackend>(session!.Backend);
+            if (backend.OmittedCount != 1)
+            {
+                output.WriteLine("names " + string.Join(",", new DirectoryInfo(Cloud).GetFileSystemInfos().Select(f => "[" + f.Name + "]")));
+                lock(log) foreach(var line in log.TakeLast(20)) output.WriteLine(line);
+                var rows = await backend.ListDirectoryAsync("", "", new());
+                output.WriteLine($"direct valid={rows.Count} omitted={backend.OmittedCount}");
+                Assert.Fail("Missed invalid rename");
+            }
+            Assert.Equal("safe", await File.ReadAllTextAsync(Path.Combine(Root, "original.txt")));
+            Assert.Empty(session.Policy.Waiting);
+            await File.WriteAllTextAsync(Path.Combine(Cloud, "download.txt"), "from cloud");
+            await File.WriteAllTextAsync(Path.Combine(Root, "upload.txt"), "from local");
+            await Until(() => File.Exists(Path.Combine(Cloud, "upload.txt")) &&
+                              File.Exists(Path.Combine(Root, "download.txt")));
+            Assert.Equal("from local", await File.ReadAllTextAsync(Path.Combine(Cloud, "upload.txt")));
+            await UserAction("if ([IO.File]::ReadAllText((Join-Path $pwd 'download.txt')) -ne 'from cloud') {throw 'contents'}");
+            Assert.Empty(session.Policy.Waiting);
+            Assert.False(File.Exists(normal));
+        }
+        finally { File.Move(malformed, @"\\?\" + normal); }
+        await Sync();
+        Assert.Equal(0, Assert.IsType<LabBackend>(session!.Backend).OmittedCount);
+    }
+
+    [Fact]
+    public async Task PreflightCacheRejectsSameSizeAndRestoredTimestamp()
+    {
+        using var backend = new LabBackend(Lab, policy);
+        var file = Path.Combine(Root, "large.cache");
+        var data = new byte[2 * 1024 * 1024];
+        await File.WriteAllBytesAsync(file, data);
+        await File.WriteAllBytesAsync(Path.Combine(Cloud, "large.cache"), data);
+        using var first = await Intake.InspectAsync(Root, backend, policy);
+        using var same = await Intake.InspectAsync(Root, backend, policy, previous: first);
+        Assert.True(first.SameContents(same));
+        var time = File.GetLastWriteTimeUtc(file);
+        data[1000000] = 42;
+        await File.WriteAllBytesAsync(file, data);
+        File.SetLastWriteTimeUtc(file, time);
+        using var changed = await Intake.InspectAsync(Root, backend, policy, previous: first);
+        Assert.False(first.SameContents(changed));
+        Assert.Equal(1, changed.Count(IntakeKind.Conflict));
+    }
+
+    [Fact]
     public async Task PreflightDetectsCollisionAndNeverChangesData()
     {
         File.WriteAllText(Path.Combine(Root, "one.txt"), "aa");

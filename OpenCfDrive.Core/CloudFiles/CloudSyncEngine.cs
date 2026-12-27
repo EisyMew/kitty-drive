@@ -650,7 +650,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
     }
 
-    private IEnumerable<string> IncludedTree(string folder, bool directories)
+    private IEnumerable<string> IncludedTree(string folder, bool directories,
+        Func<string, PlaceholderState?, bool>? fileFilter = null)
     {
         if (_policy is null)
             return directories ? Directory.EnumerateDirectories(folder, "*", SearchOption.AllDirectories)
@@ -662,8 +663,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         bool Include(ref System.IO.Enumeration.FileSystemEntry e)
         {
             _stopping.Token.ThrowIfCancellationRequested();
-            if (IsStateFile(e.ToFullPath())) return false;
-            return (e.Attributes & FileAttributes.ReparsePoint) == 0 || _placeholders.QueryState(e.ToFullPath()).IsPlaceholder;
+            var path = e.ToFullPath();
+            if (IsStateFile(path)) return false;
+            PlaceholderState? state = null;
+            if ((e.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                state = _placeholders.QueryState(path, includeId: false);
+                if (!state.IsPlaceholder) return false;
+            }
+            return e.IsDirectory || fileFilter == null || fileFilter(path, state);
         }
 
         entries.ShouldRecursePredicate = Include;
@@ -1208,7 +1216,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // take 32 s to open, and Windows waits only 60 s for the answer.
         _store.UpsertFiles(rows);
 
-        var deleted = known.Values.Where(r => !listedPaths.Contains(r.RemotePath)).ToList();
+        var deleted = _backend is IFilteredListing filtered && filtered.HasOmissions(relativeDirectory)
+            ? new List<FileRecord>()
+            : known.Values.Where(r => !listedPaths.Contains(r.RemotePath)).ToList();
         if (_policy is not null && deleted.Count == 0)
         {
             _policy.CanApplyDeletes(false, [], relativeDirectory);
@@ -1318,7 +1328,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             try
             {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
                 DiscoverLocalChanges(atStart: true);
+                _log?.Invoke($"Startup discovery took {watch.ElapsedMilliseconds} ms.");
             }
             catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
             {
@@ -1448,7 +1460,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         if (full)
         {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
             await SyncRemoteAsync(cancellationToken).ConfigureAwait(false);
+            _log?.Invoke($"Remote reconciliation took {watch.ElapsedMilliseconds} ms.");
         }
 
         LookForConflicts();
@@ -2429,7 +2443,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             .Prepend(string.Empty)
             .Distinct(StringComparer.Ordinal)
             .OrderBy(directory => directory.Length == 0 ? 0 : directory.Count(c => c == '/') + 1)
-            .Where(directory => IsListed(LocalPathOf(directory)));
+            // An adopted root can remain partially populated until Explorer
+            // opens it. Its direct children still need reconciliation.
+            .Where(directory => (_policy != null && directory.Length == 0) || IsListed(LocalPathOf(directory)));
 
     private bool IsListed(string localDirectory) =>
         Directory.Exists(localDirectory) &&
@@ -5111,11 +5127,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var allFolders = _policy is null ? Directory.EnumerateDirectories(_syncRootPath, "*", options).ToList()
             : IncludedTree(_syncRootPath, directories: true).ToList();
         var unsynced = new List<string>();
-        foreach (var file in _policy is null ? Directory.EnumerateFiles(_syncRootPath, "*", options) : IncludedTree(_syncRootPath, directories: false))
+        using var lookup = _policy is null ? null : _store.OpenLocalLookup();
+        bool NeedsUpload(string path, PlaceholderState? state) =>
+            !_retries.Has(path) && File.Exists(path) &&
+            (state is not { InSync: true } || !MatchesLastSync(path, lookup!.Find(path)));
+        foreach (var file in _policy is null ? Directory.EnumerateFiles(_syncRootPath, "*", options)
+                     : IncludedTree(_syncRootPath, directories: false, NeedsUpload))
         {
             _stopping.Token.ThrowIfCancellationRequested();
-            // IncludedTree has already checked protected paths for policy-backed roots.
-            if ((_policy != null || !IsStateFile(file)) && !_retries.Has(file) && HasUnsyncedLocalChanges(file))
+            // Reuse the state already read to exclude links. Upload still revalidates the file.
+            if (_policy != null || !IsStateFile(file) && !_retries.Has(file) && HasUnsyncedLocalChanges(file))
             {
                 _changes.Changed(file); // at once: a rename reported from here on takes it along
                 unsynced.Add(file);
