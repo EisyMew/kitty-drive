@@ -1,4 +1,4 @@
-# Kitty Drive 0.2.6 开发与验收
+# Kitty Drive 0.2.11 开发与验收
 
 ## 从文件操作看实现
 
@@ -22,7 +22,7 @@
 - `KittyDrive.WinUI` 使用 C#、WinUI 3 和 XAML。`Words` 负责中英文资源、数字和日期。`Strings.resx` 为英语回退，`Strings.zh-Hans.resx` 为简体中文。增加语言时需补齐资源、语言菜单和选择逻辑。文件名保持创建时的文字。
 - `Motion` 负责页面方向切换、状态回弹、同步旋转、猫咪浮动和容量插值。通过系统动画设置和应用开关控制。动画关闭时直接显示最终状态。
 - `Shell/TrayIcon.cs` 使用 Windows 通知区和 Win32 菜单。注册失败会重试，任务栏重建后会再次注册。选择登录后启动时才写入当前用户的 Run 项。
-- 便携版通过 `StorageProviderSyncRootManager` 注册侧栏、云文件图标和自定义状态列。容量在应用内显示。`Shell/ExplorerStatus.cs` 向 Windows 提供状态、配额和启动命令。打包版通过 [cloudFiles 扩展](https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-cloudfiles-extension)和 COM 声明接入。通过 MakeAppx 验证清单和进程内激活，不代表已经验证资源管理器地址栏的实际呈现。
+- 便携版通过 `StorageProviderSyncRootManager` 注册侧栏、云文件图标和自定义状态列。容量在应用内显示。`Shell/ExplorerStatus.cs` 向 Windows 提供状态、配额和启动命令。打包版通过 [cloudFiles 扩展](https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-cloudfiles-extension)和 COM 声明接入。验收时从侧栏打开体验盘，点击地址栏的同步状态，检查原生弹窗中的进度条、剩余容量和打开应用命令。
 - `installer/kitty/Publish.ps1` 收集 WinUI 的 XBF、PRI、资源程序集、运行时和第三方声明，生成 ZIP 和 SHA-256 校验文件。`-MakeMsix` 仅额外生成开发用待签名包。签名证书主题需匹配清单发布者，正式分发前还需单独验证安装、升级和卸载。
 
 ## 本地数据与权限
@@ -60,10 +60,14 @@ pwsh -NoProfile -File ./installer/kitty/Publish.ps1 -MakeMsix
 | Google 协议模拟 | OAuth 回调与并发刷新、范围校验、上传确认丢失、游标分页、权限变化、版本冲突、移动与回收站 |
 | Windows 和 Google 适配器联合 | 在真实同步根上接入模拟 HTTP。验证本地上传、模拟远端更新、按需读取和经过确认的删除 |
 | 真实账号只读 | 单独的授权验证了配额、特定目录、首层列表、变更接口。早期独立实验另测过一个真实文件的范围读取 |
-| 签名 MSIX | 已验证自签安装、0.2.5 升级到 0.2.6、复用便携版体验盘、侧栏名称与只读配额。跨进程调用状态工厂能读到配额和命令。新进程打开侧栏入口后未显示原生弹窗按钮。外部 PowerShell 按路径和 ID 查询同步根均返回 0x80070490，尚未确定与弹窗的关联。 |
-| 待进一步验证 | 真实账号写入与冲突恢复、大目录长时间运行、已部署的地址栏弹窗、可用的任务栏上实际显示与操作图标 |
+| 签名 MSIX | 已验证自签安装、0.2.5 升级到 0.2.6、复用便携版体验盘、侧栏名称与只读配额。跨进程调用状态工厂能读到配额和命令。Windows 11 26300 上已在资源管理器中点开“同步已完成”，看到真实配额、容量条和“打开 Kitty Drive”。 |
+| 待进一步验证 | 真实账号写入与冲突恢复、大目录长时间运行、可用的任务栏上实际显示与操作图标 |
 
 ## 签名版体验盘
+
+使用 desktop3:CloudFiles 和 cloudFiles2:StorageProviderStatusUISourceFactory。四个未使用的 Handler 需要显式填写全零 Clsid。在本机仅改清单对照时，省略 Clsid 能通过打包，但按 ID 和文件夹查询同步根均返回 0x80070490。显式填零后两个查询均成功，资源管理器主动调用状态接口。
+
+账号容量体验盘在“文档”下创建 Kitty Drive Playground，模拟云端和授权信息仍留在应用数据目录。普通离线体验盘和已保存的旧路径不自动迁移。
 
 Windows 11 上，MSIX 清单仅对 %LOCALAPPDATA%\KittyDrive 排除文件写入虚拟化，让 Cloud Files 驱动、便携版和签名版访问同一个体验目录。卸载前先在连接页解除关联。此目录位于包数据之外，卸载后可能保留配置和本机数据。
 

@@ -219,6 +219,6 @@
   <data name="Mica" xml:space="preserve"><value>Mica</value></data>
   <data name="MicaAlt" xml:space="preserve"><value>Mica Alt</value></data>
   <data name="PreviewShell" xml:space="preserve"><value>Test account storage in Explorer</value></data>
-  <data name="PreviewInfo" xml:space="preserve"><value>The test folder uses local sample files only. Storage is read from your signed-in Google account. Nothing is uploaded.</value></data>
+  <data name="PreviewInfo" xml:space="preserve"><value>Create a sample folder in Documents under Kitty Drive Playground. Kitty Drive reads your Google storage quota and does not upload the samples.</value></data>
   <data name="PreviewLabel" xml:space="preserve"><value>Google storage · local test files</value></data>
 </root>

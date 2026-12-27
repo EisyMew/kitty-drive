@@ -3,11 +3,11 @@
   xmlns:virtualization="http://schemas.microsoft.com/appx/manifest/virtualization/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
-  xmlns:cloudFiles="http://schemas.microsoft.com/appx/manifest/cloudfiles/windows10"
+  xmlns:desktop3="http://schemas.microsoft.com/appx/manifest/desktop/windows10/3"
   xmlns:cloudFiles2="http://schemas.microsoft.com/appx/manifest/cloudfiles/windows10/2"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="virtualization uap com cloudFiles cloudFiles2 rescap">
-  <Identity Name="EisyMew.KittyDrive" Publisher="CN=EisyMew" Version="0.2.6.0" ProcessorArchitecture="x64" />
+  IgnorableNamespaces="virtualization uap com desktop3 cloudFiles2 rescap">
+  <Identity Name="EisyMew.KittyDrive" Publisher="CN=EisyMew" Version="0.2.11.0" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>Kitty Drive</DisplayName>
     <PublisherDisplayName>EisyMew</PublisherDisplayName>
@@ -38,17 +38,17 @@
             </com:ExeServer>
           </com:ComServer>
         </com:Extension>
-        <cloudFiles:Extension Category="windows.cloudFiles">
-          <cloudFiles:CloudFiles IconResource="Assets\Kitty.png">
-            <!-- SDK 26100 requires the five containers. No extra handlers or verbs are installed. -->
-            <cloudFiles:CustomStateHandler/>
-            <cloudFiles:ThumbnailProviderHandler/>
-            <cloudFiles:ExtendedPropertyHandler/>
-            <cloudFiles:BannersHandler/>
-            <cloudFiles:CloudFilesContextMenus/>
+        <desktop3:Extension Category="windows.cloudFiles">
+          <desktop3:CloudFiles>
+            <!-- Use CLSID_NULL for unused handlers. Omitting Clsid passes MakeAppx but breaks sync root lookup on build 26300. -->
+            <desktop3:CustomStateHandler Clsid="00000000-0000-0000-0000-000000000000"/>
+            <desktop3:ThumbnailProviderHandler Clsid="00000000-0000-0000-0000-000000000000"/>
+            <desktop3:ExtendedPropertyHandler Clsid="00000000-0000-0000-0000-000000000000"/>
+            <desktop3:BannersHandler Clsid="00000000-0000-0000-0000-000000000000"/>
             <cloudFiles2:StorageProviderStatusUISourceFactory Clsid="23FD7BDD-7A39-4121-A253-BAD4058F4650"/>
-          </cloudFiles:CloudFiles>
-        </cloudFiles:Extension>
+            <desktop3:CloudFilesContextMenus/>
+          </desktop3:CloudFiles>
+        </desktop3:Extension>
       </Extensions>
     </Application>
   </Applications>

@@ -219,6 +219,6 @@
   <data name="Mica" xml:space="preserve"><value>云母</value></data>
   <data name="MicaAlt" xml:space="preserve"><value>云母 Alt</value></data>
   <data name="PreviewShell" xml:space="preserve"><value>在资源管理器中测试账号容量</value></data>
-  <data name="PreviewInfo" xml:space="preserve"><value>体验盘只同步本机样例，容量从已登录的 Google 账号读取。不会上传文件。</value></data>
+  <data name="PreviewInfo" xml:space="preserve"><value>在“文档”下新建 Kitty Drive Playground 样例目录。只读取 Google 账号容量，Kitty Drive 不会上传样例。</value></data>
   <data name="PreviewLabel" xml:space="preserve"><value>Google 账号容量 · 文件仅在本机</value></data>
 </root>

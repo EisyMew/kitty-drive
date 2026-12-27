@@ -25,6 +25,15 @@ public sealed class Workspace : IAsyncDisposable
     public string? LabCloud => Profile is { Demo: true } p ? Path.Combine(Playground(p.Key), "Simulator", "Cloud") : null;
     public string? LabTrash => Profile is { Demo: true } p ? Path.Combine(Playground(p.Key), "Simulator", "Trash") : null;
     private string Playground(string key) => Path.Combine(Home, "Playground", key);
+    // On Windows 11 a root under LocalAppData can register yet be absent from
+    // GetCurrentSyncRoots. Keep only the demo files visible, never its backing store.
+    private static string PreviewRoot(string key)
+    {
+        var documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        if (!Path.IsPathFullyQualified(documents)) throw new DriveException("BadRoot");
+        return Path.Combine(documents, "Kitty Drive Playground", key, "Files");
+    }
+
     private string State(string key) => Path.Combine(Home, "Profiles", key);
 
     public Workspace(string home)
@@ -45,6 +54,7 @@ public sealed class Workspace : IAsyncDisposable
         if (!Guid.TryParseExact(profile.Key, "N", out _) || !Path.IsPathFullyQualified(profile.Root) ||
             (profile.Demo
                 ? profile.Root != Path.Combine(Playground(profile.Key), "Files")
+                  && (!profile.PreviewQuota || profile.Root != PreviewRoot(profile.Key))
                 : Intake.Under(Home, profile.Root) || Intake.Under(profile.Root, Home)))
             throw new DriveException("BadRoot");
     }
@@ -102,7 +112,9 @@ public sealed class Workspace : IAsyncDisposable
         if (previewQuota && Google.Account == null) throw new DriveException("SignIn");
         var id = Guid.NewGuid().ToString("N");
         var lab = Playground(id);
-        var profile = new DriveProfile(id, Path.Combine(lab, "Files"), chinese ? "本机体验盘" : "Playground",
+        var files = previewQuota ? Intake.RootPath(PreviewRoot(id)) : Path.Combine(lab, "Files");
+        if (Directory.Exists(files)) throw new DriveException("BadRoot");
+        var profile = new DriveProfile(id, files, chinese ? "本机体验盘" : "Playground",
             [chinese ? "仅本机" : "Local only"], "", previewQuota ? Google.Account!.Id : "", true, PreviewQuota: previewQuota);
         Directory.CreateDirectory(profile.Root);
         string localOnly = Directory.CreateDirectory(Path.Combine(profile.Root, profile.Exclusions[0])).FullName;
