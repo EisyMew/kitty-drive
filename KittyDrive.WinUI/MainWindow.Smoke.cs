@@ -42,6 +42,7 @@ public sealed partial class MainWindow
             Check(Texts.GetString("Settings", CultureInfo.GetCultureInfo("fr-FR")) == "Settings", "Fallback");
             Languages.SelectedIndex = 1;
             Themes.SelectedIndex = 1;
+            await appearanceTask;
             Navigation.IsPaneOpen = true;
             Check(TitleText.Text == "概览" && (string)HomeTab.Content == "概览", "Overview zh");
             await CaptureAsync("welcome");
@@ -56,20 +57,35 @@ public sealed partial class MainWindow
             await CaptureAsync("settings");
             Languages.SelectedIndex = 2;
             Themes.SelectedIndex = 2;
+            await appearanceTask;
             Check(TitleText.Text == "Settings" && (string)SafetyTab.Content == "Sync protection", "en-US");
             await CaptureAsync("settings-dark");
             Animations.IsOn = false;
+            int fadesBefore = completedFades;
+            Themes.SelectedIndex = 1;
+            Check(Shell.RequestedTheme == ElementTheme.Light && completedFades == fadesBefore, "No theme animation when disabled");
             int count = motion.Started;
             Navigation.SelectedItem = HomeTab;
             Navigation.SelectedItem = ActivityTab;
             Check(count == motion.Started, "Reduced motion");
             Animations.IsOn = true;
+            Themes.SelectedIndex = 2;
+            Backdrops.SelectedIndex = 0;
+            Backdrops.SelectedIndex = 1;
+            await appearanceTask;
+            Check(Shell.RequestedTheme == ElementTheme.Dark && model.Settings.Backdrop == "mica" &&
+                  PreviousFrame.Source == null && ThemeCover.Visibility == Visibility.Collapsed, "Latest appearance wins");
+            if (motion.Allowed) Check(completedFades > fadesBefore, "Theme transition");
+            Backdrops.SelectedIndex = 2;
+            await appearanceTask;
+            TraceTest("Theme fade, rapid material changes, cleanup and disabled effects OK");
             Navigation.SelectedItem = SafetyTab;
             if (motion.Allowed) Check(motion.Started > count, "Motion enabled");
             Languages.SelectedIndex = 0;
             Check(Culture.Name == CultureInfo.CurrentUICulture.Name, "Follow system");
             Languages.SelectedIndex = 1;
             Themes.SelectedIndex = 1;
+            await appearanceTask;
             Navigation.SelectedItem = HomeTab;
             TraceTest("Strings, themes, motion and navigation OK");
             var persisted = new Workspace(model.Home);
@@ -127,6 +143,7 @@ public sealed partial class MainWindow
             await CaptureAsync("drive-info");
             Navigation.SelectedItem = HomeTab;
             Themes.SelectedIndex = 2;
+            await appearanceTask;
             await CaptureAsync("drive-dark");
             await ToggleAsync();
             Check(model.Session == null && model.Profile!.Paused && DrivePolicy.Registered(root), "Pause");
@@ -284,6 +301,7 @@ public sealed partial class MainWindow
             Navigation.SelectedItem = SettingsTab;
             await Frames(9, 760);
             Themes.SelectedIndex = 2;
+            await appearanceTask;
             await Frames(2, 580);
             Navigation.SelectedItem = HomeTab;
             await Frames(15, 950);
@@ -297,6 +315,7 @@ public sealed partial class MainWindow
             motion.Reset();
             motion.ProbeHost = null;
             Themes.SelectedIndex = 1;
+            await appearanceTask;
             Navigation.SelectedItem = HomeTab;
         }
     }

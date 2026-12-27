@@ -129,13 +129,22 @@ public sealed partial class MainWindow : Window
             Navigation.SelectedItem = SettingsTab;
             valid &= TitleText.Text == "Settings" && (string)HomeTab.Content == "Overview";
             valid &= SystemBackdrop is MicaBackdrop { Kind: MicaKind.BaseAlt };
+            Themes.SelectedIndex = 1;
+            await appearanceTask;
+            Themes.SelectedIndex = 2;
+            await appearanceTask;
+            valid &= Shell.RequestedTheme == ElementTheme.Dark && PreviousFrame.Source == null;
+            if (motion.Runs) valid &= completedFades > 0;
             Backdrops.SelectedIndex = 0;
+            await appearanceTask;
             valid &= SystemBackdrop is DesktopAcrylicBackdrop;
             await using (var saved = new Workspace(model.Home))
                 valid &= saved.Settings.Backdrop == "acrylic";
             Backdrops.SelectedIndex = 1;
+            await appearanceTask;
             valid &= SystemBackdrop is MicaBackdrop { Kind: MicaKind.Base };
             Backdrops.SelectedIndex = 2;
+            await appearanceTask;
             valid &= SystemBackdrop is MicaBackdrop { Kind: MicaKind.BaseAlt };
             valid &= File.Exists(Path.Combine(AppContext.BaseDirectory, "Assets", "Cloud.svg"));
             await Task.Run(async () => await model.DisposeAsync());
@@ -272,7 +281,15 @@ public sealed partial class MainWindow : Window
 
     private void PreferenceChanged(object sender, RoutedEventArgs e)
     {
-        if (!updating) ApplySettings(true);
+        if (updating) return;
+        appearancePending = true;
+        if (changingAppearance) return;
+        if (loaded && motion.Runs && (ReferenceEquals(sender, Themes) || ReferenceEquals(sender, Backdrops)))
+        {
+            appearanceTask = TransitionAppearanceAsync();
+            return;
+        }
+        ApplySettings(true);
     }
 
     private void ApplySettings(bool persist)
@@ -282,6 +299,7 @@ public sealed partial class MainWindow : Window
         var theme = Themes.SelectedIndex switch { 1 => "light", 2 => "dark", _ => "system" };
         Change(language);
         Shell.Language = Chinese ? "zh-CN" : "en-US";
+        appearancePending = false;
         Shell.RequestedTheme = theme switch { "light" => ElementTheme.Light, "dark" => ElementTheme.Dark, _ => ElementTheme.Default };
         var backdrop = Backdrops.SelectedIndex switch { 0 => "acrylic", 1 => "mica", _ => "mica-alt" };
         if (backdrop == "acrylic")
