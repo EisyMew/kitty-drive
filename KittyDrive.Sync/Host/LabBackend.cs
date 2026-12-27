@@ -272,27 +272,30 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
     }
 
     // Unlike a network upload the playground also writes to the local disk.
-    // Report intermediate bytes and yield at 8 MiB boundaries under contention.
+    // Pace the read and write together, including the first seconds before
+    // disk counters have warmed up. Foreground hydration bypasses this gate.
     private static async Task CopyLargeAsync(Stream input, Stream output, Action<long> progress, CancellationToken ct)
     {
         var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(256 * 1024);
         try
         {
-            long total = 0, reported = 0, started = Environment.TickCount64;
-            int read;
-            while ((read = await input.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false)) > 0)
+            long total = 0;
+            while (total < input.Length)
             {
-                await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                total += read;
-                if (total - reported < 8 * 1024 * 1024) continue;
+                await BackgroundIo.ReserveCopyAsync(ct).ConfigureAwait(false);
+                int remaining = (int)Math.Min(BackgroundIo.CopyBlock, input.Length - total);
+                while (remaining > 0)
+                {
+                    var block = buffer.AsMemory(0, Math.Min(remaining, buffer.Length));
+                    await input.ReadExactlyAsync(block, ct).ConfigureAwait(false);
+                    await output.WriteAsync(block, ct).ConfigureAwait(false);
+                    total += block.Length;
+                    remaining -= block.Length;
+                }
                 progress(total);
-                reported = total;
-                await BackgroundIo.YieldAsync(started, ct).ConfigureAwait(false);
-                started = Environment.TickCount64;
             }
-            if (total != reported) progress(total);
         }
-        finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer); }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
     }
 
     private string BackupPath() => Path.Combine(trash, Guid.NewGuid().ToString("N"));
@@ -303,10 +306,12 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
         var dest = Resolve(path);
         try
         {
-            await using (var target = File.Open(partial, FileMode.CreateNew, FileAccess.Write))
+            bool large = version.Length >= BackgroundIo.CopyBlock;
+            await using (var target = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                4096, large ? FileOptions.Asynchronous | FileOptions.SequentialScan : FileOptions.None))
             {
                 BackgroundIo.LowerPriority(target);
-                if (version.Length < 8 * 1024 * 1024)
+                if (!large)
                 {
                     await file.CopyToAsync(target, ct).ConfigureAwait(false);
                     progress(file.Length);

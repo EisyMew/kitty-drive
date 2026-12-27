@@ -1730,7 +1730,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // A large extraction must not allocate a suspended task per file.
             await Parallel.ForEachAsync(uploads, new ParallelOptions
             {
-                MaxDegreeOfParallelism = ParallelUploads,
+                MaxDegreeOfParallelism = _policy != null && uploads.Count >= 512 ? 2 : ParallelUploads,
                 CancellationToken = cancellationToken
             }, async (upload, stop) =>
             {
@@ -1954,7 +1954,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 _stepRetries.Forget(waitsAt);
             }
 
-            ClearStates(from);
+            ClearStates(from, echo: _policy != null && sent != null && from.Count == 1 &&
+                from[0].Kind == LocalChangeKind.Changed && LocalChanges.Same(from[0].LocalPath, sent));
         }
         catch (IOException ex) when (sent is not null && IsInUse(ex))
         {
@@ -5315,7 +5316,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         // A fresh empty index has no previous names to recover.
-        if ((atStart && (TrackedCount() != 0 || _changes.HasMoveOrDelete)
+        bool fresh = atStart && TrackedCount() == 0 && !_changes.HasMoveOrDelete;
+        if ((atStart && !fresh
             ? DiscoverRenames(allFolders.Concat(unsynced)) : 0) is not { } renames)
         {
             DiscoverLocalChanges(atStart);
@@ -5338,7 +5340,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         foreach (var file in unsynced)
         {
-            _itemStates.WaitingToUpload(file);
+            if (fresh && _policy != null) _itemStates.FirstWait(file);
+            else _itemStates.WaitingToUpload(file);
             _conflicts.Found(file);
             files++;
         }
@@ -5577,7 +5580,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             ? $"'{relative}' is on the server already, with the same content: nothing to send."
             : $"Uploaded '{relative}' ({sent.Length} bytes) to {fs}{remoteDirectory}.");
 
-        MarkSent(localPath, relative, state.IsPlaceholder, sent);
+        MarkSent(localPath, relative, state.IsPlaceholder, sent, record == null);
         batch?.Complete(sent.Length);
         return !alreadyThere;
     }
@@ -5594,7 +5597,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// Decided by the file, not the store: a plain file can take a known
     /// placeholder's place (an editor saving through a temp file).
     /// </param>
-    private void MarkSent(string localPath, string relative, bool wasPlaceholder, LocalFileVersion sent)
+    private void MarkSent(string localPath, string relative, bool wasPlaceholder, LocalFileVersion sent, bool newFile)
     {
         var identity = CloudPlaceholderService.BuildFileIdentity(relative);
 
@@ -5610,7 +5613,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // echo may keep the journal entry alive until the next pass. Retire
             // its old waiting icon now, without consuming any newer write.
             if (_policy != null && !wasPlaceholder && !_changes.HasMoveOrDelete)
-                _itemStates.Clear(localPath);
+            {
+                if (newFile) _itemStates.ConvertedNewFile(localPath);
+                else _itemStates.Clear(localPath);
+            }
             return;
         }
 

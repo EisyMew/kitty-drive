@@ -42,6 +42,57 @@ public class ItemStatesTests
     }
 
     [Fact]
+    public async Task RapidInitialConversionDefersOnlySpeculativeHints()
+    {
+        var writer = new RecordingWriter(block: true);
+        using var states = new ItemStates(writer, paceHints: true);
+        states.WaitingToUpload("busy");
+        await writer.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        for (int i = 0; i < 512; i++) states.FirstWait($"f{i}");
+        states.ConvertedNewFile("f0");
+        states.CouldNotSync("failure", "check");
+        states.WaitingToUpload("edited");
+        writer.Release();
+        for (int i = 0; i < 150 && writer.Applied.Count < 3; i++) await Task.Delay(5);
+        Assert.NotEmpty(writer.ValuesFor("failure"));
+        Assert.NotEmpty(writer.ValuesFor("edited"));
+        for (int i = 1; i < 512; i++) states.ConvertedNewFile($"f{i}");
+        await states.WhenIdleAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(3, writer.Applied.Count);
+        states.FirstWait("after");
+        await states.WhenIdleAsync(TimeSpan.FromSeconds(5));
+        Assert.Single(writer.ValuesFor("after"));
+    }
+
+    [Fact]
+    public async Task OnlyUnpublishedFirstHintsCanDisappearWithANewConversion()
+    {
+        var writer = new RecordingWriter(block: true);
+        using var states = new ItemStates(writer);
+        const string started = @"C:\drive\started";
+        const string old = @"C:\drive\old";
+        states.FirstWait(started);
+        await writer.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        states.ConvertedNewFile(started);
+        for (int i = 0; i < 12000; ++i)
+        {
+            var name = $@"C:\drive\new{i}";
+            states.FirstWait(name);
+            states.WaitingToUpload(name);
+            states.ConvertedNewFile(name);
+            states.ClearEcho(name);
+        }
+        states.WaitingToUpload(old);
+        states.ConvertedNewFile(old);
+        Assert.Equal(1, states.PendingCount);
+        writer.Release();
+        await states.WhenIdleAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal([ItemState.WaitingToUpload.Value, null], writer.ValuesFor(started));
+        Assert.Equal([null], writer.ValuesFor(old));
+        Assert.Equal(3, writer.Applied.Count);
+    }
+
+    [Fact]
     public async Task EchoSkipsOnlyAnUninterruptedSuccessfulClear()
     {
         var writer = new RecordingWriter();

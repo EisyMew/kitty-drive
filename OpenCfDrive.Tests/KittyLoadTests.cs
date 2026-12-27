@@ -11,6 +11,16 @@ namespace OpenCfDrive.Tests;
 public class KittyLoadTests
 {
     [Fact]
+    public async Task CompetingWritesReduceTheSharedCopyBudgetAndCancellationIsObserved()
+    {
+        Assert.True(BackgroundIo.CopyInterval(false, false) < BackgroundIo.CopyInterval(true, false));
+        Assert.True(BackgroundIo.CopyInterval(true, false) < BackgroundIo.CopyInterval(true, true));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await BackgroundIo.ReserveCopyAsync(new CancellationToken(true)));
+        await BackgroundIo.ReserveCopyAsync(default);
+    }
+
+    [Fact]
     public void BatchShowsConfirmedFilesAndBytesSeparately()
     {
         var batch = new UploadBatch();

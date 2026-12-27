@@ -111,6 +111,12 @@ public sealed partial class GoogleDrive
         if (now?.Id != original?.Id || now?.Version != original?.Version) throw new DriveException("Changed");
     }
 
+    // Retry by querying the same resumable session, never blindly replay a PUT.
+    // A short proxy outage can span several failed CONNECTs. Cap the wait
+    // for any single probe and leave longer outages to the durable queue.
+    internal static TimeSpan ProbeDelay(int attempt) =>
+        TimeSpan.FromMilliseconds(600 * (1 << Math.Clamp(attempt, 0, 3)));
+
     private sealed record UploadTarget(string Slot, string Parent, string? Id, string? Revision);
     private sealed record UploadTicket(UploadTarget Target, string Binding, string Url,
         ContentStamp? Stamp = null, string? Sha256 = null);
@@ -189,7 +195,7 @@ public sealed partial class GoogleDrive
                 var multipart = new MultipartContent("related") { metadata, data };
                 return new HttpRequestMessage(method, url + "multipart") { Content = multipart };
             }, ct).ConfigureAwait(false);
-            await CompleteAsync(response).ConfigureAwait(false);
+            Complete(await DriveTransport.ParseAsync(response, ct).ConfigureAwait(false));
             return;
         }
 
@@ -261,14 +267,13 @@ public sealed partial class GoogleDrive
                     digest.AppendData(chunk, skip, count - skip);
                     hashed = offset + count;
                 }
-                if (offset + count == version.Length)
-                {
-                    await CheckTargetAsync().ConfigureAwait(false);
-                }
             }
             HttpResponseMessage reply;
+            JsonElement? committed = null;
             try
             {
+                if (!probe && offset + count == version.Length)
+                    await CheckTargetAsync().ConfigureAwait(false);
                 reply = await api.SendAsync(() =>
                 {
                     var body = new ByteArrayContent(chunk, 0, count);
@@ -276,6 +281,13 @@ public sealed partial class GoogleDrive
                     body.Headers.ContentRange = probe ? new(version.Length) : new(offset, offset + count - 1, version.Length);
                     return new HttpRequestMessage(HttpMethod.Put, location) { Content = body };
                 }, ct, resume: true).ConfigureAwait(false);
+                if ((int)reply.StatusCode != 308)
+                {
+                    // ResponseHeadersRead can succeed just before a disconnect.
+                    // Read the commit receipt inside the network retry boundary.
+                    using (reply)
+                        committed = await DriveTransport.ParseAsync(reply, ct).ConfigureAwait(false);
+                }
             }
             catch (DriveException ex) when (restored && probe && ex.Code is "RemoteMissing" or "Expired")
             {
@@ -284,21 +296,20 @@ public sealed partial class GoogleDrive
                 restored = probe = false;
                 continue;
             }
-            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or DriveException { Code: "RateLimit" }
-                                        && !ct.IsCancellationRequested && failures < 4)
+            catch (Exception ex) when (ex is HttpRequestException or HttpIOException or OperationCanceledException or DriveException { Code: "RateLimit" }
+                                        && !ct.IsCancellationRequested && failures < 7)
             {
-                failures++;
-                await Task.Delay(TimeSpan.FromMilliseconds(300 * (1 << failures)), ct).ConfigureAwait(false);
+                await Task.Delay(ProbeDelay(failures++), ct).ConfigureAwait(false);
                 probe = true;
                 continue;
             }
+            if (committed is { } receipt)
+            {
+                Complete(receipt);
+                return;
+            }
             using (reply)
             {
-                if ((int)reply.StatusCode != 308)
-                {
-                    await CompleteAsync(reply).ConfigureAwait(false);
-                    return;
-                }
                 long next = 0;
                 if (reply.Headers.TryGetValues("Range", out var values))
                 {
@@ -319,9 +330,9 @@ public sealed partial class GoogleDrive
         }
         throw new DriveException("Incomplete");
 
-        async Task CompleteAsync(HttpResponseMessage response)
+        void Complete(JsonElement receipt)
         {
-            Node sent = Decode(await DriveTransport.ParseAsync(response, ct).ConfigureAwait(false));
+            Node sent = Decode(receipt);
             if (sent.Name != Path.GetFileName(path) || sent.ParentId != parent.Id || sent.Size != version.Length ||
                 current != null && current.Id != sent.Id) throw new DriveException("Changed");
             if (hashed != version.Length || sent.Sha256 != null &&

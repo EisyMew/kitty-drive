@@ -1047,6 +1047,68 @@ public sealed class KittyGoogleTests : IDisposable
         finally { OpenCfDrive.Core.Storage.SqliteMetadataStore.Delete(db); }
     }
 
+    private sealed class BrokenReceipt : MemoryStream
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            => ValueTask.FromException<int>(new HttpIOException(HttpRequestError.ResponseEnded));
+    }
+
+    [Fact]
+    public async Task ResumeAtPartialChunkThenRecoverTruncatedFinalReceiptWithoutReplaying()
+    {
+        const int accepted = 1024 * 1024;
+        const string name = "resume.bin";
+        using var drive = Drive();
+        var bytes = new byte[GoogleDrive.ChunkSize + 55];
+        new Random(39).NextBytes(bytes);
+        var file = Path.Combine(temp, name);
+        await File.WriteAllBytesAsync(file, bytes);
+        int requests = 0;
+        handler = async req =>
+        {
+            if (++requests == 1)
+            {
+                Assert.Equal(HttpMethod.Post, req.Method);
+                return new(HttpStatusCode.OK) { Headers = { Location = new Uri(DriveTransport.Upload + "?upload_id=fixture") } };
+            }
+            Assert.Equal(HttpMethod.Put, req.Method);
+            var range = req.Content!.Headers.ContentRange!;
+            var body = await req.Content.ReadAsByteArrayAsync();
+            switch (requests)
+            {
+                case 2:
+                    Assert.Equal(0, range.From);
+                    throw new HttpRequestException("interrupted body");
+                case 3:
+                    Assert.Empty(body);
+                    Assert.Null(range.From);
+                    var partial = new HttpResponseMessage((HttpStatusCode)308);
+                    partial.Headers.TryAddWithoutValidation("Range", $"bytes=0-{accepted - 1}");
+                    return partial;
+                case 4:
+                    Assert.Equal(accepted, range.From);
+                    Assert.True(bytes.AsSpan(accepted).SequenceEqual(body));
+                    return new(HttpStatusCode.OK) { Content = new StreamContent(new BrokenReceipt()) };
+                default:
+                    Assert.Equal(5, requests);
+                    Assert.Empty(body);
+                    Assert.Null(range.From);
+                    return Json(FileRow("new", name, bytes.Length, digest:
+                        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))));
+            }
+        };
+        await drive.UploadFileAsync("", "", file);
+        Assert.Equal(5, requests);
+    }
+
+    [Fact]
+    public void ABriefOutageSpansSeveralProbesButBackoffIsBounded()
+    {
+        var delays = Enumerable.Range(0, 7).Select(GoogleDrive.ProbeDelay).ToArray();
+        Assert.InRange(delays.Sum(d => d.TotalSeconds), 20, 25);
+        Assert.All(delays, d => Assert.InRange(d.TotalSeconds, 0.5, 5));
+    }
+
     [Fact]
     public async Task ResumableUploadRecoversLostAcknowledgment()
     {

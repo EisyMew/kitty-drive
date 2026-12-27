@@ -9,7 +9,10 @@ internal static class BackgroundIo
 {
     private static int sampling;
     private static readonly SemaphoreSlim singleWriter = new(1);
-    private static long next, until, nextSmall, writesUntil;
+    private static long next, until, nextSmall, writesUntil, pressureUntil;
+    private static readonly SemaphoreSlim copyGate = new(1, 1);
+    private static long nextCopy;
+    internal const int CopyBlock = 2 * 1024 * 1024;
     private static nint query, throughput, latency, writes;
     private static long throttled, waits;
     internal static long Throttled => Interlocked.Read(ref throttled);
@@ -83,8 +86,11 @@ internal static class BackgroundIo
             if (PdhCollectQueryData(query) == 0)
             {
                 var slow = Read(latency);
-                var protectWrites = slow > 0.015 || (writes != 0 && Read(writes) >= 128 * 1024 * 1024);
+                var writeSpeed = writes != 0 ? Read(writes) : 0;
+                var protectWrites = slow > 0.015 || writeSpeed >= 128 * 1024 * 1024;
                 var expiry = Environment.TickCount64 + 750;
+                if (slow > 0.015 || writeSpeed >= 320 * 1024 * 1024)
+                    Volatile.Write(ref pressureUntil, expiry);
                 if (protectWrites) Volatile.Write(ref writesUntil, expiry);
                 if (protectWrites || Contended(Read(throughput), slow)) Volatile.Write(ref until, expiry);
             }
@@ -164,6 +170,24 @@ internal static class BackgroundIo
     // Charge only the unused portion of an 8 MiB read budget. A slow
     // disk or a slow hash already yielded that time to other work.
     internal static bool ProtectWrites => Environment.TickCount64 < Volatile.Read(ref writesUntil);
+
+    // All simulated roots share the same disk budget. Never let multiple
+    // transfers each spend a full budget, or accumulate credit when idle.
+    internal static int CopyInterval(bool writing, bool pressure) => pressure ? 48 : writing ? 13 : 9;
+
+    internal static async ValueTask ReserveCopyAsync(CancellationToken ct)
+    {
+        await copyGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            Busy();
+            int delay = (int)Math.Clamp(nextCopy - Environment.TickCount64, 0, 48);
+            if (delay > 0) await Task.Delay(delay, ct).ConfigureAwait(false);
+            var now = Environment.TickCount64;
+            nextCopy = now + CopyInterval(ProtectWrites, now < Volatile.Read(ref pressureUntil));
+        }
+        finally { copyGate.Release(); }
+    }
 
     internal static int ReadDelay(long elapsedMs, bool protectWrites = false)
     {
