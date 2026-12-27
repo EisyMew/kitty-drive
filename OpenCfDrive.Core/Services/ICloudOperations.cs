@@ -35,4 +35,8 @@ public interface ICloudBackend : ICloudOperations, IRangeSource
     // rclone can expose temporary names in a listing while uploading.
     // Backends that never do so need no extra listing after a successful write.
     bool UsesTemporaryUploadNames => true;
+
+    // Backends can opt into a third worker on idle hardware. Disk pressure
+    // during the batch is handled by the backend's shared I/O gates.
+    int BulkUploadConcurrency => 2;
 }

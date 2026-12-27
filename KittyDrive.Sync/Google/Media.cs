@@ -122,6 +122,42 @@ public sealed partial class GoogleDrive
         ContentStamp? Stamp = null, string? Sha256 = null);
     internal long ReusedHashBytes { get; private set; }
 
+    // The first handle belongs to DriveBackend. During a persistent outage
+    // release it only after preserving the exact opened version for recovery.
+    // Later handles are ours and may be closed again on another disconnect.
+    private sealed class InterruptedSource(string path, LocalFileVersion version) : IDisposable
+    {
+        private FileStream? reopened;
+        private bool saved;
+
+        public void Release(FileStream input, RecoveryStore recovery)
+        {
+            if (!input.CanRead) return;
+            if (!saved)
+            {
+                recovery.Save(path, input, CopyKind.Unsent);
+                saved = true;
+            }
+            input.Dispose();
+        }
+
+        public async Task<FileStream> ReopenAsync(string expected, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (LocalFileVersion.At(path) != version || new FileInfo(path).LinkTarget != null)
+                throw new DriveException("FileBusy");
+            reopened = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+                65536, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            if (LocalFileVersion.Of(reopened.SafeFileHandle) != version ||
+                Convert.ToHexString(await HashStreamAsync(reopened, ct).ConfigureAwait(false)) != expected ||
+                LocalFileVersion.At(path) != version)
+                throw new DriveException("FileBusy");
+            return reopened;
+        }
+
+        public void Dispose() => reopened?.Dispose();
+    }
+
     protected override async Task UploadAsync(string path, FileStream file, LocalFileVersion version,
         Action<long> progress, CancellationToken ct)
     {
@@ -169,12 +205,23 @@ public sealed partial class GoogleDrive
                 return;
             }
         }
+        // An editor can replace the path while our handle still points to
+        // perfectly readable old bytes (FileShare.Delete). Check both sides
+        // after network waits, including the last remote metadata lookup.
+        void CheckSource()
+        {
+            if (LocalFileVersion.At(file.Name) != version ||
+                file.CanRead && LocalFileVersion.Of(file.SafeFileHandle) != version)
+                throw new DriveException("FileBusy");
+        }
+
         async Task CheckTargetAsync()
         {
-            if (LocalFileVersion.Of(file.SafeFileHandle) != version) throw new DriveException("FileBusy");
+            CheckSource();
             await VerifyBeforeCommitAsync(path, current, ct).ConfigureAwait(false);
             if (!paths.TryGetValue(Parent(path), out var latest) || latest.Id != parent.Id)
                 throw new DriveException("MovedElsewhere");
+            CheckSource();
         }
 
         if (version.Length <= MultipartLimit)
@@ -188,6 +235,7 @@ public sealed partial class GoogleDrive
             hashed = bytes.Length;
             using var response = await api.SendAsync(() =>
             {
+                CheckSource();
                 var data = new ByteArrayContent(bytes);
                 data.Headers.ContentType = new("application/octet-stream");
                 var metadata = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(meta));
@@ -230,6 +278,7 @@ public sealed partial class GoogleDrive
         {
             using var init = await api.SendAsync(() =>
             {
+                CheckSource();
                 var r = new HttpRequestMessage(method, url + "resumable") { Content = JsonContent.Create(meta) };
                 r.Headers.Add("X-Upload-Content-Type", "application/octet-stream");
                 r.Headers.Add("X-Upload-Content-Length", version.Length.ToString(System.Globalization.CultureInfo.InvariantCulture));
@@ -242,6 +291,7 @@ public sealed partial class GoogleDrive
             return endpoint!;
         }
 
+        using var interrupted = new InterruptedSource(file.Name, version);
         bool restored = location != null;
         location ??= await BeginAsync();
         byte[] chunk = new byte[Math.Min(version.Length, ChunkSize)];
@@ -252,6 +302,7 @@ public sealed partial class GoogleDrive
         while (offset < version.Length)
         {
             ct.ThrowIfCancellationRequested();
+            if (probe) CheckSource();
             int count = probe ? 0 : (int)Math.Min(chunk.Length, version.Length - offset);
             if (!probe)
             {
@@ -276,6 +327,7 @@ public sealed partial class GoogleDrive
                     await CheckTargetAsync().ConfigureAwait(false);
                 reply = await api.SendAsync(() =>
                 {
+                    if (!probe && offset + count == version.Length) CheckSource();
                     var body = new ByteArrayContent(chunk, 0, count);
                     body.Headers.ContentType = new("application/octet-stream");
                     body.Headers.ContentRange = probe ? new(version.Length) : new(offset, offset + count - 1, version.Length);
@@ -291,6 +343,7 @@ public sealed partial class GoogleDrive
             }
             catch (DriveException ex) when (restored && probe && ex.Code is "RemoteMissing" or "Expired")
             {
+                if (!file.CanRead) file = await interrupted.ReopenAsync(checksum!, ct).ConfigureAwait(false);
                 await VerifyBeforeCommitAsync(path, current, ct).ConfigureAwait(false);
                 location = await BeginAsync().ConfigureAwait(false);
                 restored = probe = false;
@@ -299,12 +352,17 @@ public sealed partial class GoogleDrive
             catch (Exception ex) when (ex is HttpRequestException or HttpIOException or OperationCanceledException or DriveException { Code: "RateLimit" }
                                         && !ct.IsCancellationRequested && failures < 7)
             {
+                // One dropped response is common. Only a failed follow-up
+                // query warrants the cost of preserving and releasing a file.
+                if (probe && failures > 0 && checksum != null && Recovery is { } recovery)
+                    interrupted.Release(file, recovery);
                 await Task.Delay(ProbeDelay(failures++), ct).ConfigureAwait(false);
                 probe = true;
                 continue;
             }
             if (committed is { } receipt)
             {
+                if (!file.CanRead) file = await interrupted.ReopenAsync(checksum!, ct).ConfigureAwait(false);
                 Complete(receipt);
                 return;
             }
@@ -327,6 +385,7 @@ public sealed partial class GoogleDrive
                 progress(offset);
                 probe = false;
             }
+            if (!file.CanRead) file = await interrupted.ReopenAsync(checksum!, ct).ConfigureAwait(false);
         }
         throw new DriveException("Incomplete");
 

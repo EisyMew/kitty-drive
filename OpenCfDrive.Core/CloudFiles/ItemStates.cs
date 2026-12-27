@@ -108,6 +108,12 @@ public sealed class ItemStates : IDisposable
     internal void FirstWait(string path) =>
         Set(path, IsConflictCopy(path) ? ItemState.ConflictCopy : ItemState.WaitingToUpload, firstWait: true);
 
+    // A folder conversion is followed by the normal StepAsync clear. Only
+    // retire a speculative hint here. Published states and edits still go
+    // through the normal clear, including its pending-change checks.
+    internal void ConvertedNewFolder(string path) =>
+        Set(path, null, converted: true, firstOnly: true);
+
     internal void ConvertedNewFile(string path) =>
         Set(path, IsConflictCopy(path) ? ItemState.ConflictCopy : null, converted: true);
 
@@ -181,7 +187,7 @@ public sealed class ItemStates : IDisposable
     private sealed record Failure(string Problem, DateTimeOffset Time, long Order);
 
     private void Set(string localPath, ItemState? state, string? problem = null, bool echo = false,
-        bool firstWait = false, bool converted = false)
+        bool firstWait = false, bool converted = false, bool firstOnly = false)
     {
         if (_disposed || string.IsNullOrEmpty(localPath))
         {
@@ -195,7 +201,7 @@ public sealed class ItemStates : IDisposable
             // uploader and publish a hint just as the same file finishes. Defer
             // speculative first hints until a quiet gap. Never defer errors,
             // clears or subsequent edits, and don't start a timer while idle.
-            if (converted && _paceHints)
+            if ((converted || firstWait) && _paceHints)
             {
                 long now = Environment.TickCount64;
                 if (_ready.Count > 256 || now < _deferFirstUntil)
@@ -214,6 +220,7 @@ public sealed class ItemStates : IDisposable
                 if (_pending.Count == 0) _idle.TrySetResult();
                 return;
             }
+            if (firstOnly) return;
             if (echo && state == null && (_cleared.Contains(localPath) || _previous.Contains(localPath))) return;
             _cleared.Remove(localPath);
             _previous.Remove(localPath);

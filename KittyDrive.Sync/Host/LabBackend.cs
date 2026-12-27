@@ -84,6 +84,8 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
         return Task.FromResult<CloudCapacity?>(new(drive.TotalSize - drive.AvailableFreeSpace, drive.TotalSize));
     }
 
+    public override int BulkUploadConcurrency => Environment.ProcessorCount >= 8 && !BackgroundIo.Busy() ? 3 : 2;
+
     public override Task<bool> ChangedAsync(CancellationToken ct) => Task.FromResult(false);
     public override Task CheckServerAsync(string remotePath, CancellationToken cancellationToken = default)
     {

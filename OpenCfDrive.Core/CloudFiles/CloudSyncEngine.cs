@@ -1730,7 +1730,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // A large extraction must not allocate a suspended task per file.
             await Parallel.ForEachAsync(uploads, new ParallelOptions
             {
-                MaxDegreeOfParallelism = _policy != null && uploads.Count >= 512 ? 2 : ParallelUploads,
+                MaxDegreeOfParallelism = _policy != null && uploads.Count >= 512
+                    ? Math.Clamp(_backend?.BulkUploadConcurrency ?? 2, 1, ParallelUploads) : ParallelUploads,
                 CancellationToken = cancellationToken
             }, async (upload, stop) =>
             {
@@ -5166,7 +5167,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // kept current by the background sync from now on.
         if (!_placeholders.QueryState(localPath).IsPlaceholder)
         {
-            _placeholders.ConvertToPlaceholder(localPath, CloudPlaceholderService.BuildFileIdentity(remotePath), markInSync: true);
+            var converted = _placeholders.ConvertToPlaceholder(localPath, CloudPlaceholderService.BuildFileIdentity(remotePath), markInSync: true);
+            if (converted && _policy != null && !_changes.HasMoveOrDelete)
+                _itemStates.ConvertedNewFolder(localPath);
         }
 
         _log?.Invoke($"Created folder '{relative}' on {fs}.");
@@ -5332,7 +5335,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 !_placeholders.QueryState(folder).IsPlaceholder)
             {
                 _changes.Changed(folder);
-                _itemStates.WaitingToUpload(folder);
+                if (fresh && _policy != null) _itemStates.FirstWait(folder);
+                else _itemStates.WaitingToUpload(folder);
                 _conflicts.Found(folder);
                 folders++;
             }

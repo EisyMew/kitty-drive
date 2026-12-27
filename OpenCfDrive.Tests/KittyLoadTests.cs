@@ -21,6 +21,29 @@ public class KittyLoadTests
     }
 
     [Fact]
+    public void ForegroundCopyIsDetectedBeforeTheWriteOnlyThreshold()
+    {
+        const int mib = 1024 * 1024;
+        Assert.True(BackgroundIo.CopyPressure(450 * mib, 210 * mib, 0.002));
+        Assert.True(BackgroundIo.CopyPressure(330 * mib, 330 * mib, 0.002));
+        Assert.True(BackgroundIo.CopyPressure(0, 0, 0.016));
+        Assert.False(BackgroundIo.CopyPressure(240 * mib, 215 * mib, 0.002));
+        Assert.False(BackgroundIo.CopyPressure(880 * mib, 0, 0.002));
+    }
+
+    [Fact]
+    public void OnlyQuietTimerOvershootEarnsOneBlockOfCredit()
+    {
+        int quiet = BackgroundIo.CopyInterval(false, false);
+        int busy = BackgroundIo.CopyInterval(true, true);
+        Assert.Equal(100 + quiet - 3, BackgroundIo.NextDeadline(100, 97, true, quiet, quiet));
+        Assert.Equal(100, BackgroundIo.NextDeadline(100, 10, true, quiet, quiet));
+        Assert.Equal(100 + quiet, BackgroundIo.NextDeadline(100, 10, false, quiet, quiet));
+        Assert.Equal(100 + busy, BackgroundIo.NextDeadline(100, 90, true, quiet, busy));
+        Assert.Equal(100 + quiet, BackgroundIo.NextDeadline(100, 90, true, busy, quiet));
+    }
+
+    [Fact]
     public void BatchShowsConfirmedFilesAndBytesSeparately()
     {
         var batch = new UploadBatch();

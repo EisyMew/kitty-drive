@@ -93,6 +93,29 @@ public class ItemStatesTests
     }
 
     [Fact]
+    public async Task OnlyFreshFoldersSkipTheirUnpublishedHintAndFollowingEcho()
+    {
+        var writer = new RecordingWriter(block: true);
+        using var states = new ItemStates(writer);
+        states.WaitingToUpload("busy");
+        await writer.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        states.FirstWait("fresh");
+        states.WaitingToUpload("fresh");
+        states.ConvertedNewFolder("fresh");
+        states.ClearEcho("fresh");
+        states.WaitingToUpload("old");
+        states.ConvertedNewFolder("old");
+        states.ClearEcho("old");
+        states.CouldNotSync("failed", "error");
+        states.ConvertedNewFolder("failed");
+        writer.Release();
+        await states.WhenIdleAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(writer.ValuesFor("fresh"));
+        Assert.Equal([null], writer.ValuesFor("old"));
+        Assert.Equal(["error"], writer.ValuesFor("failed"));
+    }
+
+    [Fact]
     public async Task EchoSkipsOnlyAnUninterruptedSuccessfulClear()
     {
         var writer = new RecordingWriter();

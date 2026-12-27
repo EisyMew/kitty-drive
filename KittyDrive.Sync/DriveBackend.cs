@@ -42,6 +42,7 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
     private readonly ConcurrentDictionary<string, (long Bytes, double Speed)> transfers = new();
     public long BytesFetched => Interlocked.Read(ref received);
     public bool UsesTemporaryUploadNames => false;
+    public virtual int BulkUploadConcurrency => 2;
     public bool Writable { get; } = writable;
     public abstract string RemoteKey { get; }
     public abstract Task<CloudCapacity?> CapacityAsync(CancellationToken ct);
@@ -185,7 +186,9 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
                 if (!string.IsNullOrEmpty(group)) transfers[group] = (bytes, bytes / Math.Max(0.05, clock.Elapsed.TotalSeconds));
             }, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception failure) when (Recovery != null)
+        // A resumable Google upload may already have preserved and closed
+        // this handle to let an editor save while reconnecting.
+        catch (Exception failure) when (Recovery != null && file.CanRead)
         {
             // Keep the exact bytes opened for upload even if an editor has replaced the path.
             try { Recovery.Save(localFilePath, file, CopyKind.Unsent); }

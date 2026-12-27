@@ -11,7 +11,8 @@ internal static class BackgroundIo
     private static readonly SemaphoreSlim singleWriter = new(1);
     private static long next, until, nextSmall, writesUntil, pressureUntil;
     private static readonly SemaphoreSlim copyGate = new(1, 1);
-    private static long nextCopy;
+    private static long nextCopy, copyingUntil;
+    private static int previousInterval;
     internal const int CopyBlock = 2 * 1024 * 1024;
     private static nint query, throughput, latency, writes;
     private static long throttled, waits;
@@ -86,13 +87,18 @@ internal static class BackgroundIo
             if (PdhCollectQueryData(query) == 0)
             {
                 var slow = Read(latency);
+                var total = Read(throughput);
+                // Sample faster only while streaming. Distinguish a read +
+                // write burst (a foreground copy) from our own cached writes.
+                if (Environment.TickCount64 < Volatile.Read(ref copyingUntil)) retry = 75;
                 var writeSpeed = writes != 0 ? Read(writes) : 0;
-                var protectWrites = slow > 0.015 || writeSpeed >= 128 * 1024 * 1024;
-                var expiry = Environment.TickCount64 + 750;
-                if (slow > 0.015 || writeSpeed >= 320 * 1024 * 1024)
-                    Volatile.Write(ref pressureUntil, expiry);
-                if (protectWrites) Volatile.Write(ref writesUntil, expiry);
-                if (protectWrites || Contended(Read(throughput), slow)) Volatile.Write(ref until, expiry);
+                var pressure = CopyPressure(total, writeSpeed, slow);
+                var protectWrites = pressure || writeSpeed >= 128 * 1024 * 1024;
+                var expiry = Environment.TickCount64 + (pressure ? 900 : 450);
+                if (pressure) Volatile.Write(ref pressureUntil, expiry);
+                if (protectWrites) Volatile.Write(ref writesUntil, Math.Max(expiry, Volatile.Read(ref writesUntil)));
+                if (protectWrites || Contended(total, slow))
+                    Volatile.Write(ref until, Math.Max(expiry, Volatile.Read(ref until)));
             }
         }
         catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
@@ -167,28 +173,44 @@ internal static class BackgroundIo
         }
     }
 
-    // Charge only the unused portion of an 8 MiB read budget. A slow
-    // disk or a slow hash already yielded that time to other work.
     internal static bool ProtectWrites => Environment.TickCount64 < Volatile.Read(ref writesUntil);
 
     // All simulated roots share the same disk budget. Never let multiple
     // transfers each spend a full budget, or accumulate credit when idle.
-    internal static int CopyInterval(bool writing, bool pressure) => pressure ? 48 : writing ? 13 : 9;
+    internal static bool CopyPressure(double total, double writes, double latency) =>
+        latency > 0.015 || writes >= 320 * 1024 * 1024 ||
+        (writes >= 160 * 1024 * 1024 && total - writes >= 192 * 1024 * 1024);
+
+    internal static int CopyInterval(bool writing, bool pressure) => pressure ? 88 : writing ? 12 : 7;
+
+    // Windows timers can oversleep a small budget by a full tick. Credit
+    // at most one block, only for time actually spent waiting on a quiet
+    // disk. Never bank idle time or catch up after foreground pressure.
+    internal static long NextDeadline(long now, long due, bool waited, int previous, int interval)
+    {
+        bool credit = waited && previous == interval && interval == CopyInterval(false, false);
+        return credit ? Math.Clamp(due, now - interval, now) + interval : now + interval;
+    }
 
     internal static async ValueTask ReserveCopyAsync(CancellationToken ct)
     {
         await copyGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            Volatile.Write(ref copyingUntil, Environment.TickCount64 + 500);
             Busy();
-            int delay = (int)Math.Clamp(nextCopy - Environment.TickCount64, 0, 48);
+            int delay = (int)Math.Clamp(nextCopy - Environment.TickCount64, 0, CopyInterval(true, true));
             if (delay > 0) await Task.Delay(delay, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
             var now = Environment.TickCount64;
-            nextCopy = now + CopyInterval(ProtectWrites, now < Volatile.Read(ref pressureUntil));
+            var interval = CopyInterval(ProtectWrites, now < Volatile.Read(ref pressureUntil));
+            nextCopy = NextDeadline(now, nextCopy, delay > 0, previousInterval, interval);
+            previousInterval = interval;
         }
         finally { copyGate.Release(); }
     }
 
+    // Charge only the unused portion of an 8 MiB read budget.
     internal static int ReadDelay(long elapsedMs, bool protectWrites = false)
     {
         // Fast, read-only throughput can be our own hash pass. Do not
@@ -200,7 +222,12 @@ internal static class BackgroundIo
     internal static async ValueTask YieldAsync(long started, CancellationToken ct)
     {
         if (!Busy()) return;
-        int delay = ReadDelay(Environment.TickCount64 - started, ProtectWrites);
+        // A lab transfer also sees its own buffered writes. Reserve the
+        // long read pause for sustained pressure while that copy is active.
+        var now = Environment.TickCount64;
+        bool competing = now < Volatile.Read(ref pressureUntil) ||
+            (ProtectWrites && now >= Volatile.Read(ref copyingUntil));
+        int delay = ReadDelay(now - started, competing);
         if (delay == 0) return;
         Interlocked.Increment(ref waits);
         await Task.Delay(delay, ct).ConfigureAwait(false);

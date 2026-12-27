@@ -1047,6 +1047,79 @@ public sealed class KittyGoogleTests : IDisposable
         finally { OpenCfDrive.Core.Storage.SqliteMetadataStore.Delete(db); }
     }
 
+    [Theory]
+    [InlineData("unchanged")]
+    [InlineData("edit")]
+    [InlineData("replace")]
+    [InlineData("replace-before-final")]
+    public async Task InterruptedSourceOnlyResumesTheSameBytes(string scenario)
+    {
+        const string name = "offline.bin";
+        var path = Path.Combine(temp, name);
+        var bytes = new byte[GoogleDrive.ChunkSize + 128];
+        new Random(405).NextBytes(bytes);
+        await File.WriteAllBytesAsync(path, bytes);
+        var time = File.GetLastWriteTimeUtc(path);
+        var original = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+        var db = Path.Combine(temp, "offline.db");
+        var store = new OpenCfDrive.Core.Storage.SqliteMetadataStore(db);
+        store.Initialize();
+        var recovery = new RecoveryStore(Path.Combine(temp, "recovery"));
+        using var drive = Drive();
+        drive.Bind(store);
+        drive.Recovery = recovery;
+        int probes = 0, chunks = 0;
+        void Edit(bool replace)
+        {
+            if (replace) File.Move(path, path + ".old");
+            bytes[100] ^= 1;
+            File.WriteAllBytes(path, bytes);
+            File.SetLastWriteTimeUtc(path, time);
+        }
+        handler = async req =>
+        {
+            if (req.Method == HttpMethod.Post)
+                return new(HttpStatusCode.OK) { Headers = { Location = new Uri(DriveTransport.Upload + "?upload_id=private") } };
+            var range = req.Content!.Headers.ContentRange!;
+            if (range.From == null)
+            {
+                if (++probes == 1) throw new HttpRequestException("still offline");
+                // The old source must no longer block an in-place save.
+                using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+                if (scenario != "unchanged") Edit(scenario == "replace");
+            }
+            else if (++chunks == 1)
+            {
+                if (scenario != "replace-before-final") throw new HttpRequestException("connection dropped");
+                Edit(true);
+            }
+            else
+            {
+                Assert.Equal("unchanged", scenario);
+                Assert.Equal(GoogleDrive.ChunkSize, range.From);
+                Assert.Equal(bytes[GoogleDrive.ChunkSize..], await req.Content.ReadAsByteArrayAsync());
+                return Json(FileRow("new", name, bytes.Length, digest: original));
+            }
+            var ack = new HttpResponseMessage((HttpStatusCode)308);
+            ack.Headers.TryAddWithoutValidation("Range", $"bytes=0-{GoogleDrive.ChunkSize - 1}");
+            return ack;
+        };
+        try
+        {
+            if (scenario == "unchanged") await drive.UploadFileAsync("", "", path);
+            else
+            {
+                var error = await Assert.ThrowsAsync<DriveException>(() => drive.UploadFileAsync("", "", path));
+                Assert.Equal("FileBusy", error.Code);
+            }
+            Assert.Equal(scenario == "unchanged" ? 2 : 1, chunks);
+            Assert.Equal(scenario == "replace-before-final" ? 0 : 2, probes);
+            Assert.Equal(original, Assert.Single(recovery.List(kind: CopyKind.Unsent)).Digest);
+            Assert.Equal(bytes, File.ReadAllBytes(path));
+        }
+        finally { OpenCfDrive.Core.Storage.SqliteMetadataStore.Delete(db); }
+    }
+
     private sealed class BrokenReceipt : MemoryStream
     {
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
