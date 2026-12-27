@@ -52,6 +52,34 @@ public readonly record struct LocalFileVersion(long FileId, long Length, DateTim
         return string.Equals(name, Path.GetFileName(path), StringComparison.OrdinalIgnoreCase) ? name : null; // else a link's target
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct BasicInfo
+    {
+        internal long Created, Accessed, Written, Changed;
+        internal uint Attributes;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int kind, out BasicInfo info, int size);
+
+    internal static bool ReadBasic(SafeFileHandle handle, out BasicInfo info) =>
+        GetFileInformationByHandleEx(handle, 0, out info, Marshal.SizeOf<BasicInfo>());
+
+    // The intake walk is inspecting an ordinary local file, never the
+    // target of a substituted symlink or a foreign cloud placeholder.
+    internal static SafeFileHandle OpenForIntake(string path, bool read, out LocalFileVersion? version)
+    {
+        const uint genericRead = 0x80000000, openReparsePoint = 0x00200000;
+        const FileAttributes forbidden = FileAttributes.ReparsePoint | FileAttributes.Directory |
+            FileAttributes.Encrypted | FileAttributes.Offline;
+        var handle = CreateFileW(path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path : @"\\?\" + path,
+            read ? genericRead : FILE_READ_ATTRIBUTES, read ? FileShare.Read : FileShare.ReadWrite | FileShare.Delete,
+            IntPtr.Zero, FileMode.Open, openReparsePoint, IntPtr.Zero);
+        version = !handle.IsInvalid && GetFileInformationByHandle(handle, out var info) &&
+                  ((FileAttributes)info.FileAttributes & forbidden) == 0 ? From(info) : null;
+        return handle;
+    }
+
     private static SafeFileHandle Look(string path) =>
         CreateFileW(
             path,

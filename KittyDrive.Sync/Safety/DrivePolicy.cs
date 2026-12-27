@@ -47,25 +47,47 @@ public sealed class DrivePolicy : ISyncPolicy
     }
 
     public static string Normalize(string path) => path.Replace('\\','/').Trim('/');
-    public static bool SafeComponent(string name)
+    // This check runs for every component on both sides of every walk.
+    // Do not allocate a new invalid-character array or split each name.
+    private static readonly System.Buffers.SearchValues<char> Invalid =
+        System.Buffers.SearchValues.Create(Path.GetInvalidFileNameChars());
+
+    public static bool SafeComponent(string name) => SafeComponent(name.AsSpan());
+    private static bool SafeComponent(ReadOnlySpan<char> name)
     {
-        if (string.IsNullOrWhiteSpace(name) || name.Length > 255 || name.EndsWith('.') || name.EndsWith(' ') ||
-            name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return false;
-        string stem = name.Split('.')[0].TrimEnd().ToUpperInvariant();
-        return stem is not ("CON" or "AUX" or "PRN" or "NUL" or "CONIN$" or "CONOUT$") &&
-               !(stem.Length == 4 && stem[..3] is "COM" or "LPT" && "0123456789¹²³".Contains(stem[3]));
+        if (name.IsEmpty || name.Length > 255 || name[^1] is '.' or ' ' ||
+            name.IsWhiteSpace() || name.ContainsAny(Invalid)) return false;
+        int dot = name.IndexOf('.');
+        var stem = (dot < 0 ? name : name[..dot]).TrimEnd();
+        if (stem.Length is not (3 or 4 or 6 or 7)) return true;
+        Span<char> upper = stackalloc char[7];
+        int written = stem.ToUpperInvariant(upper);
+        if (written < 0) return false;
+        var key = (ReadOnlySpan<char>)upper[..written];
+        return key is not ("CON" or "AUX" or "PRN" or "NUL" or "CONIN$" or "CONOUT$") &&
+               !(key.Length == 4 && key[..3] is "COM" or "LPT" && "0123456789¹²³".Contains(key[3]));
     }
 
-    public static bool IsTemporary(string part) =>
-        Names.Equals(part, ".tmp.driveupload") || Names.Equals(part, ".tmp.drivedownload");
+    public static bool IsTemporary(string part) => IsTemporary(part.AsSpan());
+    private static bool IsTemporary(ReadOnlySpan<char> part) =>
+        part.Equals(".tmp.driveupload", StringComparison.OrdinalIgnoreCase) ||
+        part.Equals(".tmp.drivedownload", StringComparison.OrdinalIgnoreCase);
 
     public bool Excluded(string relative)
     {
         if (relative is "" or ".") return false;
-        var path = Normalize(relative);
-        if (Path.IsPathRooted(relative) || path.Split('/').Any(p => IsTemporary(p) || !SafeComponent(p) ||
-            p.EndsWith(".cryptomator", StringComparison.OrdinalIgnoreCase))) return true;
-        return exclusions.Any(x => Names.Equals(x, path) || path.StartsWith(x + "/", StringComparison.OrdinalIgnoreCase));
+        if (Path.IsPathRooted(relative)) return true;
+        var path = Normalize(relative).AsSpan();
+        foreach (var range in path.Split('/'))
+        {
+            var part = path[range];
+            if (IsTemporary(part) || !SafeComponent(part) ||
+                part.EndsWith(".cryptomator", StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        foreach (var excluded in exclusions)
+            if (path.StartsWith(excluded, StringComparison.OrdinalIgnoreCase) &&
+                (path.Length == excluded.Length || path[excluded.Length] == '/')) return true;
+        return false;
     }
 
     public bool LocalProtected(string relative)

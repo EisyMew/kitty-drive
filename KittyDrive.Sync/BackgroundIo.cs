@@ -77,6 +77,67 @@ internal static class BackgroundIo
         finally { Monitor.Exit(gate); }
     }
 
+    // One extra worker across all roots. Serial execution when the disk
+    // is busy, and no per-file task fanout even for a huge directory.
+    private static readonly SemaphoreSlim spare = new(1, 1);
+    private static bool TrySpare(int count) =>
+        count >= 16 && Environment.ProcessorCount >= 4 && !Busy() && spare.Wait(0);
+
+    // A synchronous CFAPI registration callback cannot await. Group
+    // independent file conversions, but join every worker on failure too.
+    internal static void ForBlocks(int count, Action<int, int> block, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (count < 64 || !TrySpare(count))
+        {
+            block(0, count);
+            return;
+        }
+        try
+        {
+            const int size = 16;
+            Parallel.For(0, (count + size - 1) / size,
+                new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = ct },
+                i => block(i * size, Math.Min(count, (i + 1) * size)));
+        }
+        catch (AggregateException e)
+        {
+            // Preserve the original error type for the connection dialog.
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e.Flatten().InnerExceptions[0]).Throw();
+        }
+        finally { spare.Release(); }
+    }
+
+    internal static async Task ForBatchAsync(int count, Func<int, CancellationToken, ValueTask> action, CancellationToken ct)
+    {
+        if (TrySpare(count))
+        {
+            try
+            {
+                await Parallel.ForAsync(0, count, new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = 2,
+                    CancellationToken = ct
+                }, (i, worker) =>
+                {
+                    // The loop token can lag behind an external cancellation
+                    // while its callbacks run. Check the caller before opening.
+                    ct.ThrowIfCancellationRequested();
+                    return action(i, worker);
+                }).ConfigureAwait(false);
+            }
+            finally { spare.Release(); }
+        }
+        else
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                ct.ThrowIfCancellationRequested();
+                await action(i, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
     internal static async ValueTask YieldAsync(CancellationToken ct)
     {
         if (!Busy()) return;

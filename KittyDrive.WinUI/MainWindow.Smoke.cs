@@ -25,6 +25,13 @@ public sealed partial class MainWindow
         {
             if (!value) throw new InvalidOperationException(label);
         }
+        async Task Settled(Button button)
+        {
+            var section = sections[button];
+            for (int i = 0; section.Running != null && i < 75; ++i) await Task.Delay(20);
+            Check(section.Running == null, $"Transition timeout for {section.Key} at {section.Rotation.Angle} degrees");
+            section.Body.UpdateLayout();
+        }
         try
         {
             for (int i = 0; i < 100 && (!loaded || Shell.ActualWidth == 0); i++) await Task.Delay(100);
@@ -56,19 +63,26 @@ public sealed partial class MainWindow
             await CaptureAsync("client-ready");
             Check(GoogleCard.Visibility == Visibility.Visible, "Google card visible");
             Fold(ClientGuide, true);
-            await Task.Delay(320);
+            await Settled(ClientGuide);
             Fold(Permissions, true);
-            await Task.Delay(320);
+            await Settled(Permissions);
             Check(ClientGuideBody.ActualHeight > 0 && PermissionsBody.ActualHeight > 0, "Help panels expanded");
             Fold(ClientGuide, false);
             await Task.Delay(80);
             Fold(ClientGuide, true);
-            await Task.Delay(350);
+            await Settled(ClientGuide);
             Check(ClientGuideBody.ActualHeight > 0 && ClientGuideBody.Clip == null, "Interrupted expansion");
             Fold(ClientGuide, false);
             Fold(Permissions, false);
-            await Task.Delay(350);
+            // Leave while both sections are still animating.
             Navigation.SelectedItem = SettingsTab;
+            foreach (var button in new[] { ClientGuide, Permissions })
+            {
+                var section = sections[button];
+                Check(section.Running == null && section.Rotation.Angle == 0 && section.Body.Clip == null &&
+                    section.Body.Visibility == Visibility.Collapsed && !section.Body.IsHitTestVisible,
+                    "Navigation interrupted " + section.Key);
+            }
             await CaptureAsync("settings");
             Languages.SelectedIndex = 2;
             Themes.SelectedIndex = 2;
@@ -180,17 +194,21 @@ public sealed partial class MainWindow
             {
                 var closing = sections[DrivesToggle].Running!;
                 Check(closing.Children.Count == 2, "Height and arrow share the transition");
-                closing.Pause();
-                closing.SeekAlignedToLastTick(TimeSpan.FromMilliseconds(45));
-                await Task.Delay(70);
+                // Observe the live transition. Pausing and seeking the
+                // mixed layout/compositor storyboard for a screenshot can
+                // suppress Completed after Resume on some Windows builds.
+                var arrow = (Microsoft.UI.Xaml.Media.Animation.DoubleAnimation)closing.Children[1];
+                Check(arrow.From == 180 && arrow.To == 0 && arrow.Duration ==
+                    ((Microsoft.UI.Xaml.Media.Animation.DoubleAnimation)closing.Children[0]).Duration,
+                    "Arrow follows the closing panel");
+                await Task.Delay(55);
                 await CaptureAsync("arrow-mid", frame: true);
-                closing.Resume();
             }
-            await Task.Delay(350);
+            await Settled(DrivesToggle);
             Check(sections[DrivesToggle].Rotation.Angle == 0 && DrivesBody.Visibility == Visibility.Collapsed && ClientGuideBody.Visibility == Visibility.Collapsed,
                 "Sections collapsed");
             Fold(DrivesToggle, true);
-            await Task.Delay(350);
+            await Settled(DrivesToggle);
             Check(sections[DrivesToggle].Rotation.Angle == 180 && sections[ClientGuide].Rotation.Angle == 0,
                 "Section arrow endpoints");
             Navigation.SelectedItem = SettingsTab;

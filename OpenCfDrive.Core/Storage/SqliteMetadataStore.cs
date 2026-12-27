@@ -216,7 +216,8 @@ public sealed class SqliteMetadataStore
         using (var migration = connection.BeginTransaction())
         using (var validate = connection.CreateCommand())
         {
-            connection.CreateFunction("usable", (string path) => ServerNames.AreUsable(path));
+            var names = new ServerNames.SequentialCheck();
+            connection.CreateFunction("usable", (string path) => names.Accept(path));
             validate.Transaction = migration;
             validate.CommandText = @"
                 CREATE TRIGGER IF NOT EXISTS validate_renamed_path AFTER UPDATE OF RemotePath ON Files
@@ -353,7 +354,11 @@ public sealed class SqliteMetadataStore
     /// for all of them. A folder's listing writes a row per new item, and
     /// 10,000 commits of one row each took 32 s.
     /// </summary>
-    public void UpsertFiles(IReadOnlyCollection<FileRow> rows)
+    public void UpsertFiles(IReadOnlyCollection<FileRow> rows) => UpsertFiles(rows, markDirectoriesListed: false);
+
+    // Intake has already inspected every adopted folder. Save its populated
+    // flag with its row instead of committing once more for each directory.
+    internal void UpsertFiles(IReadOnlyCollection<FileRow> rows, bool markDirectoriesListed)
     {
         if (rows.Count == 0)
         {
@@ -365,8 +370,8 @@ public sealed class SqliteMetadataStore
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = @"
-            INSERT INTO Files(RemotePath, LocalPath, FileIdentity, FileId, IsPlaceholder, IsDirectory, Size, ModifiedUtc, InSync, LocalSize, LocalWriteUtc, Hash)
-            VALUES (@remotePath, @localPath, @fileIdentity, @fileId, @isPlaceholder, @isDirectory, @size, @modifiedUtc, @inSync, @localSize, @localWriteUtc, @hash)
+            INSERT INTO Files(RemotePath, LocalPath, FileIdentity, FileId, IsPlaceholder, IsDirectory, Size, ModifiedUtc, InSync, LocalSize, LocalWriteUtc, Hash, Listed)
+            VALUES (@remotePath, @localPath, @fileIdentity, @fileId, @isPlaceholder, @isDirectory, @size, @modifiedUtc, @inSync, @localSize, @localWriteUtc, @hash, @listed)
             ON CONFLICT(RemotePath) DO UPDATE SET
                 LocalPath = excluded.LocalPath,
                 FileIdentity = excluded.FileIdentity,
@@ -378,8 +383,10 @@ public sealed class SqliteMetadataStore
                 InSync = excluded.InSync,
                 LocalSize = excluded.LocalSize,
                 LocalWriteUtc = excluded.LocalWriteUtc,
+                Listed = MAX(Files.Listed, excluded.Listed),
                 Hash = excluded.Hash;
         ";
+        var listed = command.Parameters.Add("@listed", SqliteType.Integer);
         var hash = command.Parameters.Add("@hash", SqliteType.Text);
         var remotePath = command.Parameters.Add("@remotePath", SqliteType.Text);
         var localPath = command.Parameters.Add("@localPath", SqliteType.Text);
@@ -395,6 +402,7 @@ public sealed class SqliteMetadataStore
 
         foreach (var row in rows)
         {
+            listed.Value = markDirectoriesListed && row.IsDirectory ? 1 : 0;
             hash.Value = row.Hash ?? (object)DBNull.Value;
             remotePath.Value = row.RemotePath;
             localPath.Value = row.LocalPath;
@@ -496,7 +504,7 @@ public sealed class SqliteMetadataStore
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "UPDATE Files SET Listed = 1 WHERE RemotePath = @remotePath AND IsDirectory = 1;";
+        command.CommandText = "UPDATE Files SET Listed = 1 WHERE RemotePath = @remotePath AND IsDirectory = 1 AND Listed = 0;";
         command.Parameters.AddWithValue("@remotePath", directory.TrimEnd('/') + "/");
         command.ExecuteNonQuery();
     }
@@ -672,6 +680,23 @@ public sealed class SqliteMetadataStore
             ct.ThrowIfCancellationRequested();
             yield return FileRecord.FromReader(reader);
         }
+    }
+
+    // A short-lived, exact-case shortcut for startup discovery. A missing,
+    // ambiguous or different tuple always falls back to the live lookup.
+    internal Dictionary<string, (long Size, long WriteTime)> ReadChildStamps(
+        string relativeDirectory, CancellationToken ct, int limit = 65536)
+    {
+        var stamps = new Dictionary<string, (long, long)>(StringComparer.Ordinal);
+        foreach (var row in ReadChildren(relativeDirectory, ct).Take(limit))
+        {
+            if (row.IsDirectory) continue;
+            var stamp = row.SyncedLocalState is { } synced
+                ? (synced.Size, synced.WriteUtc.ToFileTimeUtc()) : (-1L, 0L);
+            if (!stamps.TryAdd(row.LocalPath, stamp))
+                stamps[row.LocalPath] = (-1L, 0L);
+        }
+        return stamps;
     }
 
     // One read snapshot: never tell Explorer a folder is complete after checking

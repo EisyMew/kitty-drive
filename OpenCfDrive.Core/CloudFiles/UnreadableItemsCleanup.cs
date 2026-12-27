@@ -16,6 +16,7 @@ namespace OpenCfDrive.Core.CloudFiles;
 /// </summary>
 internal static class UnreadableItemsCleanup
 {
+    internal const string Marker = "CorruptPlaceholderRepairV1";
     /// <param name="Removed">How many unreadable items were removed.</param>
     /// <param name="Problems">The unreadable items left, and why.</param>
     public sealed record Result(int Removed, IReadOnlyList<string> Problems);

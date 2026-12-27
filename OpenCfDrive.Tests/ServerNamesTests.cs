@@ -55,6 +55,26 @@ public sealed class ServerNamesTests : IDisposable
     public void ANameWindowsRefusesOrChanges_IsNot(string name) => Assert.False(ServerNames.IsUsable(name));
 
     [Fact]
+    public void SequentialValidationCannotApproveAnotherParentOrAnUncheckedLeaf()
+    {
+        var check = new ServerNames.SequentialCheck();
+        var invalid = Path.GetInvalidFileNameChars();
+        bool Old(string path) => path.TrimEnd('/').Split('/').All(name =>
+            name.Length is > 0 and <= 255 && name.IndexOfAny(invalid) < 0 &&
+            Path.GetFullPath(@"C:\|\" + name) == @"C:\|\" + name);
+        string[] parents = ["", "a/", "a//", "a/b/", "a/./", "a/../", "a //", "/", "a?/", "a /", "a/name./", "示例📁/音乐/"];
+        string[] leaves = ["", "one", "two", "name.", "?bad", " x ", "x/y", ".file", "x//y", "..", ":", "x///",
+            "录音 📁.mp3", "back\\slash", "CON", new string('x', 256)];
+        foreach (var parent in parents)
+            foreach (var leaf in leaves)
+            {
+                string path = parent + leaf;
+                Assert.Equal(Old(path), ServerNames.AreUsable(path));
+                Assert.Equal(Old(path), check.Accept(path));
+            }
+    }
+
+    [Fact]
     public void ANameLongerThanWindowsAllows_IsNotUsable()
     {
         Assert.True(ServerNames.IsUsable(new string('x', 255)));

@@ -55,7 +55,16 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
     // Execute Explorer-equivalent actions in a separate, non-interactive process.
     private Task UserAction(string operation) => InExplorerAsync(Root, operation);
 
-    internal static async Task InExplorerAsync(string folder, string operation)
+    private Task MenuAction(string pattern) => InExplorerAsync(Root, $$"""
+        $item=(New-Object -ComObject Shell.Application).Namespace((Get-Location).Path).ParseName('sample.bin')
+        $verb=$item.Verbs() | Where-Object { ($_.Name -replace '&','') -match '{{pattern}}' } | Select-Object -First 1
+        if(!$verb){throw 'Shell verb missing'}
+        $verb.DoIt() | Out-Null
+        [Console]::Out.WriteLine('Shell verb returned')
+        [Console]::Out.Flush()
+        """, message => output.WriteLine(message));
+
+    internal static async Task InExplorerAsync(string folder, string operation, Action<string>? menuLog = null)
     {
         var start = new System.Diagnostics.ProcessStartInfo("powershell.exe")
         {
@@ -66,8 +75,39 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
         foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; " + operation })
             start.ArgumentList.Add(arg);
         using var process = System.Diagnostics.Process.Start(start)!;
-        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(40));
-        Assert.True(process.ExitCode == 0, await process.StandardError.ReadToEndAsync());
+        // A third-party extension can block menu enumeration for a minute,
+        // or hang on process shutdown after the native command has returned.
+        // Require the actual command to return and verify the file independently.
+        var errors = process.StandardError.ReadToEndAsync();
+        var exited = process.WaitForExitAsync();
+        bool returned = false;
+        try
+        {
+            if (menuLog != null)
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                var line = await process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(90));
+                if (line != "Shell verb returned")
+                    throw new InvalidOperationException("Shell verb did not return: " +
+                        (line ?? await errors.WaitAsync(TimeSpan.FromSeconds(5))));
+                returned = true;
+                menuLog($"Shell verb returned after {watch.Elapsed.TotalSeconds:F2} s.");
+            }
+            var remaining = process.StandardOutput.ReadToEndAsync();
+            await exited.WaitAsync(TimeSpan.FromSeconds(returned ? 5 : 40));
+            await remaining;
+            Assert.True(process.ExitCode == 0, await errors);
+        }
+        catch (TimeoutException) when (returned)
+        {
+            // The helper is private to this test. Never terminate Explorer.
+            menuLog!("Shell extension cleanup stalled after the command returned. Closing the test helper.");
+        }
+        finally
+        {
+            if (!process.HasExited) process.Kill();
+            await exited.WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 
     private async Task Sync()
@@ -173,6 +213,104 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
         using var changed = await Intake.InspectAsync(Root, backend, policy, previous: first);
         Assert.False(first.SameContents(changed));
         Assert.Equal(1, changed.Count(IntakeKind.Conflict));
+    }
+
+    [Fact]
+    public async Task RestoredWriteTimeDoesNotAuthorizeANewUpload()
+    {
+        using var backend = new LabBackend(Lab, policy);
+        string path = Path.Combine(Root, "new.txt");
+        File.WriteAllText(path, "old");
+        using var approved = await Intake.InspectAsync(Root, backend, policy);
+        var stamp = File.GetLastWriteTimeUtc(path);
+        await Task.Delay(30);
+        File.WriteAllText(path, "new");
+        File.SetLastWriteTimeUtc(path, stamp);
+        using var changed = await Intake.InspectAsync(Root, backend, policy, previous: approved);
+        Assert.Equal(approved.Items.Single().Local, changed.Items.Single().Local);
+        Assert.False(approved.SameContents(changed));
+        var error = await Assert.ThrowsAsync<DriveException>(() => DriveSession.StartAsync(Options, backend, approved));
+        Assert.Equal("ReviewAgain", error.Code);
+        Assert.False(DrivePolicy.Registered(Root));
+        Assert.Empty(Directory.EnumerateFiles(Cloud));
+        Assert.Equal("new", File.ReadAllText(path));
+    }
+
+    [Fact]
+    public async Task AdoptionRejectsAnOpenWriterEvenBeforeItsFirstWrite()
+    {
+        using var backend = new LabBackend(Lab, policy);
+        const string name = "unfinished.txt";
+        var path = Path.Combine(Root, name);
+        File.WriteAllText(path, "original");
+        File.WriteAllText(Path.Combine(Cloud, name), "original");
+        using var plan = await Intake.InspectAsync(Root, backend, policy);
+        var match = Assert.Single(plan.Items);
+        Assert.Equal(IntakeKind.Match, match.Kind);
+        var identity = CloudPlaceholderService.BuildFileIdentity(name);
+        var cf = new CloudPlaceholderService();
+        policy.Register(Root, Guid.NewGuid(), Guid.NewGuid(), Options.Label);
+        using (var writer = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+        {
+            // No version or timestamp changed yet. A write through this
+            // existing handle may leave the converted file marked in sync.
+            Assert.Null(cf.AdoptFile(path, identity, match.Local!.Value, match.LocalChangeTime!.Value));
+            writer.Write("modified"u8);
+        }
+        Assert.False(cf.QueryState(path).IsPlaceholder);
+        Assert.Equal("modified", File.ReadAllText(path));
+        Assert.Equal("original", File.ReadAllText(Path.Combine(Cloud, name)));
+        DrivePolicy.Unregister(Root);
+        using var reviewed = await Intake.InspectAsync(Root, backend, policy);
+        Assert.Equal(1, reviewed.Count(IntakeKind.Conflict));
+    }
+
+    [Fact]
+    public async Task AdoptionCanShareAnOrdinaryReadOnlyFileWithAReader()
+    {
+        const string name = "reading.txt";
+        var path = Path.Combine(Root, name);
+        File.WriteAllText(path, "original");
+        File.WriteAllText(Path.Combine(Cloud, name), "original");
+        File.SetAttributes(path, FileAttributes.ReadOnly);
+        try
+        {
+            using var reader = File.OpenRead(path);
+            await StartAsync();
+            Assert.True(new CloudPlaceholderService().QueryState(path).InSync);
+            Assert.True(File.GetAttributes(path).HasFlag(FileAttributes.ReadOnly));
+            Assert.Equal("original", File.ReadAllText(path));
+        }
+        finally { File.SetAttributes(path, FileAttributes.Normal); }
+    }
+
+    [Fact]
+    public async Task AdoptedFilesHaveOriginalIdsAndCompleteFolderFlagsAcrossBatches()
+    {
+        var local = Directory.CreateDirectory(Path.Combine(Root, "nested")).FullName;
+        var remote = Directory.CreateDirectory(Path.Combine(Cloud, "nested")).FullName;
+        var ids = new Dictionary<string, long>();
+        for (int i = 0; i < 270; i++)
+        {
+            var name = $"文件 {i}.log";
+            var path = Path.Combine(local, name);
+            File.WriteAllText(path, i.ToString());
+            File.WriteAllText(Path.Combine(remote, name), i.ToString());
+            ids.Add(path, LocalFileVersion.At(path)!.Value.FileId);
+        }
+        await StartAsync();
+        var store = new SqliteMetadataStore(Options.StateFile);
+        Assert.Equal("done", store.GetConfig(UnreadableItemsCleanup.Marker));
+        Assert.True(store.WasListed("nested"));
+        var cf = new CloudPlaceholderService();
+        foreach (var (path, id) in ids)
+        {
+            var state = cf.QueryState(path);
+            Assert.True(state.IsPlaceholder && state.InSync && !state.Partial);
+            Assert.Equal(id, state.FileId);
+            Assert.Equal(id, store.GetByLocalPath(path)!.FileId);
+        }
+        Assert.Empty(session!.RecentErrors);
     }
 
     [Fact]
@@ -426,6 +564,30 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
     }
 
     [Fact]
+    public async Task WindowsPinAttributesReleaseAndReadBackWithoutLoadingContextMenus()
+    {
+        const string name = "offline.bin";
+        string path = Path.Combine(Root, name);
+        var bytes = new byte[1024 * 1024];
+        new Random(911).NextBytes(bytes);
+        File.WriteAllBytes(Path.Combine(Cloud, name), bytes);
+        await StartAsync();
+        var cf = new CloudPlaceholderService();
+        await UserAction("Get-ChildItem -Force | Out-Null");
+        await Until(() => cf.QueryState(path).Partial);
+        await UserAction("attrib.exe +P -U offline.bin; exit $LASTEXITCODE");
+        await Until(() => !cf.QueryState(path).Partial && (cf.QueryState(path).RawAttributes & 0x80000) != 0);
+        Assert.Equal(bytes, File.ReadAllBytes(path));
+        var before = session!.Engine.BytesFetched;
+        await UserAction("attrib.exe -P +U offline.bin; exit $LASTEXITCODE");
+        await Until(() => cf.QueryState(path).Partial);
+        Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(Cloud, name)));
+        await UserAction("[void][IO.File]::ReadAllBytes('offline.bin')");
+        Assert.Equal(bytes, File.ReadAllBytes(path));
+        Assert.True(session.Engine.BytesFetched > before);
+    }
+
+    [Fact]
     public async Task ExplorerSidebarPinReleaseAndReopenUseTheKittyProvider()
     {
         string path = Path.Combine(Root, "sample.bin");
@@ -444,22 +606,12 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
             """);
         var cf = new CloudPlaceholderService();
         await Until(() => cf.QueryState(path).Partial);
-        await UserAction("""
-            $item=(New-Object -ComObject Shell.Application).Namespace((Get-Location).Path).ParseName('sample.bin')
-            $verb=$item.Verbs() | Where-Object { ($_.Name -replace '&','') -match '始终保留|Always keep' } | Select-Object -First 1
-            if(!$verb){throw 'Pin verb missing'}
-            $verb.DoIt()
-            """);
+        await MenuAction("始终保留|Always keep");
         await Until(() => !cf.QueryState(path).Partial && (cf.QueryState(path).RawAttributes & 0x80000) != 0);
         Assert.Equal(content, File.ReadAllBytes(path));
         long before = session!.Engine.BytesFetched;
         Assert.True(before >= content.Length);
-        await UserAction("""
-            $item=(New-Object -ComObject Shell.Application).Namespace((Get-Location).Path).ParseName('sample.bin')
-            $verb=$item.Verbs() | Where-Object { ($_.Name -replace '&','') -match '释放空间|Free up space' } | Select-Object -First 1
-            if(!$verb){throw 'Release verb missing'}
-            $verb.DoIt()
-            """);
+        await MenuAction("释放空间|Free up space");
         await Until(() => cf.QueryState(path).Partial);
         Assert.Equal(content, File.ReadAllBytes(Path.Combine(Cloud, "sample.bin")));
         await UserAction("[void][IO.File]::ReadAllBytes('sample.bin')");
@@ -550,6 +702,84 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
         finally { await writes; }
         Assert.Equal("new", File.ReadAllText(Path.Combine(Cloud, name)));
         Assert.Equal(64, Directory.GetFiles(Path.Combine(Lab, "Trash")).Length);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ManualRefreshWhileCopyIsPausedKeepsOtherFilesMoving(bool overwrite)
+    {
+        const string name = "long copy.bin";
+        var target = Path.Combine(Cloud, name);
+        var local = Path.Combine(Root, name);
+        byte[] previous = [1, 2, 3];
+        if (overwrite)
+        {
+            File.WriteAllBytes(local, previous);
+            File.WriteAllBytes(target, previous);
+        }
+        await StartAsync();
+        var next = new byte[2 * 1024 * 1024];
+        new Random(349).NextBytes(next);
+        using (var writer = new FileStream(local, FileMode.Create, FileAccess.Write, FileShare.Read))
+        {
+            writer.Write(next, 0, 65536);
+            writer.Flush();
+            File.WriteAllText(Path.Combine(Root, "unrelated.txt"), "complete");
+            await Until(() => File.Exists(Path.Combine(Cloud, "unrelated.txt")));
+            // A manual run during a quiet pause still sees an open writer.
+            await Task.Delay(1100);
+            await Sync();
+            Assert.Equal("complete", File.ReadAllText(Path.Combine(Cloud, "unrelated.txt")));
+            if (overwrite) Assert.Equal(previous, File.ReadAllBytes(target));
+            else Assert.False(File.Exists(target));
+            writer.Write(next, 65536, next.Length - 65536);
+        }
+        await Until(() => File.Exists(target) && new FileInfo(target).Length == next.Length);
+        await Sync();
+        Assert.Equal(next, File.ReadAllBytes(target));
+        Assert.Equal(next, File.ReadAllBytes(local));
+        Assert.Empty(session!.Policy.Waiting);
+        var backups = Directory.GetFiles(Path.Combine(Lab, "Trash"));
+        if (overwrite) Assert.Equal(previous, File.ReadAllBytes(Assert.Single(backups)));
+        else Assert.Empty(backups);
+    }
+
+    [Fact]
+    public async Task ListingAFileDoesNotBlockAnAtomicReplacement()
+    {
+        using var drive = new LabBackend(Lab, policy);
+        const string name = "copy.bin";
+        var source = Path.Combine(Root, name);
+        var target = Path.Combine(Cloud, name);
+        var old = new byte[8 * 1024 * 1024];
+        var updated = new byte[old.Length];
+        new Random(27).NextBytes(old);
+        new Random(28).NextBytes(updated);
+        await File.WriteAllBytesAsync(target, old);
+        await File.WriteAllBytesAsync(source, updated);
+        string Hash(byte[] bytes) => "sha256:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+        var versions = new[] { Hash(old), Hash(updated) };
+        var listing = Task.Run(async () =>
+        {
+            for (int i = 0; i < 24; ++i)
+            {
+                var files = await drive.ListDirectoryAsync("", "", new("sha256"));
+                var item = Assert.Single(files);
+                Assert.Equal(updated.Length, item.Size);
+                Assert.Contains(item.Hash, versions);
+            }
+        });
+        try
+        {
+            for (int i = 0; i < 8; ++i) await drive.UploadFileAsync("", "", source);
+        }
+        finally { await listing; }
+        Assert.Equal(updated, File.ReadAllBytes(target));
+        Assert.Equal(versions[1], Assert.Single(await drive.ListDirectoryAsync("", "", new("sha256"))).Hash);
+        var backups = Directory.GetFiles(Path.Combine(Lab, "Trash"));
+        Assert.Equal(8, backups.Length);
+        Assert.Contains(versions[0], backups.Select(f => Hash(File.ReadAllBytes(f))));
     }
 
     [Fact]

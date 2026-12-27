@@ -1,4 +1,4 @@
-# Kitty Drive 0.2.15 开发与验收
+# Kitty Drive 开发与验收
 
 ## 从文件操作看实现
 
@@ -63,6 +63,32 @@ pwsh -NoProfile -File ./installer/kitty/Publish.ps1 -MakeMsix
 | 签名 MSIX | 已验证自签安装、0.2.5 升级到 0.2.6、复用便携版体验盘、侧栏名称与只读配额。跨进程调用状态工厂能读到配额和命令。Windows 11 26300 上已在资源管理器中点开“同步已完成”，看到真实配额、容量条和“打开 Kitty Drive”。 |
 | 真实账号隔离测试 | 已核对本地上传、云端改写后按需读取的 SHA-256、两个方向的删除拦截和回收站恢复。仅使用生成的样例。 |
 | 待进一步验证 | 真实账号并发写入与冲突恢复、大目录长时间运行、可用的任务栏上实际显示与操作图标 |
+
+## 0.2.34 大目录与并发写入
+
+- 首次接入按批处理文件，先转换子文件再处理目录。匹配的普通文件在转换时复核文件 ID、长度、写入时间和 NTFS 更改时间。文件已被其他程序打开写入时，停止这次接入。请等写入结束后重新预检。日常同步中的在写文件会等待重试，其他文件可以继续。
+- 大目录的启动检查最多暂存 65,536 项本地版本信息。查询未命中时回到逐项核对。手动同步期间合并大目录的重复刷新请求，最长合并 6 秒。这个时限仅指排队，实际列目录和传输还需要时间。
+- 原生菜单验收会记录命令返回耗时，在命令返回后检查离线固定、释放和读回。另有独立的文件属性测试，方便分辨右键扩展响应慢和按需读取失败。
+- 500 万项测试针对 SQLite 文件元数据及云端标识。另用本机的两个 NTFS 目录验证实际读写和完整性，两个测试分别衡量索引和文件系统的表现。均不衡量 Google 服务的网络速度。
+
+在隔离的测试机上可分别运行以下命令。先为数据库和测试文件预留空间。生成器会在新目录的两端各写入 20 GB，并产生部分不能作为真实程序运行的随机数据。请勿执行这些样例。测试路径应位于所有同步根之外。
+
+```powershell
+$previousScaleSetting = $env:KITTY_SCALE_TEST
+$env:KITTY_SCALE_TEST = '1'
+try {
+    dotnet test OpenCfDrive.Tests -c Release -m:1 --filter 'FullyQualifiedName~MetadataScaleTests' --logger 'console;verbosity=detailed'
+} finally {
+    $env:KITTY_SCALE_TEST = $previousScaleSetting
+}
+
+# Python 3.11+ 与 FFmpeg，使用全新目录
+$sample = Join-Path $env:TEMP ("KittyCorpus-" + [guid]::NewGuid().ToString('N'))
+python ./installer/kitty/StressCorpus.py $sample --flat 36000 --tiny
+python ./installer/kitty/StressCorpus.py $sample --flat 36000 --tiny --verify
+```
+
+生成和核对语料不会自动接入客户端，也不会删除样例。模拟同步时以 `Kitty20GB` 为临时本地根，以 `Simulator` 为 `LabBackend` 目录。一次修改 384 个独立的小文件，在模拟端已收到一部分时并发复制同盘的 2 GiB 文件。两端一致后，在模拟端写回原始数据、主动同步，并逐文件读取本地副本核对内容。注销临时同步根后再做最终清单校验。
 
 ## 签名版体验盘
 

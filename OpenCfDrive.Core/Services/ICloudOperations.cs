@@ -30,4 +30,9 @@ public interface IRangeSource : IDisposable
         Action<ServedVersion>? check = null);
 }
 
-public interface ICloudBackend : ICloudOperations, IRangeSource { }
+public interface ICloudBackend : ICloudOperations, IRangeSource
+{
+    // rclone can expose temporary names in a listing while uploading.
+    // Backends that never do so need no extra listing after a successful write.
+    bool UsesTemporaryUploadNames => true;
+}

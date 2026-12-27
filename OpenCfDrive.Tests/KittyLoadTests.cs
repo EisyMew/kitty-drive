@@ -11,6 +11,43 @@ namespace OpenCfDrive.Tests;
 public class KittyLoadTests
 {
     [Fact]
+    public void PathChecksPreserveReservedNamesSegmentsAndUnicode()
+    {
+        var rules = new DrivePolicy(["private", @"路径\temp"]);
+        foreach (var name in new[] { "", ".", "..", " ", "\t", "x ", "trail.", "bad<name", "A:B", "a/b", "a\\b",
+            "con", "CONIN$.txt", "conOUT$", "aux .mp3", "NuL.log", "PRN", "com0", "Lpt¹.exe", "COM²", "lpt³", new string('a', 256) })
+            Assert.False(DrivePolicy.SafeComponent(name), name);
+        foreach (var name in new[] { ".git", "x a", "示例📁", "é.a", "CONx", "COM10", "LPT", "NUL2", new string('a', 255) })
+            Assert.True(DrivePolicy.SafeComponent(name), name);
+        foreach (var name in new[] { "Private", "PRIVATE/ok", @"路径\TEMP\file", @"x\.tmp.driveupload\y",
+            "a/b/VAULT.CRYPTOMATOR", "a//b", "a/../b", "a/LPT1/f", @"C:\test" })
+            Assert.True(rules.Excluded(name), name);
+        foreach (var name in new[] { "", ".", "Private-box/a", "other/Private", "a/中文 📁/b", "路径/temp2" })
+            Assert.False(rules.Excluded(name), name);
+    }
+
+    [Fact]
+    public void ConversionBlocksJoinOnErrorAndDoNotLoseIndices()
+    {
+        int active = 0;
+        void Fail(int start, int end)
+        {
+            Interlocked.Increment(ref active);
+            try { if (start == 0) throw new IOException("busy"); }
+            finally { Interlocked.Decrement(ref active); }
+        }
+        Assert.Throws<IOException>(() => BackgroundIo.ForBlocks(256, Fail, default));
+        Assert.Equal(0, active);
+        Assert.ThrowsAny<OperationCanceledException>(() => BackgroundIo.ForBlocks(32, Fail, new(true)));
+        var seen = new int[127];
+        BackgroundIo.ForBlocks(seen.Length, (start, end) =>
+        {
+            for (int i = start; i < end; ++i) Interlocked.Increment(ref seen[i]);
+        }, default);
+        Assert.All(seen, n => Assert.Equal(1, n));
+    }
+
+    [Fact]
     public void WriteIndexSurvivesCompactionAndStaleCompletions()
     {
         var changes = new LocalChanges(new SqliteMetadataStore(":memory:"));
@@ -145,6 +182,63 @@ public class KittyLoadTests
             Assert.Equal(10001, probes);
         }
         finally { SqliteMetadataStore.Delete(db); }
+    }
+
+    [Fact]
+    public async Task BoundedBatchCompletesEachIndexOnceAndCanRestartAfterCancellation()
+    {
+        using var canceled = new CancellationTokenSource();
+        int started = 0;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            BackgroundIo.ForBatchAsync(512, async (_, token) =>
+            {
+                // Both workers stop at the boundary even if the fifth
+                // callback is descheduled before it can request cancellation.
+                if (Interlocked.Increment(ref started) >= 5) canceled.Cancel();
+                await Task.Yield();
+                token.ThrowIfCancellationRequested();
+            }, canceled.Token));
+        Assert.InRange(started, 5, 6);
+        int active = 0;
+        var counts = new int[512];
+        await BackgroundIo.ForBatchAsync(counts.Length, async (i, token) =>
+        {
+            Assert.InRange(Interlocked.Increment(ref active), 1, 2);
+            Interlocked.Increment(ref counts[i]);
+            await Task.Yield();
+            Interlocked.Decrement(ref active);
+        }, default);
+        Assert.All(counts, n => Assert.Equal(1, n));
+        Assert.Equal(0, active);
+    }
+
+    [Fact]
+    public async Task ExplicitReadPrimesTheListingButCannotSkipAnotherVerification()
+    {
+        var lab = Directory.CreateTempSubdirectory("KittyPostUpload").FullName;
+        try
+        {
+            using var backend = new LabBackend(lab, new DrivePolicy([], 1));
+            var path = Path.Combine(lab, "Cloud", "video.bin");
+            var bytes = new byte[1024 * 1024];
+            File.WriteAllBytes(path, bytes);
+            var time = File.GetLastWriteTimeUtc(path);
+            async Task<string?> Inspect() => (await backend.StatAsync("", "video.bin", new("sha256")))?.Hash;
+            async Task<string?> List() => Assert.Single(await backend.ListDirectoryAsync("", "", new("sha256"))).Hash;
+            var first = await Inspect();
+            Assert.NotNull(first);
+            Assert.Equal(first, await List());
+            Assert.Equal(1, backend.LargeFileReads);
+            Assert.Equal(first, await Inspect());
+            Assert.Equal(2, backend.LargeFileReads);
+            bytes[100] = 1;
+            await Task.Delay(30);
+            File.WriteAllBytes(path, bytes);
+            File.SetLastWriteTimeUtc(path, time);
+            Assert.NotEqual(first, await List());
+            Assert.Equal(3, backend.LargeFileReads);
+        }
+        finally { Directory.Delete(lab, true); }
     }
 
     [Fact]

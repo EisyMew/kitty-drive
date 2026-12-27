@@ -13,6 +13,35 @@ public class SqliteMetadataStoreTests
     }
 
     [Fact]
+    public void DiscoveryStampsAreExactBoundedAndConfinedToDirectChildren()
+    {
+        var store = new SqliteMetadataStore(TempDbPath());
+        store.Initialize();
+        var now = DateTime.UtcNow;
+        FileRow Row(string path, string local) =>
+            new(path, local, path, 1, true, false, 12, now, true, 9, now.AddSeconds(-1));
+        store.UpsertFiles([
+            Row("A", "RootFile"),
+            Row("dir/F", "LocalF"),
+            Row("dir/sub/X", "Nested"),
+            Row("dir/G", "Same"),
+            Row("dir/H", "Same"),
+            Row("dir/I", "Unknown") with { ModifiedUtc = null, LocalWriteUtc = null },
+            Row("dir/J", "Remote") with { LocalWriteUtc = null }
+        ]);
+        var seen = store.ReadChildStamps("dir", default);
+        Assert.Equal((9L, now.AddSeconds(-1).ToFileTimeUtc()), seen["LocalF"]);
+        Assert.False(seen.ContainsKey("localf"));
+        Assert.Equal(-1, seen["Same"].Size);
+        Assert.Equal(-1, seen["Unknown"].Size);
+        Assert.Equal((12L, now.ToFileTimeUtc()), seen["Remote"]);
+        Assert.Equal(4, seen.Count);
+        Assert.Single(store.ReadChildStamps("", default));
+        Assert.Single(store.ReadChildStamps("dir", default, limit: 1));
+        Assert.ThrowsAny<OperationCanceledException>(() => store.ReadChildStamps("dir", new(true)));
+    }
+
+    [Fact]
     public void ImmediateChildrenRemainExactAcrossRenameDeleteAndReopen()
     {
         var store = new SqliteMetadataStore(TempDbPath());

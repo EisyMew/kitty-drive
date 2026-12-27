@@ -809,7 +809,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 // starts, which would take its removals for deletes made here.
                 if (connected)
                 {
-                    const string repairKey = "CorruptPlaceholderRepairV1";
+                    const string repairKey = UnreadableItemsCleanup.Marker;
                     if (_store.GetConfig(repairKey) != "done")
                     {
                         var repair = UnreadableItemsCleanup.Run(
@@ -1020,10 +1020,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     internal async Task<IReadOnlyList<PlaceholderEntry>> ListNewRemoteEntriesAsync(
         string relativeDirectory,
         CancellationToken cancellationToken,
-        string? landingDirectory = null)
+        string? landingDirectory = null,
+        bool background = false)
     {
         if (_policy?.Excluded(relativeDirectory) == true) return [];
         var moveEpoch = Interlocked.Read(ref _completedMoves);
+        var generation = _pollSchedule.Generation;
         var listedAt = DateTimeOffset.UtcNow;
         var known = _store.ReadChildren(relativeDirectory, cancellationToken)
             .Where(row => _policy?.Excluded(row.RemotePath) != true)
@@ -1034,6 +1036,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // the first time too: a big folder opens as fast as its listing.
         // Only a time a change is told by is asked for (see ListingTimes).
         var withoutTimes = _capabilities.ListsWithoutTimes;
+        if (background && _policy != null && known.Count >= BulkProbeThreshold)
+            _shown?.ListingLargeFolder(relativeDirectory);
         var items = await Rc.ListDirectoryAsync(_remote, relativeDirectory, Listing(withTimes: !withoutTimes), cancellationToken).ConfigureAwait(false);
         if (_policy is not null) items = items.Where(item => !_policy.Excluded(item.RelativePath)).ToList();
         var fingerprint = FolderPollSchedule.Fingerprint(items, withTimes: !_capabilities.ListsWithoutTimes);
@@ -1043,6 +1047,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         items = LeaveOutUnusable(items);
+        // Never recursively enumerate from FETCH_PLACEHOLDERS. A positive
+        // observation only saves File.Exists for an already known file.
+        var presentFiles = background && known.Count >= BulkProbeThreshold
+            ? ObserveFiles(LocalPathOf(relativeDirectory), cancellationToken) : null;
         var listedPaths = new HashSet<string>(StringComparer.Ordinal);
         var changed = new List<ChangedFile>();
 
@@ -1132,7 +1140,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
             if (isKnown)
             {
-                var present = item.IsDirectory ? Directory.Exists(localPath) : File.Exists(localPath);
+                var present = item.IsDirectory ? Directory.Exists(localPath)
+                    : presentFiles?.ContainsKey(localPath) == true || File.Exists(localPath);
                 if (present)
                 {
                     if (!item.IsDirectory && !record!.IsDirectory)
@@ -1234,7 +1243,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _pollSchedule.Listed(
             relativeDirectory,
             fingerprint,
-            changed: changed.Count > 0 || deleted.Any(r => !IsEmptyFolderTheServerCannotKeep(r)));
+            changed: changed.Count > 0 || deleted.Any(r => !IsEmptyFolderTheServerCannotKeep(r)),
+            generation: generation);
 
         _shown?.Listed(relativeDirectory, DateTimeOffset.UtcNow - listedAt);
 
@@ -1455,6 +1465,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         if (full)
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
+            using var group = _policy != null && _allAskedFor ? _shown?.GroupWindowRefreshes() : null;
             await SyncRemoteAsync(cancellationToken).ConfigureAwait(false);
             _log?.Invoke($"Remote reconciliation took {watch.ElapsedMilliseconds} ms.");
         }
@@ -1707,7 +1718,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     {
                         try
                         {
-                            if (await UploadAsync(upload.LocalPath, cancellationToken).ConfigureAwait(false))
+                            if (await UploadAsync(upload.LocalPath, cancellationToken).ConfigureAwait(false) &&
+                                _backend?.UsesTemporaryUploadNames != false)
                             {
                                 sentTo[Path.GetDirectoryName(upload.LocalPath)!] = 0;
                             }
@@ -2232,7 +2244,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _pollSchedule.Retain(listed.ToHashSet(StringComparer.OrdinalIgnoreCase));
 
         // Not the top folder: the watch has it open, and every run lists it.
-        _reads?.Follow(listed.Where(directory => directory.Length > 0).Select(LocalPathOf));
+        if (_reads != null)
+        {
+            // These are optional read hints, not file watches. Keep a bounded
+            // number of Windows oplocks per Kitty root. All listed folders
+            // still take part in manual, scheduled and Explorer checks.
+            var candidates = listed.Where(directory => directory.Length > 0);
+            _reads.Follow((_policy == null ? candidates : candidates.Take(256)).Select(LocalPathOf));
+        }
 
         // A folder the server no longer had is not listed any more once the
         // folder above removed it here: forgotten, so one of that name that
@@ -2292,6 +2311,34 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
     }
 
+    private const int BulkProbeThreshold = 512;
+
+    // This short-lived map is only used for scheduling and presence probes.
+    // Never infer a deletion, a clean local copy or a version from it.
+    // Observe only fully populated folders so enumeration cannot depend on
+    // a provider callback waiting for our own listing gate.
+    private Dictionary<string, FileAttributes>? ObserveFiles(string folder, CancellationToken ct)
+    {
+        if (_policy == null || !LocalChanges.IsAtOrUnder(folder, Path.TrimEndingDirectorySeparator(_syncRootPath)) ||
+            IsStateFile(folder) || !IsListed(folder)) return null;
+        using var own = _reads?.LetGoOf(folder);
+        try
+        {
+            var seen = new Dictionary<string, FileAttributes>(StringComparer.Ordinal);
+            foreach (var entry in Discovery.Read(folder, ct))
+            {
+                if (entry.Directory) continue;
+                seen[entry.Path] = entry.Attributes;
+                if (seen.Count >= 65536) break;
+            }
+            return seen;
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException)
+        {
+            return null; // per-path probe below
+        }
+    }
+
     /// <summary>
     /// The folders a sync run keeps listing, as server paths ("" for the
     /// root): each holds, at any depth below it, something whose local copy a
@@ -2308,11 +2355,29 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         var missing = new List<string>();
         var keptFolders = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        string? lastFolder = null;
+        int consecutive = 0;
+        Dictionary<string, FileAttributes>? observed = null;
+        HashSet<string>? tried = null;
         var local = _presence.Read(_store, _allAskedFor || _watcher is not { EnableRaisingEvents: true }, path =>
         {
-            if (CloudPlaceholderService.AttributesOf(path) is not { } attributes)
+            if (_policy != null)
             {
-                return false;
+                var folder = Path.GetDirectoryName(path.AsSpan());
+                if (!folder.SequenceEqual(lastFolder.AsSpan()))
+                {
+                    lastFolder = folder.ToString();
+                    consecutive = 0;
+                    observed = null;
+                }
+                if (++consecutive == BulkProbeThreshold && lastFolder != null &&
+                    (tried ??= new(StringComparer.OrdinalIgnoreCase)).Add(lastFolder))
+                    observed = ObserveFiles(lastFolder, cancellationToken);
+            }
+            if (observed == null || !observed.TryGetValue(path, out var attributes))
+            {
+                if (CloudPlaceholderService.AttributesOf(path) is not { } found) return false;
+                attributes = found;
             }
 
             if (CloudPlaceholderService.HasLocalData(attributes))
@@ -2481,6 +2546,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         using (await HoldAsync(_listingGate, cancellationToken).ConfigureAwait(false))
         {
+            // A window can finish a fresh check while this scheduled turn
+            // waits for the gate. Still honor forced checks of missing parents.
+            if (_policy != null && directory.Length > 0 && _notFound.Count == 0 &&
+                !_pollSchedule.IsDue(directory)) return FolderCheck.Listed;
             return await RefreshDirectoryAsync(directory, cancellationToken).ConfigureAwait(false);
         }
     }
@@ -2615,7 +2684,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // Only a drive that is stopping has none any more.
             var server = _server ?? throw new OperationCanceledException(cancellationToken);
             entries = await server.RunAsync(
-                token => ListNewRemoteEntriesAsync(directory, token),
+                token => ListNewRemoteEntriesAsync(directory, token, background: true),
                 SyncRootConnection.BackgroundListingLimit,
                 $"the listing of '{directory}'",
                 cancellationToken).ConfigureAwait(false);
@@ -5143,6 +5212,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             while (queue.TryDequeue(out var parent))
             {
                 if (IsStateFile(parent) || CloudPlaceholderService.IsLink(parent)) continue;
+                int cleanCount = 0;
+                Dictionary<string, (long Size, long WriteTime)>? stamps = null;
                 foreach (var entry in Discovery.Read(parent, _stopping.Token))
                 {
                     string path = entry.Path;
@@ -5155,9 +5226,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         continue;
                     }
                     if (_retries.Has(path)) continue;
-                    if (entry.Clean && lookup.Find(path) is { SyncedLocalState: { } synced } row &&
-                        row.LocalPath.Equals(path, StringComparison.Ordinal) && synced.Size == entry.Size &&
-                        synced.WriteUtc.ToFileTimeUtc() == entry.WriteTime) continue;
+                    if (entry.Clean)
+                    {
+                        if (++cleanCount == BulkProbeThreshold)
+                            stamps = _store.ReadChildStamps(parent == _syncRootPath ? "" : RelativeOf(parent), _stopping.Token);
+                        if (stamps != null && stamps.TryGetValue(path, out var stamp) &&
+                            stamp == (entry.Size, entry.WriteTime)) continue;
+                        if (lookup.Find(path) is { SyncedLocalState: { } synced } row &&
+                            row.LocalPath.Equals(path, StringComparison.Ordinal) && synced.Size == entry.Size &&
+                            synced.WriteUtc.ToFileTimeUtc() == entry.WriteTime) continue;
+                    }
 
                     // Revalidate all candidates, including the parent chain, before
                     // accepting a change. An old listing cannot authorize an upload.

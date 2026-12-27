@@ -26,7 +26,19 @@ internal static class Discovery
     [DllImport("kernel32.dll")] private static extern nint GetCurrentThread();
     [DllImport("kernel32.dll")] private static extern bool SetThreadPriority(nint thread, int priority);
 
-    internal readonly record struct Entry(string Path, bool Directory, bool Clean, long Size, long WriteTime);
+    // A scope for synchronous work only. Do not carry it across awaits.
+    internal readonly struct BackgroundScope : IDisposable
+    {
+        private readonly bool changed;
+        public BackgroundScope() => changed = Thread.CurrentThread.IsThreadPoolThread &&
+            SetThreadPriority(GetCurrentThread(), 0x10000); // THREAD_MODE_BACKGROUND_BEGIN
+        public void Dispose()
+        {
+            if (changed) SetThreadPriority(GetCurrentThread(), 0x20000); // THREAD_MODE_BACKGROUND_END
+        }
+    }
+
+    internal readonly record struct Entry(string Path, bool Directory, bool Clean, long Size, long WriteTime, FileAttributes Attributes);
 
     // Synchronous enumeration only. Never suspend a thread-pool thread across
     // an await with a changed priority, and never alter the UI thread.
@@ -35,9 +47,7 @@ internal static class Discovery
         var query = Path.Combine(folder, "*");
         if (!query.StartsWith(@"\\?\", StringComparison.Ordinal))
             query = query.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + query[2..] : @"\\?\" + query;
-        var thread = GetCurrentThread();
-        bool background = Thread.CurrentThread.IsThreadPoolThread && SetThreadPriority(thread, 0x10000);
-        try
+        using (new BackgroundScope())
         {
             var handle = FindFirstFileExW(query, 1, out var data, 0, 0, 2);
             if (handle == -1)
@@ -62,7 +72,7 @@ internal static class Discovery
                         clean = (state & CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_IN_SYNC) != 0;
                     }
                     yield return new(Path.Combine(folder, data.Name), (data.Attributes & FileAttributes.Directory) != 0,
-                        clean, ((long)data.SizeHigh << 32) | data.SizeLow, ((long)data.WrittenHigh << 32) | data.WrittenLow);
+                        clean, ((long)data.SizeHigh << 32) | data.SizeLow, ((long)data.WrittenHigh << 32) | data.WrittenLow, data.Attributes);
                 }
                 while (FindNextFileW(handle, out data));
                 int error = Marshal.GetLastWin32Error();
@@ -70,6 +80,5 @@ internal static class Discovery
             }
             finally { FindClose(handle); }
         }
-        finally { if (background) SetThreadPriority(thread, 0x20000); }
     }
 }

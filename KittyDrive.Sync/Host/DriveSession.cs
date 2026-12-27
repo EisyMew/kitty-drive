@@ -96,7 +96,10 @@ public sealed class DriveSession : IAsyncDisposable
             var policy = new DrivePolicy(options.Exclusions, options.DeleteThreshold, () =>
             {
                 if (approved == null) return;
-                Intake.Attach(approved, store);
+                Intake.Attach(approved, store, ct);
+                // A freshly approved directory had no placeholders and every
+                // conversion just passed readback. Only old roots need repair.
+                store.SetConfig(UnreadableItemsCleanup.Marker, "done");
                 store.SetConfig("KittyRules", options.RuleKey);
                 store.SetConfig("KittyReady", "yes");
                 attached = true;

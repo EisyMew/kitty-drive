@@ -98,6 +98,7 @@ public sealed class MetadataScaleTests(ITestOutputHelper output)
             Measure("Leaf", 100, () => store.GetChildren("nested/g000/sub00000").Count, 30);
             Measure("Top level", 400, () => store.GetChildren("nested").Count, 30);
             Measure("First 500", 500, () => store.ReadChildren("flat").Take(500).Count(), 10);
+            Measure("Bounded startup stamps", 65_536, () => store.ReadChildStamps("flat", default).Count);
             Measure("All flat entries", 1_000_000, () => store.ReadChildren("flat").Count());
             Measure("Path batches", 5_000_000, () => store.ReadPaths(true).Count());
             Measure("Validate", 1, () => { store.Initialize(); return 1; });

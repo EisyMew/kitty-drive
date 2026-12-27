@@ -2,7 +2,7 @@
 
 Windows 11 x64 的 Google Drive 按需同步客户端。基于 [OpenCfDrive](https://github.com/dkgs2000/OpenCfDrive/tree/7bfb12a960725190b4a903ed2abc67ff77218549) 独立开发，保留上游 Git 历史，沿用 [MIT 许可证](LICENSE)。
 
-**0.2.15 预览版** 已在 Windows 上验证本机体验盘、系统右键菜单和双向同步流程。已用真实 Google Drive 隔离样例验证上传、取回云端修改、双向删除拦截及回收站恢复。请先用独立测试目录，不要直接连接重要文件。
+**0.2.34 预览版** 已在 Windows 上验证本机体验盘、系统右键菜单和双向同步流程。已用真实 Google Drive 隔离样例验证上传、取回云端修改、双向删除拦截及回收站恢复。请先用独立测试目录，不要直接连接重要文件。
 
 首次启动及声明更新后，需阅读并同意“同步风险与免责声明”才会开始或恢复同步。退出不会记录同意，可在设置中重看。请在同步目录之外保留独立备份。
 
@@ -14,7 +14,7 @@ Windows 11 x64 的 Google Drive 按需同步客户端。基于 [OpenCfDrive](htt
 4. 删除一个测试文件，在 **同步保护** 中查看方向和完整清单。点取消会保留待确认状态。**仅允许这一次** 只对当前批次生效。
 5. 使用 **暂停**、**继续同步** 和 **解除关联** 分别测试临时停止、重连和移除侧栏入口。解除关联前请确认需要离线保留的文件已下载并备份。
 
-本机体验盘显示所在磁盘的空间。Google Drive 模式显示 Google 账号的总量、已用和剩余空间。预览版一次只连接一个目录，需持续运行应用才能按需打开文件。
+普通体验盘显示所在磁盘的空间。账号容量体验盘读取 Google 配额，样例仍留在本机。体验模式可添加多个独立同步盘和原路径文件夹，路径不能互相包含。实际 Google 同步仍只连接一个目录。按需打开文件时应用需要保持运行。
 
 ## 功能
 
@@ -23,11 +23,11 @@ Windows 11 x64 的 Google Drive 按需同步客户端。基于 [OpenCfDrive](htt
 | 概览 | 查看状态、最近活动和容量，打开同步目录，立即同步或暂停 |
 | 活动 | 查看上传、下载、速度和最近的传输 |
 | 同步保护 | 查看冲突副本和错误，逐批确认删除。默认每批确认，文件夹始终需要确认 |
-| 连接 | 创建本机体验盘，配置 Google 账号、目录和排除项，查看旧客户端的网盘状态 |
-| 设置 | 跟随系统或切换简体中文和英语、浅色和深色，选择亚克力、云母或云母 Alt，设置动效、托盘和登录后启动 |
-| 文件资源管理器 | 原路径注册同步根，显示侧栏入口、联机和固定状态，支持 Windows 原生释放与离线保留 |
+| 连接 | 管理体验盘、独立同步盘和原路径文件夹，配置 Google 账号、目录和排除项 |
+| 设置 | 跟随系统或切换简体中文和英语、浅色和深色，选择亚克力、云母或云母 Alt，设置代理、动效、托盘和登录后启动 |
+| 文件资源管理器 | 独立盘显示侧栏入口，原路径文件夹显示同步状态，支持 Windows 原生释放与离线保留 |
 
-窗口采用 C#、WinUI 3、XAML 和 Mica。页面切换、猫咪、状态标记、同步图标和容量条使用 WinUI Storyboard，遵循 Windows 动画设置。界面不依赖 Electron。系统托盘无响应时应用会重试，可先最小化窗口。便携版在应用内显示配额。[资源管理器状态弹窗](https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-cloudfiles2-storageproviderstatusuisourcefactory)的 COM 实现和包清单已提供，仍需部署包并在资源管理器中目测验收。
+窗口采用 C#、WinUI 3、XAML 和 Mica。页面切换、猫咪、状态标记、同步图标和容量条使用 WinUI Storyboard，遵循 Windows 动画设置。界面不依赖 Electron。系统托盘无响应时应用会重试，可先最小化窗口。便携版在应用内显示配额。[资源管理器状态弹窗](https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-cloudfiles2-storageproviderstatusuisourcefactory)需要部署已签名的 MSIX 包。
 
 ## 接入 Google Drive
 
@@ -63,4 +63,4 @@ pwsh -NoProfile -File ./installer/kitty/Publish.ps1
 
 ## English
 
-Kitty Drive is a native WinUI 3 preview of on-demand Google Drive sync for Windows 11 x64. Unzip the entire portable build and run `KittyDrive.WinUI.exe`. Select **Try the playground** to test the Explorer integration, sync, pinning, freeing space and deletion review with two local folders. No Google account is needed. Read the [English quick start](installer/kitty/START-HERE.txt) before trying a real account. Live Google Drive writes have not been verified. Keep backups and use a disposable folder first.
+Kitty Drive is a native WinUI 3 preview of on-demand Google Drive sync for Windows 11 x64. Unzip the entire portable build and run `KittyDrive.WinUI.exe`. Select **Try the playground** to test the Explorer integration, sync, pinning, freeing space and deletion review with two local folders. No Google account is needed. Read the [English quick start](installer/kitty/START-HERE.txt) before trying a real account. Live Drive checks have covered isolated samples only. Large stress tests use a local simulator. Keep backups and use a disposable folder first.

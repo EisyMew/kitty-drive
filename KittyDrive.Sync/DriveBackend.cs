@@ -40,6 +40,7 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
 
     private readonly ConcurrentDictionary<string, (long Bytes, double Speed)> transfers = new();
     public long BytesFetched => Interlocked.Read(ref received);
+    public bool UsesTemporaryUploadNames => false;
     public bool Writable { get; } = writable;
     public abstract string RemoteKey { get; }
     public abstract Task<CloudCapacity?> CapacityAsync(CancellationToken ct);
@@ -91,7 +92,9 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
-                int n = await file.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false);
+                int n = file.IsAsync
+                    ? await file.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false)
+                    : file.Read(buffer);
                 if (n == 0) return hash.GetHashAndReset();
                 hash.AppendData(buffer, 0, n);
                 sinceYield += n;

@@ -22,7 +22,11 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
         }
     }
 
-    public override void Dispose() => changes?.Dispose();
+    public override void Dispose()
+    {
+        changes?.Dispose();
+        names.Dispose();
+    }
 
     private readonly string server;
     private readonly string trash;
@@ -88,41 +92,51 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
     }
 
     private readonly Dictionary<string, (LocalFileVersion Version, long Change, string Hash)> hashes = new(StringComparer.Ordinal);
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BasicInfo { public long Created, Accessed, Written, Changed; public uint Attributes; }
-    [DllImport("kernel32.dll")]
-    private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int kind, out BasicInfo info, int size);
+
+    private long largeFileReads;
+    internal long LargeFileReads => Interlocked.Read(ref largeFileReads);
 
     protected override Task<CloudItem?> FindAsync(string path, CancellationToken ct) => InspectAsync(path, ct);
     private async Task<CloudItem?> InspectAsync(string path, CancellationToken ct)
     {
         string full = Resolve(path);
-        FileStream stream;
-        lock (names)
+        SafeFileHandle handle;
+        long change;
+        using (new NameLease(names))
         {
             if (!Path.Exists(full)) return null;
             if (Directory.Exists(full)) return new CloudItem { Path = path, Name = Path.GetFileName(full), IsDirectory = true,
                 ModifiedTime = File.GetLastWriteTimeUtc(full) };
-            stream = File.Open(full, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            handle = OpenListedEntry(full, false, out change);
         }
-        await using (stream)
-            return await DescribeFileAsync(path, stream, 0, ct).ConfigureAwait(false);
+        using var opened = handle;
+        await using var stream = new FileStream(opened, FileAccess.Read);
+        return await DescribeFileAsync(path, stream, change, ct, verify: true).ConfigureAwait(false);
     }
 
-    private async Task<CloudItem> DescribeFileAsync(string path, FileStream stream, long change, CancellationToken ct)
+    private async Task<CloudItem> DescribeFileAsync(string path, FileStream stream, long change, CancellationToken ct,
+        bool verify = false)
     {
         var version = LocalFileVersion.Of(stream.SafeFileHandle) ?? throw new DriveException("FileBusy");
         // ChangeTime also moves when a writer restores the previous modification time.
         // Explicit verification always reads the bytes, as do files with no NTFS identity.
         if (version.FileId == 0) change = 0;
         string? hash = null;
-        if (change != 0)
+        if (!verify && change != 0)
             lock (hashes)
                 if (hashes.TryGetValue(path, out var cached) && cached.Version == version && cached.Change == change)
                     hash = cached.Hash;
         if (hash == null)
         {
+            if (version.Length >= 1024 * 1024) Interlocked.Increment(ref largeFileReads);
             hash = "sha256:" + Convert.ToHexString(await DriveBackend.HashStreamAsync(stream, ct).ConfigureAwait(false));
+            // A listing often immediately follows upload verification. Prime
+            // the listing cache from that read only for a stable large file.
+            // Explicit checks themselves never consume cached content.
+            if (verify && (version.Length < 1024 * 1024 ||
+                !LocalFileVersion.ReadBasic(stream.SafeFileHandle, out var now) ||
+                now.Changed != change || LocalFileVersion.Of(stream.SafeFileHandle) != version))
+                change = 0;
             if (change != 0)
                 lock (hashes)
                 {
@@ -150,12 +164,16 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
     {
         const uint GenericRead = 0x80000000, OpenReparsePoint = 0x00200000;
         const uint BackupSemantics = 0x02000000, ReadAttributes = 0x80;
+        // An open reader keeps the original object through an atomic
+        // replacement. Sharing delete allows that switch without allowing
+        // in-place modification of the bytes being hashed. Keep directories
+        // stable until all their children have been opened.
         var handle = CreateFileW(full.StartsWith(@"\\?\") ? full : @"\\?\" + full, directory ? ReadAttributes : GenericRead,
-            directory ? FileShare.ReadWrite : FileShare.Read, IntPtr.Zero, FileMode.Open,
+            directory ? FileShare.ReadWrite : FileShare.Read | FileShare.Delete, IntPtr.Zero, FileMode.Open,
             directory ? OpenReparsePoint | BackupSemantics : OpenReparsePoint, IntPtr.Zero);
         try
         {
-            if (handle.IsInvalid || !GetFileInformationByHandleEx(handle, 0, out var info, Marshal.SizeOf<BasicInfo>()))
+            if (handle.IsInvalid || !LocalFileVersion.ReadBasic(handle, out var info))
                 throw new DriveException("FileBusy");
             var attributes = (FileAttributes)info.Attributes;
             if ((attributes & FileAttributes.ReparsePoint) != 0 || attributes.HasFlag(FileAttributes.Directory) != directory)
@@ -168,33 +186,45 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
 
     protected override async Task<IReadOnlyList<CloudItem>> ListAsync(string folder, CancellationToken ct)
     {
-        var result = new List<CloudItem>();
         var parent = new DirectoryInfo(Resolve(folder));
         // Keep the parent from being renamed out from under a long listing.
         using var guard = OpenListedEntry(parent.FullName, true, out _);
         FileSystemInfo[] entries;
-        lock (names) entries = parent.GetFileSystemInfos();
+        using (new NameLease(names)) entries = parent.GetFileSystemInfos();
         if (entries.Any(p => p.Name.EndsWith(".cryptomator", StringComparison.OrdinalIgnoreCase))) throw new DriveException("Protected");
+        var result = new List<CloudItem>(entries.Length);
         int omitted = 0;
-        foreach (var entry in entries)
+        var chunk = new CloudItem?[Math.Min(256, entries.Length)];
+        int resultOffset = 0;
+        async ValueTask Load(int i, CancellationToken token)
         {
-            ct.ThrowIfCancellationRequested();
+            var entry = entries[resultOffset + i];
+            chunk[i] = null;
             // Never resolve a malformed name, even to inspect its attributes.
-            if (!DrivePolicy.SafeComponent(entry.Name)) { omitted++; continue; }
+            if (!DrivePolicy.SafeComponent(entry.Name)) { Interlocked.Increment(ref omitted); return; }
             var path = Join(folder, entry.Name);
-            if (filter.Excluded(path)) continue;
+            if (filter.Excluded(path)) return;
             if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) throw new DriveException("BadPath");
             if (entry is DirectoryInfo)
             {
-                result.Add(new CloudItem { Path = path, Name = entry.Name, IsDirectory = true, ModifiedTime = File.GetLastWriteTimeUtc(entry.FullName) });
-                continue;
+                chunk[i] = new CloudItem { Path = path, Name = entry.Name, IsDirectory = true, ModifiedTime = File.GetLastWriteTimeUtc(entry.FullName) };
+                return;
             }
             SafeFileHandle opened;
             long change;
-            lock (names) opened = OpenListedEntry(entry.FullName, false, out change);
+            using (new NameLease(names)) opened = OpenListedEntry(entry.FullName, false, out change);
             using var handle = opened;
             await using var stream = new FileStream(handle, FileAccess.Read);
-            result.Add(await DescribeFileAsync(path, stream, change, ct).ConfigureAwait(false));
+            chunk[i] = await DescribeFileAsync(path, stream, change, token).ConfigureAwait(false);
+        }
+
+        while (resultOffset < entries.Length)
+        {
+            int n = Math.Min(chunk.Length, entries.Length - resultOffset);
+            await BackgroundIo.ForBatchAsync(n, Load, ct).ConfigureAwait(false);
+            for (int i = 0; i < n; i++)
+                if (chunk[i] is { } item) result.Add(item);
+            resultOffset += n;
         }
         RecordOmissions(folder, omitted);
         return result;
@@ -203,7 +233,7 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
     protected override Task<Stream> DownloadAsync(string path, long offset, long length, Action<ServedVersion>? check, CancellationToken ct)
     {
         FileStream file;
-        lock (names) file = File.Open(Resolve(path), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        using (new NameLease(names)) file = File.Open(Resolve(path), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         try
         {
             check?.Invoke(new(file.Length, File.GetLastWriteTimeUtc(file.SafeFileHandle)));
@@ -215,7 +245,27 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
 
     // ReplaceFile with a backup may briefly hide the destination. Keep the
     // name snapshot consistent with our own replacements, never lock hashing.
-    private readonly object names = new();
+    private readonly ReaderWriterLockSlim names = new();
+
+    // Several readers can open distinct files at once. A replace has
+    // exclusive access only for the name switch. Never cross an await.
+    private readonly struct NameLease : IDisposable
+    {
+        private readonly ReaderWriterLockSlim gate;
+        private readonly bool write;
+        internal NameLease(ReaderWriterLockSlim gate, bool write = false)
+        {
+            this.gate = gate;
+            this.write = write;
+            if (write) gate.EnterWriteLock();
+            else gate.EnterReadLock();
+        }
+        public void Dispose()
+        {
+            if (write) gate.ExitWriteLock();
+            else gate.ExitReadLock();
+        }
+    }
 
     private string BackupPath() => Path.Combine(trash, Guid.NewGuid().ToString("N"));
 
@@ -232,7 +282,7 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
                 progress(file.Length);
             }
             File.SetLastWriteTimeUtc(partial, version.WriteUtc);
-            lock (names)
+            using (new NameLease(names, write: true))
             {
                 if (File.Exists(dest)) File.Replace(partial, dest, BackupPath());
                 else File.Move(partial, dest);
@@ -255,7 +305,7 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
         }
         else if (File.Exists(b) && !a.Equals(b, StringComparison.OrdinalIgnoreCase))
         {
-            lock (names) File.Replace(a, b, BackupPath());
+            using (new NameLease(names, write: true)) File.Replace(a, b, BackupPath());
         }
         else File.Move(a, b);
         return Task.CompletedTask;

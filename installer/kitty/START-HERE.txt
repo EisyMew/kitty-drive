@@ -1,4 +1,4 @@
-Kitty Drive · Windows 11 x64 · 0.2.33 预览版
+Kitty Drive · Windows 11 x64 · 0.2.34 预览版
 
 第一次打开
 
@@ -47,7 +47,7 @@ Edit My notes.txt, then open Connection → Simulated cloud to check the other c
 Check pending deletions in Sync protection. Use Connection → Disconnect when finished.
 Minimize the window if the notification area is unavailable. Keep the app running for on-demand reads.
 
-Real Google Drive writes have not been tested against a live account. Use a disposable test folder first.
+Live Google Drive read, write and trash recovery checks used isolated samples only. Use a disposable test folder first.
 Back up files, remove the original provider's folder association and exclude whole vaults.
 Do not remove staging folders to bypass checks. Start with read-only preview and review both paths.
 Account-wide permissions are requested. The app limits file operations to the selected subtree.

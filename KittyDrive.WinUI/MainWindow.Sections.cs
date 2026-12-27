@@ -69,6 +69,20 @@ public sealed partial class MainWindow
         Fold(button, !sections[button].Open);
     }
 
+    // An off-screen page may stop receiving animation ticks. Commit its
+    // requested end state before hiding it, including interrupted turns.
+    private static void FinishSection(Section section)
+    {
+        var running = section.Running;
+        section.Running = null;
+        running?.Stop();
+        section.Rotation.Angle = section.Open ? 180 : 0;
+        section.Body.Visibility = Show(section.Open);
+        section.Body.Height = double.NaN;
+        section.Body.Clip = null;
+        section.Body.IsHitTestVisible = section.Open;
+    }
+
     // Animate the actual space reserved for a section. The next header moves
     // in the same layout pass and cannot overlap the outgoing content.
     private void Fold(Button button, bool expand)
@@ -79,28 +93,20 @@ public sealed partial class MainWindow
         // Capture the current angle before Stop restores the base value.
         double angle = section.Rotation.Angle;
         double target = expand ? 180 : 0;
-        section.Running?.Stop();
+        var previous = section.Running;
         section.Running = null;
+        previous?.Stop();
         section.Open = expand;
         section.Rotation.Angle = angle;
         LabelSection(button);
-        void Finish()
-        {
-            section.Running = null;
-            section.Rotation.Angle = target;
-            body.Visibility = Show(expand);
-            body.Height = double.NaN;
-            body.Clip = null;
-            body.IsHitTestVisible = expand;
-        }
-        if (!loaded || !motion.Runs || page != 2 || button.ActualWidth == 0) { Finish(); return; }
+        if (!loaded || !motion.Runs || page != 2 || button.ActualWidth == 0) { FinishSection(section); return; }
         body.Visibility = Visibility.Visible;
         body.IsHitTestVisible = false;
         var child = (FrameworkElement)body.Children[0];
         double width = ((FrameworkElement)body.Parent).ActualWidth;
         child.Measure(new Size(width, double.PositiveInfinity));
         var to = expand ? child.DesiredSize.Height : 0;
-        if (Math.Abs(from - to) < 1 || width < 1) { Finish(); return; }
+        if (Math.Abs(from - to) < 1 || width < 1) { FinishSection(section); return; }
         body.Height = from;
         body.Clip = new RectangleGeometry { Rect = new Rect(0, 0, width, from) };
         var story = new Storyboard();
@@ -124,9 +130,7 @@ public sealed partial class MainWindow
         story.Children.Add(turn);
         story.Completed += (_, _) =>
         {
-            if (section.Running != story) return;
-            story.Stop();
-            Finish();
+            if (section.Running == story) FinishSection(section);
         };
         story.Begin();
     }

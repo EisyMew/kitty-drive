@@ -654,28 +654,84 @@ public sealed class CloudPlaceholderService
 
     internal PlaceholderState QueryState(string localPath, bool includeId)
     {
-        // Directories are placeholders too, and File.Exists is false for them.
-        if (!CloudFilesCapability.Current.IsSupported ||
-            (!File.Exists(localPath) && !Directory.Exists(localPath)))
+        if (!CloudFilesCapability.Current.IsSupported)
+            return new(false, false, false, 0, 0);
+
+        // Fetch tag and NTFS id from the same metadata-only handle. Opening
+        // the reparse point itself never hydrates a file or follows a link.
+        if (includeId)
         {
-            return new PlaceholderState(false, false, false, 0, 0);
+            var handle = CreateFileW(localPath, FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, IntPtr.Zero, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+            if (handle != INVALID_HANDLE_VALUE)
+            {
+                try
+                {
+                    if (ReadState(handle) is { } state) return state;
+                }
+                finally { CloseHandle(handle); }
+            }
         }
 
-        GetAttributes(localPath, out var attributes, out var reparseTag);
-        var state = CfApi.CfGetPlaceholderStateFromAttributeTag(attributes, reparseTag);
+        GetAttributes(localPath, out var attributes, out var tag);
+        return StateFromTag(attributes, tag, 0);
+    }
 
-        // Deliberately metadata-only: opening the placeholder for data access
-        // (as CfOpenFileWithOplock does) triggers implicit hydration, which
-        // would defeat the whole point of a dehydrated placeholder and stall
-        // the caller for the full hydration timeout.
-        var fileId = includeId ? GetNtfsFileId(localPath) : 0;
+    private static PlaceholderState? ReadState(IntPtr handle)
+    {
+        var tag = new FILE_ATTRIBUTE_TAG_INFO();
+        if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, ref tag, (uint)Marshal.SizeOf<FILE_ATTRIBUTE_TAG_INFO>()) ||
+            !GetFileInformationByHandle(handle, out var info)) return null;
+        return StateFromTag(tag.FileAttributes, tag.ReparseTag, ((long)info.FileIndexHigh << 32) | info.FileIndexLow);
+    }
 
-        return new PlaceholderState(
+    private static PlaceholderState StateFromTag(uint attributes, uint tag, long fileId)
+    {
+        var state = CfApi.CfGetPlaceholderStateFromAttributeTag(attributes, tag);
+        // INVALID has every bit set, including IN_SYNC.
+        if (state == CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_INVALID)
+            return new(false, false, false, fileId, attributes);
+        return new(
             IsPlaceholder: (state & CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PLACEHOLDER) != 0,
             InSync: (state & CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_IN_SYNC) != 0,
             Partial: (state & CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PARTIAL) != 0,
             FileId: fileId,
             RawAttributes: attributes);
+    }
+
+    // Initial adoption of a reviewed, fully local file only. Windows does
+    // not enforce share modes on an attributes-only handle. A writer opened
+    // before conversion could otherwise change the bytes without clearing
+    // IN_SYNC. Require shared reading for this one conversion, without
+    // following a substituted reparse point or actually reading the data.
+    // Normal post-upload conversion still uses WithMetadataHandle.
+    internal PlaceholderState? AdoptFile(string path, byte[] identity, LocalFileVersion expected, long changed)
+    {
+        if (!CloudFilesCapability.Current.IsSupported || expected.FileId == 0) return null;
+        const uint FILE_READ_DATA = 0x0001;
+        var handle = CreateFileW(path, WRITE_DAC | FILE_READ_ATTRIBUTES | FILE_READ_DATA,
+            FILE_SHARE_READ, IntPtr.Zero, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+        if (handle == INVALID_HANDLE_VALUE) return null;
+        using (var file = new Microsoft.Win32.SafeHandles.SafeFileHandle(handle, ownsHandle: true))
+        {
+            if (!LocalFileVersion.ReadBasic(file, out var before) ||
+                (before.Attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY |
+                    (uint)(FileAttributes.Encrypted | FileAttributes.Offline))) != 0 ||
+                before.Changed != changed || LocalFileVersion.Of(file) != expected) return null;
+
+            var pin = GCHandle.Alloc(identity, GCHandleType.Pinned);
+            try
+            {
+                if (!CfApi.Succeeded(CfApi.CfConvertToPlaceholder(handle, pin.AddrOfPinnedObject(), (uint)identity.Length,
+                    CF_CONVERT_FLAGS.CF_CONVERT_FLAG_MARK_IN_SYNC, out _, IntPtr.Zero))) return null;
+            }
+            finally { pin.Free(); }
+            var result = ReadState(handle);
+            if (LocalFileVersion.Of(file) != expected) return null;
+            return result;
+        }
     }
 
     /// <summary>
@@ -939,38 +995,6 @@ public sealed class CloudPlaceholderService
     private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
     private const int FileAttributeTagInfo = 9;
     private static readonly IntPtr INVALID_HANDLE_VALUE = new(-1);
-
-    /// <summary>
-    /// The NTFS file id cfapi reports in callbacks, read without touching file
-    /// data so a dehydrated placeholder stays dehydrated.
-    /// </summary>
-    private static long GetNtfsFileId(string path)
-    {
-        var handle = CreateFileW(
-            path,
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            IntPtr.Zero,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            IntPtr.Zero);
-
-        if (handle == INVALID_HANDLE_VALUE)
-        {
-            return 0;
-        }
-
-        try
-        {
-            return GetFileInformationByHandle(handle, out var info)
-                ? ((long)info.FileIndexHigh << 32) | info.FileIndexLow
-                : 0;
-        }
-        finally
-        {
-            CloseHandle(handle);
-        }
-    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct WIN32_FILE_ATTRIBUTE_DATA

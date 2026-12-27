@@ -52,6 +52,11 @@ public sealed class FolderPollSchedule
     private readonly TimeProvider _time;
     private readonly Func<double> _random;
     private readonly object _gate = new();
+    private long _generation;
+
+    // A listing already in flight when the user refreshes cannot satisfy
+    // that newer request, even if the old reply arrives afterwards.
+    internal long Generation { get { lock (_gate) return _generation; } }
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.OrdinalIgnoreCase);
 
     /// <param name="interval">The poll interval: the wait of a folder that just changed.</param>
@@ -121,6 +126,7 @@ public sealed class FolderPollSchedule
             cancellationToken.ThrowIfCancellationRequested();
             for (var current = folder; checkedNow.Add(current); current = ParentOf(current))
             {
+                var generation = Generation;
                 var result = await check(current, cancellationToken).ConfigureAwait(false);
                 if (result == FolderCheck.Unreachable)
                 {
@@ -130,7 +136,7 @@ public sealed class FolderPollSchedule
 
                 if (result is FolderCheck.Failed or FolderCheck.NotFound)
                 {
-                    Failed(current);
+                    Failed(current, generation);
                 }
 
                 if (result != FolderCheck.NotFound || current.Length == 0)
@@ -189,6 +195,10 @@ public sealed class FolderPollSchedule
         // No name holds either separator.
         const char Field = '\u0000';
         const char Item = '\u0001';
+        // Do not keep the full listing as a StringBuilder, a string and
+        // a UTF-8 byte array together. Flush at item boundaries so even
+        // supplementary Unicode names produce the identical byte stream.
+        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var text = new StringBuilder();
         foreach (var item in items.OrderBy(i => i.RelativePath, StringComparer.Ordinal))
         {
@@ -202,9 +212,15 @@ public sealed class FolderPollSchedule
             }
 
             text.Append(Item);
+            if (text.Length >= 8192)
+            {
+                digest.AppendData(Encoding.UTF8.GetBytes(text.ToString()));
+                text.Clear();
+            }
         }
 
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString())));
+        if (text.Length != 0) digest.AppendData(Encoding.UTF8.GetBytes(text.ToString()));
+        return Convert.ToHexString(digest.GetHashAndReset());
     }
 
     /// <summary>
@@ -216,10 +232,14 @@ public sealed class FolderPollSchedule
     /// a window shows it, keeps the wait it had: looking at a folder often
     /// must not have it looked at less once its window is closed.
     /// </summary>
-    public void Listed(string directory, string fingerprint, bool changed = false)
+    public void Listed(string directory, string fingerprint, bool changed = false) =>
+        Listed(directory, fingerprint, changed, Generation);
+
+    internal void Listed(string directory, string fingerprint, bool changed, long generation)
     {
         lock (_gate)
         {
+            if (generation != _generation) return;
             var now = _time.GetUtcNow();
             _entries.TryGetValue(directory, out var last);
             var wait = changed || last is null || last.Fingerprint != fingerprint ? Interval
@@ -236,10 +256,11 @@ public sealed class FolderPollSchedule
     /// be all that <see cref="LongestDue"/> ever takes. How long it waits once
     /// it can be listed again stays.
     /// </summary>
-    private void Failed(string directory)
+    private void Failed(string directory, long generation)
     {
         lock (_gate)
         {
+            if (generation != _generation) return;
             var now = _time.GetUtcNow();
             var last = _entries.GetValueOrDefault(directory) ?? new Entry(string.Empty, Interval, now, now);
             var wait = last.Failing is not { } failing ? Interval
@@ -291,6 +312,7 @@ public sealed class FolderPollSchedule
     {
         lock (_gate)
         {
+            _generation++;
             var now = _time.GetUtcNow();
             foreach (var directory in _entries.Keys.ToList())
             {

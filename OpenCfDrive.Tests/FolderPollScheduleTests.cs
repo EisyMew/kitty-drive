@@ -19,6 +19,33 @@ public sealed class FolderPollScheduleTests
 
     private FolderPollSchedule NewSchedule() => new(Interval, Max, _clock, () => _random);
 
+    [Fact]
+    public void InFlightListingCannotConsumeNewManualRefresh()
+    {
+        var schedule = NewSchedule();
+        schedule.Listed("large", "before");
+        long old = schedule.Generation;
+        schedule.MakeAllDue();
+        schedule.Listed("large", "before", false, old);
+        Assert.True(schedule.IsDue("large"));
+        schedule.Listed("large", "after", true, schedule.Generation);
+        Assert.False(schedule.IsDue("large"));
+        schedule.Listed("large", "outdated", false, old);
+        Assert.False(schedule.IsDue("large"));
+    }
+
+    [Fact]
+    public async Task FailedOlderListingAlsoLeavesManualRequestDue()
+    {
+        var schedule = NewSchedule();
+        await schedule.CheckAsync(["large"], (_, _) =>
+        {
+            schedule.MakeAllDue();
+            return Task.FromResult(FolderCheck.Failed);
+        }, default);
+        Assert.True(schedule.IsDue("large"));
+    }
+
     /// <summary>The folder is listed once its wait is over, as by a run.</summary>
     private void ListedWhenDue(FolderPollSchedule schedule, string folder, string fingerprint)
     {
@@ -678,6 +705,26 @@ public sealed class FolderPollScheduleTests
     }
 
     // --- what counts as the same listing ---
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ChunkedFingerprintKeepsTheOriginalBytesForLargeUnicodeListings(bool withTimes)
+    {
+        var items = Enumerable.Range(1, 2000).Select(i => i % 37 == 0 ? Folder($"目录 {i}")
+            : File($"音乐 📁 {i}.mp3", i, hash: $"hash-{i}")).ToArray();
+        var text = new System.Text.StringBuilder();
+        foreach (var item in items.OrderBy(i => i.RelativePath, StringComparer.Ordinal))
+        {
+            text.Append(item.RelativePath).Append('\0').Append(item.IsDirectory ? 'd' : 'f').Append('\0');
+            if (!item.IsDirectory)
+                text.Append(item.Size).Append('\0').Append(withTimes ? item.ModifiedTime?.UtcTicks : null).Append('\0').Append(item.Hash);
+            text.Append('\u0001');
+        }
+        var bytes = System.Text.Encoding.UTF8.GetBytes(text.ToString());
+        var expected = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+        Assert.Equal(expected, FolderPollSchedule.Fingerprint(items, withTimes));
+    }
 
     [Fact]
     public void TheFingerprintIsTheSame_WhateverOrderTheServerListsIn()

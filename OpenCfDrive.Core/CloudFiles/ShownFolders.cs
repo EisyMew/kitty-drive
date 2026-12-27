@@ -45,6 +45,43 @@ internal sealed class ShownFolders : IAsyncDisposable
     private Task _looking = Task.CompletedTask;
     private bool _busy;
     private int _finding;
+    private RefreshBatch? _batch;
+
+    // Explorer signals DocumentComplete both for F5 and for the provider's
+    // own changes. On a large folder those signals can keep overtaking
+    // the rest of a manual sync. Keep the latest request, with a deadline
+    // even if the sync is stalled on a different folder.
+    private sealed class RefreshBatch(ShownFolders owner) : IDisposable
+    {
+        internal readonly HashSet<string> Large = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly Dictionary<string, DateTimeOffset> Pending = new(StringComparer.OrdinalIgnoreCase);
+        internal ITimer? Timer;
+
+        public void Dispose()
+        {
+            lock (owner._gate)
+            {
+                if (owner._batch != this) return;
+                owner._batch = null;
+                Timer?.Dispose();
+                if (owner._stopping.IsCancellationRequested) return;
+                foreach (var (directory, requested) in Pending)
+                    if (!owner._listed.TryGetValue(directory, out var last) || last.At < requested)
+                        owner.Ask(directory);
+            }
+        }
+    }
+
+    // The scheduler runs just one sync at a time.
+    internal IDisposable GroupWindowRefreshes()
+    {
+        lock (_gate) return _batch = new RefreshBatch(this);
+    }
+
+    internal void ListingLargeFolder(string directory)
+    {
+        lock (_gate) _batch?.Large.Add(directory);
+    }
 
     /// <param name="windows">Disposed with this.</param>
     /// <param name="directoryOf">The server path ("" for the top folder) of a local folder; null for one that is not the drive's.</param>
@@ -187,6 +224,19 @@ internal sealed class ShownFolders : IAsyncDisposable
     {
         if (DirectoryOf(folder) is { } directory)
         {
+            if (refreshed)
+            {
+                lock (_gate)
+                {
+                    if (_batch is { } batch && batch.Large.Contains(directory))
+                    {
+                        batch.Pending[directory] = _time.GetUtcNow();
+                        batch.Timer ??= _time.CreateTimer(_ => batch.Dispose(), null,
+                            TimeSpan.FromSeconds(6), Timeout.InfiniteTimeSpan);
+                        return;
+                    }
+                }
+            }
             AskShown(directory, refreshed);
         }
     }
@@ -371,6 +421,7 @@ internal sealed class ShownFolders : IAsyncDisposable
         lock (_gate)
         {
             _stopping.Cancel();
+            _batch?.Dispose();
             looking = _looking;
         }
 

@@ -68,6 +68,53 @@ public sealed class ShownFoldersTests : IAsyncLifetime
         _windows.Close(At(last));
     }
 
+    [Fact]
+    public void ManualSyncCoalescesLargeFolderRefreshesButKeepsTheFinalRequest()
+    {
+        _windows.OpenSilently(At("large"));
+        using (var scope = _shown.GroupWindowRefreshes())
+        {
+            _shown.ListingLargeFolder("large");
+            for (int i = 0; i < 16; i++) _windows.Refresh(At("large"));
+            OnlyAMarkerIsLookedAt();
+            _windows.Time.Pass(TimeSpan.FromSeconds(1));
+            _shown.Listed("large", TimeSpan.Zero);
+            _windows.Time.Pass(TimeSpan.FromSeconds(1));
+            _windows.Refresh(At("large"));
+        }
+        Look("large").SetResult(true);
+        OnlyAMarkerIsLookedAt();
+    }
+
+    [Fact]
+    public void LaterListingCoversAnEarlierWindowRefresh()
+    {
+        _windows.OpenSilently(At("large"));
+        using (var scope = _shown.GroupWindowRefreshes())
+        {
+            _shown.ListingLargeFolder("large");
+            _windows.Refresh(At("large"));
+            _windows.Time.Pass(TimeSpan.FromSeconds(2));
+            _shown.Listed("large", TimeSpan.FromSeconds(1));
+        }
+        OnlyAMarkerIsLookedAt();
+    }
+
+    [Fact]
+    public void WindowRefreshDeadlineDoesNotWaitForAStalledManualSync()
+    {
+        _windows.OpenSilently(At("large"));
+        using var scope = _shown.GroupWindowRefreshes();
+        _shown.ListingLargeFolder("large");
+        _windows.Refresh(At("large"));
+        Assert.Equal(TimeSpan.FromSeconds(6), _windows.Time.DueInFor(1));
+        _windows.Time.Pass(TimeSpan.FromSeconds(6));
+        _windows.Time.Fire(1);
+        Look("large").SetResult(true);
+        scope.Dispose();
+        OnlyAMarkerIsLookedAt();
+    }
+
     private void Ticks()
     {
         _windows.Time.Pass(Interval);

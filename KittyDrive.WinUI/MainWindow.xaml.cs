@@ -293,6 +293,11 @@ public sealed partial class MainWindow : Window
         int index = Array.IndexOf(tabs, next);
         if (index < 0 || index == page) return;
         var direction = index > page ? 1 : -1;
+        if (page == 2)
+        {
+            foreach (var section in sections.Values)
+                if (section.Running != null) FinishSection(section);
+        }
         pages[page].Visibility = Visibility.Collapsed;
         page = index;
         pages[page].Visibility = Visibility.Visible;

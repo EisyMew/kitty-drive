@@ -8,12 +8,6 @@ namespace KittyDrive.Sync.Safety;
 // An absent journal or unsupported record format always falls back to reading bytes.
 internal sealed record ContentStamp(LocalFileVersion Version, uint Volume, long Created, long Changed, long Usn)
 {
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Basic { public long Created, Access, Written, Changed; public uint Attributes; }
-
-    [DllImport("kernel32.dll")]
-    private static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int kind, out Basic info, int size);
-
     [DllImport("kernel32.dll")]
     private static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr input, uint size,
         [Out] byte[] output, int length, out int returned, IntPtr overlapped);
@@ -31,7 +25,7 @@ internal sealed record ContentStamp(LocalFileVersion Version, uint Volume, long 
             var handle = sync ?? file.SafeFileHandle;
             var bytes = buffer ??= new byte[1024];
             if (LocalFileVersion.Of(handle, out var volume) != version || volume == 0 ||
-                !GetFileInformationByHandleEx(handle, 0, out var basic, Marshal.SizeOf<Basic>()) ||
+                !LocalFileVersion.ReadBasic(handle, out var basic) ||
                 !DeviceIoControl(handle, 0x000900eb, IntPtr.Zero, 0, bytes, bytes.Length, out int length, IntPtr.Zero) ||
                 length < 60 || BitConverter.ToUInt16(bytes, 4) != 2 ||
                 BitConverter.ToInt64(bytes, 8) != version.FileId || BitConverter.ToInt64(bytes, 24) <= 0)
@@ -50,13 +44,21 @@ internal sealed class VerifiedContent
     public async Task<string> HashAsync(FileStream file, LocalFileVersion version, CancellationToken ct)
     {
         var stamp = version.Length >= 1024 * 1024 ? ContentStamp.Read(file, version) : null;
-        if (stamp != null && hashes.TryGetValue(stamp, out var cached))
+        if (stamp != null)
         {
-            Reused++;
-            return cached;
+            lock (hashes)
+                if (hashes.TryGetValue(stamp, out var cached))
+                {
+                    Reused++;
+                    return cached;
+                }
         }
         var hash = "sha256:" + Convert.ToHexString(await DriveBackend.HashStreamAsync(file, ct).ConfigureAwait(false));
-        if (stamp != null && hashes.Count < 8192 && stamp == ContentStamp.Read(file, version)) hashes[stamp] = hash;
+        if (stamp != null && stamp == ContentStamp.Read(file, version))
+        {
+            lock (hashes)
+                if (hashes.Count < 8192) hashes[stamp] = hash;
+        }
         return hash;
     }
 }
