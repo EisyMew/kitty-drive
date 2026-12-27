@@ -45,6 +45,7 @@ public sealed partial class MainWindow
             await appearanceTask;
             Navigation.IsPaneOpen = true;
             Check(TitleText.Text == "概览" && (string)HomeTab.Content == "概览", "Overview zh");
+            await CheckOnboardingAsync();
             await CaptureAsync("welcome");
             Navigation.SelectedItem = DriveTab;
             await CaptureAsync("connection");
@@ -182,6 +183,40 @@ public sealed partial class MainWindow
             catch (Exception ex) { TraceTest(ex.ToString()); Environment.ExitCode = 4; }
             Close();
         }
+    }
+
+    private async Task CheckOnboardingAsync()
+    {
+        if (!test || model.NoticeAccepted || model.Google.Configured) throw new InvalidOperationException("Test isolation");
+        async Task ClickDialog(string key)
+        {
+            for (int i = 0; i < 50; ++i)
+            {
+                await Task.Delay(80);
+                var button = VisualTreeHelper.GetOpenPopupsForXamlRoot(Shell.XamlRoot)
+                    .Where(p => p.Child != null).SelectMany(p => Descendants(p.Child)).OfType<Button>()
+                    .FirstOrDefault(b => b.Content as string == T(key));
+                if (button == null) continue;
+                await Task.Delay(300);
+                ((IInvokeProvider)new ButtonAutomationPeer(button).GetPattern(PatternInterface.Invoke)).Invoke();
+                return;
+            }
+            throw new InvalidOperationException("Dialog button unavailable " + key);
+        }
+        foreach (bool accept in new[] { false, true })
+        {
+            var result = NoticeAsync(true);
+            await ClickDialog(accept ? "AcceptNotice" : "Quit");
+            if (await result != accept || model.NoticeAccepted) throw new InvalidOperationException("Notice decision");
+        }
+        Navigation.SelectedItem = DriveTab;
+        if (!ClientGuide.IsExpanded) throw new InvalidOperationException("Missing onboarding");
+        ManualClientClick(this, new RoutedEventArgs());
+        await ClickDialog("Cancel");
+        for (int i = 0; i < 50 && dialogOpen; i++) await Task.Delay(80);
+        if (dialogOpen || model.Google.Configured) throw new InvalidOperationException("Unexpected credentials");
+        Navigation.SelectedItem = HomeTab;
+        TraceTest("Onboarding: reject, accept and cancel manual credentials");
     }
 
     private static IEnumerable<DependencyObject> Descendants(DependencyObject root)

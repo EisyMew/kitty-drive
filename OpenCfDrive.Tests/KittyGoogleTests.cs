@@ -19,6 +19,48 @@ public sealed class KittyGoogleTests : IDisposable
     private const string ClientId = "test.apps.googleusercontent.com";
     private const string ClientSecret = "synthetic-secret";
     private const string TestClient = """{"installed":{"client_id":"test.apps.googleusercontent.com","client_secret":"synthetic-secret","token_uri":"https://wrong.invalid"}}""";
+    [Fact]
+    public async Task NoticeRequiresExplicitAcceptanceAndSurvivesPreferenceChanges()
+    {
+        var path = Path.Combine(temp, "notice");
+        Directory.CreateDirectory(path);
+        File.WriteAllText(Path.Combine(path, "settings.json"), """{"Language":"en","Motion":false}""");
+        await using (var initial = new Workspace(path))
+        {
+            Assert.False(initial.NoticeAccepted);
+            Assert.False(initial.Settings.Motion);
+        }
+        await using (var next = new Workspace(path))
+        {
+            Assert.False(next.NoticeAccepted);
+            next.AcceptNotice();
+            next.SetPreferences("zh-Hans", "dark", false, true);
+        }
+        await using var reopened = new Workspace(path);
+        Assert.True(reopened.NoticeAccepted);
+        Assert.False(reopened.Google.Configured);
+    }
+
+    [Fact]
+    public void ManualDesktopClientDoesNotLeakOrReplaceOnInvalidInput()
+    {
+        var dir = Path.Combine(temp, "manual");
+        var login = new GoogleLogin(dir);
+        Assert.False(login.Configured);
+        login.ImportDesktop(" " + ClientId, ClientSecret + "\n");
+        var file = Path.Combine(dir, "desktop.dat");
+        var saved = File.ReadAllText(file);
+        Assert.DoesNotContain(ClientSecret, saved);
+        Assert.DoesNotContain(ClientId, saved);
+        var decoded = JsonSerializer.Deserialize<DesktopClient>(UserSecret.Unprotect(saved)!);
+        Assert.Equal(new DesktopClient(ClientId, ClientSecret), decoded);
+        Assert.Throws<DriveException>(() => login.ImportDesktop(ClientId, " "));
+        Assert.Throws<DriveException>(() => login.ImportDesktop("https://wrong.apps.googleusercontent.com", ClientSecret));
+        Assert.Throws<DriveException>(() => login.ImportDesktop(".apps.googleusercontent.com", ClientSecret));
+        Assert.Throws<DriveException>(() => login.ImportDesktop("""{"web":{}}"""));
+        Assert.Equal(saved, File.ReadAllText(file));
+    }
+
     private const string Revision = "rev-ABC";
     private const string Root = "KittyRoot";
     private const string Token = "synthetic-token";

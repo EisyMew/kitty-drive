@@ -67,15 +67,24 @@ public sealed class GoogleLogin
             var app = data.RootElement.GetProperty("installed");
             var id = app.GetProperty("client_id").GetString();
             var secret = app.GetProperty("client_secret").GetString();
-            if (id is { Length: < 512 } && id.EndsWith(".apps.googleusercontent.com", StringComparison.Ordinal)
-                && !id.Any(char.IsWhiteSpace) && !string.IsNullOrWhiteSpace(secret) && secret.Length < 2048)
-            {
-                Save(credentials, new DesktopClient(id, secret));
-                return;
-            }
+            ImportDesktop(id ?? "", secret ?? "");
+            return;
         }
         catch (Exception ex) when (ex is InvalidOperationException or JsonException or KeyNotFoundException) { }
         throw new DriveException("Credentials");
+    }
+
+    public void ImportDesktop(string clientId, string clientSecret)
+    {
+        if (login != null) throw new DriveException("DisconnectFirst");
+        var id = clientId.Trim();
+        var secret = clientSecret.Trim();
+        const string suffix = ".apps.googleusercontent.com";
+        if (id.Length <= suffix.Length || id.Length >= 512 || !id.EndsWith(suffix, StringComparison.Ordinal) ||
+            id[..^suffix.Length].Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_')) ||
+            secret.Length is 0 or >= 2048 || secret.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)))
+            throw new DriveException("Credentials");
+        Save(credentials, new DesktopClient(id, secret));
     }
 
     public void SignOut()

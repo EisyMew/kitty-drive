@@ -171,6 +171,16 @@
           <Button Grid.Column="2" x:Name="ClientButton" Style="{StaticResource Touch}" Click="ImportClick" k:Words.Key="ImportClient"/>
           <Button Grid.Column="2" x:Name="LogoutButton" Style="{StaticResource Touch}" Click="LogoutClick" k:Words.Key="Logout"/>
          </Grid>
+         <Expander x:Name="ClientGuide" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" k:Words.Key="ClientSetup">
+          <StackPanel Spacing="8">
+           <TextBlock k:Words.Key="PersonalHelp" TextWrapping="Wrap"/>
+           <HyperlinkButton k:Words.Key="PersonalLink" NavigateUri="https://console.cloud.google.com/auth/overview/personal"/>
+           <TextBlock k:Words.Key="ApiHelp" TextWrapping="Wrap"/>
+           <HyperlinkButton k:Words.Key="ApiLink" NavigateUri="https://console.cloud.google.com/apis/library/drive.googleapis.com"/>
+           <TextBlock k:Words.Key="ClientHelp" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+           <Button x:Name="ManualClient" k:Words.Key="ManualClient" Click="ManualClientClick"/>
+          </StackPanel>
+         </Expander>
          <StackPanel x:Name="AccountStorage" Visibility="Collapsed" Spacing="7">
           <Grid ColumnDefinitions="*,Auto">
            <TextBlock k:Words.Key="GoogleQuota" FontWeight="SemiBold" VerticalAlignment="Center"/>
@@ -283,8 +293,9 @@
         <Grid ColumnDefinitions="Auto,*" ColumnSpacing="15">
          <Image Source="ms-appx:///Assets/Kitty.png" Width="44" Height="44"/>
          <StackPanel Grid.Column="1" Spacing="5">
-          <TextBlock Text="Kitty Drive  ·  0.2.5" FontWeight="SemiBold"/>
+          <TextBlock x:Name="ProductVersion" FontWeight="SemiBold"/>
           <TextBlock k:Words.Key="Credits" Style="{StaticResource Muted}"/>
+          <HyperlinkButton k:Words.Key="NoticeTitle" Click="NoticeClick"/>
          </StackPanel>
         </Grid>
        </Border>

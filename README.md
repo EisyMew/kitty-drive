@@ -2,7 +2,9 @@
 
 Windows 11 x64 的 Google Drive 按需同步客户端。基于 [OpenCfDrive](https://github.com/dkgs2000/OpenCfDrive/tree/7bfb12a960725190b4a903ed2abc67ff77218549) 独立开发，保留上游 Git 历史，沿用 [MIT 许可证](LICENSE)。
 
-**0.2.12 预览版** 已在 Windows 上验证本机体验盘、系统右键菜单和双向同步流程。真实 Google Drive 接口以只读方式验证过，真实账号的上传、移动和删除仍待专项测试。请先用独立测试目录，不要直接连接重要文件。
+**0.2.13 预览版** 已在 Windows 上验证本机体验盘、系统右键菜单和双向同步流程。已用真实 Google Drive 隔离样例验证上传、取回云端修改、双向删除拦截及回收站恢复。请先用独立测试目录，不要直接连接重要文件。
+
+首次启动及声明更新后，需阅读并同意“同步风险与免责声明”才会开始或恢复同步。退出不会记录同意，可在设置中重看。请在同步目录之外保留独立备份。
 
 ## 先体验
 
@@ -29,7 +31,9 @@ Windows 11 x64 的 Google Drive 按需同步客户端。基于 [OpenCfDrive](htt
 
 ## 接入 Google Drive
 
-- 使用启用 Drive API 的 Google Cloud 项目，按 [Google 桌面 OAuth 指南](https://developers.google.com/identity/protocols/oauth2/native-app) 创建桌面客户端。把下载的 JSON 在 **连接** 页导入。客户端、令牌、账号以及同步数据都不随软件分发。
+1. 每位使用者自行创建桌面 OAuth 客户端。Kitty Drive 不提供共享 Client ID、密钥或令牌。使用要同步的账号打开 [Google 个人模式](https://console.cloud.google.com/auth/overview/personal)，选桌面应用，创建后立即下载 JSON 或保存 Client ID 和 Client Secret。
+2. 在同一项目启用 [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com)。在 **连接 → 个人 Google Cloud 客户端** 导入 JSON 或手动填写。保存的凭据由 Windows DPAPI 保护，原 JSON 仍由你保管，切勿上传到仓库或发给开发者。
+3. 在系统浏览器用项目创建者的账号登录。[个人模式](https://support.google.com/cloud/answer/15544987)只允许创建者使用，无需提交 OAuth 应用验证。已有 External / Internal 项目不能切换为个人模式，可以继续使用或另建项目。External Testing 下的 Drive 刷新令牌通常 [7 天后过期](https://developers.google.com/identity/protocols/oauth2#expiration)。组织管理政策仍然适用。
 - 先用 **登录并只读预检**。粘贴一个具体的 Drive 文件夹链接或 ID，选择独立的本机 NTFS 目录。预检读取目录和文件摘要，不写入云端。账号的根目录不可用。在“计算机”下选择的目录能否写入取决于该账号对具体项目的实际权限。
 - **授权双向同步** 会发起一次新的系统浏览器授权。预检请求 `drive.readonly`，双向同步请求 `drive`。这两种授权的范围都在账号层面。应用将文件操作限定在确认的目录树内，账号级变更流只请求文件与父目录标识、移除标志和分页游标。
 - 连接前先备份。**同一目录不能交给两个同步客户端管理**。先在原客户端解除该目录的同步，单纯暂停仍有恢复写入的可能。发现 `.tmp.driveupload` 或 `.tmp.drivedownload` 会阻止原地接入，不要为绕过检查而删除目录。排除项使用相对路径，每行一项。请排除整个 Cryptomator 保险库目录。

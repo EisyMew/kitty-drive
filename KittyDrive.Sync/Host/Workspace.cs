@@ -8,7 +8,7 @@ namespace KittyDrive.Sync.Host;
 public sealed record DriveProfile(string Key, string Root, string Label, string[] Exclusions, string FolderId,
     string AccountId, bool Demo, bool Paused = false, int DeleteThreshold = 1, bool PreviewQuota = false);
 public sealed record Preferences(string Language = "system", string Theme = "system", bool Motion = true,
-    bool ToTray = true, DriveProfile? Drive = null, string Backdrop = "mica-alt");
+    bool ToTray = true, DriveProfile? Drive = null, string Backdrop = "mica-alt", int NoticeVersion = 0);
 public sealed record Review(DriveProfile Profile, IntakePlan Plan, CloudCapacity? Capacity);
 
 /// <summary>The UI and tray share one owner. Closing the window never starts another provider or another watcher.</summary>
@@ -75,6 +75,10 @@ public sealed class Workspace : IAsyncDisposable
 
     public void SetPreferences(string language, string theme, bool motion, bool tray, string? backdrop = null) =>
         Update(p => p with { Language = language, Theme = theme, Motion = motion, ToTray = tray, Backdrop = backdrop ?? p.Backdrop });
+
+    private const int CurrentNotice = 1;
+    public bool NoticeAccepted => Settings.NoticeVersion >= CurrentNotice;
+    public void AcceptNotice() => Update(p => p with { NoticeVersion = CurrentNotice });
 
     private void SetProfile(DriveProfile? profile) => Update(p => p with { Drive = profile });
 

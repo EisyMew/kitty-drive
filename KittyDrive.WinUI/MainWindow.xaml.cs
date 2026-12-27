@@ -56,6 +56,8 @@ public sealed partial class MainWindow : Window
         model.Translate = key => T(key);
         this.test = test;
         InitializeComponent();
+        ProductVersion.Text = "Kitty Drive  ·  " + typeof(MainWindow).Assembly.GetName().Version?.ToString(3);
+        ClientGuide.IsExpanded = !model.Google.Configured;
         explorer = new ExplorerStatus(() => DispatcherQueue.TryEnqueue(BringToFront));
         try { explorer.Register(); }
         catch (Exception) when (!test) { /* A portable copy can run without the package extension. */ }
@@ -172,8 +174,21 @@ public sealed partial class MainWindow : Window
             return;
         }
 #endif
+        if (!model.NoticeAccepted)
+        {
+            Navigation.IsEnabled = false;
+            if (loaded) DispatcherQueue.TryEnqueue(FirstNotice);
+            else Shell.Loaded += (_, _) => DispatcherQueue.TryEnqueue(FirstNotice);
+            Activate();
+            return;
+        }
         if (background && tray is { Active: true }) AppWindow.Hide();
         else Activate();
+        StartSession();
+    }
+
+    private void StartSession()
+    {
         poll.Start();
         if (model.Profile is { Paused: false }) DispatcherQueue.TryEnqueue(async () => await ResumeAsync());
     }
@@ -194,7 +209,7 @@ public sealed partial class MainWindow : Window
         if (canClose || test) return;
         args.Cancel = true;
         if (closing) return;
-        if (!model.Settings.ToTray) _ = QuitAsync();
+        if (!model.NoticeAccepted || !model.Settings.ToTray) _ = QuitAsync();
         else if (tray is { Active: true }) AppWindow.Hide();
         else DispatcherQueue.TryEnqueue(OfferMinimize);
     }
@@ -233,6 +248,7 @@ public sealed partial class MainWindow : Window
     private void TrayCommand(TrayAction action)
     {
         if (closing) return;
+        if (!model.NoticeAccepted && action != TrayAction.Exit) { BringToFront(); return; }
         switch (action)
         {
             case TrayAction.Show: BringToFront(); break;

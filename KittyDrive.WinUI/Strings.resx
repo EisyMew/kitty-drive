@@ -79,7 +79,7 @@
   <data name="DeleteThreshold" xml:space="preserve"><value>Confirm folder deletions and batches of 5 or more items within a minute.</value></data>
   <data name="StartFirst" xml:space="preserve"><value>Connect Google Drive or try the playground first.</value></data>
   <data name="ImportClient" xml:space="preserve"><value>Import client JSON</value></data>
-  <data name="ClientMissing" xml:space="preserve"><value>Import a Google desktop OAuth client to get started.</value></data>
+  <data name="ClientMissing" xml:space="preserve"><value>Use your own Google Cloud desktop client.</value></data>
   <data name="ClientReady" xml:space="preserve"><value>Desktop client ready. Choose a sign-in option.</value></data>
   <data name="Logout" xml:space="preserve"><value>Sign out</value></data>
   <data name="SignInRead" xml:space="preserve"><value>Sign in for read-only preview</value></data>
@@ -87,7 +87,7 @@
   <data name="Reauthorize" xml:space="preserve"><value>Sign in again</value></data>
   <data name="ReadGranted" xml:space="preserve"><value>Read-only preview</value></data>
   <data name="WriteGranted" xml:space="preserve"><value>Two-way access granted</value></data>
-  <data name="AccessNote" xml:space="preserve"><value>Google grants access at the account level. Kitty Drive syncs only the folder you confirm. Checking a folder makes no changes.</value></data>
+  <data name="AccessNote" xml:space="preserve"><value>Read-only access covers your entire Drive. Two-way access allows reading, editing and deleting files across Drive. Kitty Drive syncs only the folder you confirm.</value></data>
   <data name="SelectFolders" xml:space="preserve"><value>Choose folders</value></data>
   <data name="CloudFolder" xml:space="preserve"><value>Google Drive folder link or ID</value></data>
   <data name="CloudHint" xml:space="preserve"><value>Paste a folder link from drive.google.com</value></data>
@@ -181,7 +181,7 @@
   <data name="DuplicateName" xml:space="preserve"><value>This folder contains names that Windows treats as identical. Rename one on Google Drive.</value></data>
   <data name="ReadOnly" xml:space="preserve"><value>The current grant is read-only.</value></data>
   <data name="Protected" xml:space="preserve"><value>This folder contains protected items. Exclude the whole folder.</value></data>
-  <data name="Credentials" xml:space="preserve"><value>Choose the original desktop client JSON from Google Cloud.</value></data>
+  <data name="Credentials" xml:space="preserve"><value>Check your desktop Client ID and Client Secret or import the original desktop client JSON.</value></data>
   <data name="DisconnectFirst" xml:space="preserve"><value>Disconnect the current drive before changing its account.</value></data>
   <data name="Consent" xml:space="preserve"><value>Google did not grant all required permissions.</value></data>
   <data name="WrongAccount" xml:space="preserve"><value>Sign in with the account originally linked to this folder.</value></data>
@@ -223,4 +223,19 @@
   <data name="PreviewShell" xml:space="preserve"><value>Test account storage in Explorer</value></data>
   <data name="PreviewInfo" xml:space="preserve"><value>Create a sample folder in Documents under Kitty Drive Playground. Kitty Drive reads your Google storage quota and does not upload the samples.</value></data>
   <data name="PreviewLabel" xml:space="preserve"><value>Google storage · local test files</value></data>
+  <data name="ClientSetup" xml:space="preserve"><value>Personal Google Cloud client</value></data>
+  <data name="PersonalHelp" xml:space="preserve"><value>1. Use the Google account you want to sync. Choose Desktop app in Personal mode, then download the JSON or save the Client ID and Client Secret before closing the page.</value></data>
+  <data name="PersonalLink" xml:space="preserve"><value>Create a personal OAuth client</value></data>
+  <data name="ApiHelp" xml:space="preserve"><value>2. Enable the Google Drive API in the same project. Import the JSON or enter the credentials here, then sign in with the account that created the project.</value></data>
+  <data name="ApiLink" xml:space="preserve"><value>Open Google Drive API settings</value></data>
+  <data name="ClientHelp" xml:space="preserve"><value>Use your own desktop client. Windows encrypts saved credentials for your user account. Protect the original JSON and never share secrets or tokens.</value></data>
+  <data name="ManualClient" xml:space="preserve"><value>Enter client credentials</value></data>
+  <data name="SaveClient" xml:space="preserve"><value>Save on this PC</value></data>
+  <data name="NoticeTitle" xml:space="preserve"><value>Sync risks and disclaimer</value></data>
+  <data name="RiskTitle" xml:space="preserve"><value>Keep a separate backup</value></data>
+  <data name="RiskDetails" xml:space="preserve"><value>Two-way sync propagates changes and deletions. Mistakes, software errors or cloud outages can overwrite files, cause data loss or prevent access. Online-only files have no complete local copy.</value></data>
+  <data name="Safeguards" xml:space="preserve"><value>Kitty Drive checks folders before connecting and asks before propagating deletions by default. These safeguards reduce risk but cannot guarantee recovery. Try a test folder first. Avoid syncing one folder with multiple clients.</value></data>
+  <data name="LiabilityTitle" xml:space="preserve"><value>Limitation of liability</value></data>
+  <data name="Liability" xml:space="preserve"><value>To the extent permitted by applicable law, developers and contributors are not liable for data loss, property damage, business interruption or other financial losses arising from use of or inability to use this software. This does not exclude or limit liability where prohibited by law.</value></data>
+  <data name="AcceptNotice" xml:space="preserve"><value>I have read and agree</value></data>
 </root>

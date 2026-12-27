@@ -38,7 +38,7 @@ public sealed partial class MainWindow
 
     private async Task RunAsync(string title, Func<CancellationToken, Task> job, bool cancelable = false)
     {
-        if (operation != null || closing || dialogOpen) return;
+        if (operation != null || closing || dialogOpen || (!test && !model.NoticeAccepted)) return;
         Message.IsOpen = false;
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         operation = cancel;
@@ -183,6 +183,7 @@ public sealed partial class MainWindow
             if (source == null) return;
             if (new FileInfo(source.Path).Length > 65536) throw new DriveException("Credentials");
             model.Google.ImportDesktop(await File.ReadAllTextAsync(source.Path, ct));
+            ClientGuide.IsExpanded = false;
             InvalidatePreview();
         });
     }

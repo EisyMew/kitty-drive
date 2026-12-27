@@ -179,7 +179,7 @@ public sealed partial class MainWindow
         AccountDetail.Text = account == null ? T(model.Google.Configured ? "ClientReady" : "ClientMissing")
             : T(account.Writable ? "WriteGranted" : "ReadGranted");
         LogoutButton.Visibility = Show(account != null && drive == null);
-        ClientButton.Visibility = Show(account == null);
+        ClientButton.Visibility = ManualClient.Visibility = Show(account == null && drive == null);
         GoogleButton.Visibility = Show(drive == null && account == null);
         LoginChoices.Visibility = Show(drive?.Demo != true && model.Google.Configured && model.Session == null);
         AuthorizeButton.Content = T(account?.Writable == true ? "Reauthorize" : "SignInWrite");
