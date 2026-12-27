@@ -560,29 +560,55 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>What rclone names an upload in its progress. Drives can share an rclone that the user runs.</summary>
     private string UploadGroup(long transfer) => $"{SyncStatePaths.NameOf(_syncRootPath)}/{transfer}";
 
+    // The UI has the live entries in TransferLog. Only its short, cosmetic
+    // history is buffered, never the journal, sync metadata or recovery data.
+    private readonly List<Transfer> _recentUploads = [];
+    private long _lastHistoryWrite;
+
     private void KeepTransfer(Transfer ended)
     {
+        lock (_recentUploads)
+        {
+            _recentUploads.Add(ended);
+            if (ended is { Kind: TransferKind.Upload, State: TransferState.Done } && _policy != null &&
+                _uploadBatch?.Snapshot().TotalFiles >= 32 && _recentUploads.Count < 16 &&
+                Environment.TickCount64 - _lastHistoryWrite < 500)
+                return;
+            FlushHistory();
+        }
+    }
+
+    private void FlushHistory()
+    {
+        if (_recentUploads.Count == 0) return;
         try
         {
-            _store.AddTransfer(ended, TransferLog.Capacity);
+            _store.AddTransfers(_recentUploads, TransferLog.Capacity);
         }
         catch (Exception ex)
         {
-            // Shown until the service stops, only not kept. Whatever it was:
-            // a file that arrived must not count as failed for its line here.
-            _log?.Invoke($"Could not keep '{ended.Path}' in the list of recent files: {ex.Message}");
+            _log?.Invoke($"Could not persist recent transfers: {ex.Message}");
+        }
+        finally
+        {
+            _recentUploads.Clear();
+            _lastHistoryWrite = Environment.TickCount64;
         }
     }
 
     private void RemoveTransfer(Transfer gone)
     {
-        try
+        lock (_recentUploads)
         {
-            _store.RemoveTransfer(gone);
-        }
-        catch (Exception ex)
-        {
-            _log?.Invoke($"Could not take '{gone.Path}' out of the list of recent files: {ex.Message}");
+            FlushHistory();
+            try
+            {
+                _store.RemoveTransfer(gone);
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"Could not take '{gone.Path}' out of the list of recent files: {ex.Message}");
+            }
         }
     }
 
@@ -1504,8 +1530,37 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         RecordMovedWithFolders();
         var pending = _changes.Pending();
+        if (_policy != null)
+        {
+            var settled = LocalChangePlanner.SettledForPlan(pending, DateTimeOffset.UtcNow);
+            if (settled.Count != pending.Count)
+            {
+                _scheduler?.RequestLocalRun();
+                pending = settled;
+                if (pending.Count == 0)
+                {
+                    ChangesCounted();
+                    return;
+                }
+            }
+        }
         FinishFolderDeletes(pending);
-        var plan = LocalChangePlanner.Plan(pending, this, DateTimeOffset.UtcNow);
+        Dictionary<long, string>? saves = null;
+        if (_policy != null && pending.Any(c => c.Kind == LocalChangeKind.Renamed &&
+            (c.LocalPath.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
+             c.NewLocalPath!.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))))
+        {
+            using var lookup = _store.OpenLocalLookup();
+            bool Synced(string path) => File.Exists(path) && !HasUnsyncedLocalChanges(path, lookup);
+            var verify = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            saves = LocalChangePlanner.EditorSaves(pending, this, lookup.Find, Synced, verify);
+            bool restored = false;
+            foreach (var path in verify)
+                restored |= await TryRestorePlaceholderAsync(path, lookup.Find(path), cancellationToken, pending)
+                    .ConfigureAwait(false);
+            if (restored) saves = LocalChangePlanner.EditorSaves(pending, this, lookup.Find, Synced);
+        }
+        var plan = LocalChangePlanner.Plan(pending, this, DateTimeOffset.UtcNow, saves);
         foreach (var dropped in plan.Dropped)
         {
             if (dropped.Reason is not null)
@@ -1528,18 +1583,27 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // disk once per file: the same uploads are marked as waiting below.
         var changedUploads = new List<PlannedItem>(plan.Uploads.Count);
         var echoed = new List<LocalChange>();
-        foreach (var file in plan.Uploads)
+        // Reuse the lookup, not a read transaction. One temporary-file rename
+        // must not turn an entire root's conversion echoes into overwrites.
+        using (var lookup = _policy != null && plan.Uploads.Count > 0 ? _store.OpenLocalLookup() : null)
         {
-            if (HasUnsyncedLocalChanges(file.LocalPath)) changedUploads.Add(file);
-            else if (_policy != null && plan.Steps.Count == 0 && !_retries.Has(file.LocalPath) && File.Exists(file.LocalPath) &&
-                file.From.All(c => c.Kind == LocalChangeKind.Changed))
+            foreach (var file in plan.Uploads)
             {
-                // Conversion to a placeholder can echo the entire initial upload.
+                cancellationToken.ThrowIfCancellationRequested();
+                if (lookup == null || _retries.Has(file.LocalPath) ||
+                    file.From.Any(c => c.Kind != LocalChangeKind.Changed) ||
+                    _changes.IsPending(file.LocalPath) || !File.Exists(file.LocalPath) ||
+                    (HasUnsyncedLocalChanges(file.LocalPath, lookup) &&
+                     !await TryRestorePlaceholderAsync(file.LocalPath, lookup.Find(file.LocalPath), cancellationToken).ConfigureAwait(false)))
+                {
+                    changedUploads.Add(file);
+                    continue;
+                }
+
                 // Only acknowledge this snapshot. A later write has a newer sequence.
                 ClearStates(file.From, echo: true);
                 echoed.AddRange(file.From);
             }
-            else changedUploads.Add(file);
         }
         if (echoed.Count != 0) _changes.Complete(echoed);
         foreach (var path in plan.Steps.SelectMany(PathsOf)
@@ -1663,6 +1727,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         _uploadBatch = batch;
+        if (uploads.Count > 256) _itemStates.BulkSending(true);
         SetSending(steps);
         ChangesCounted();
         IDisposable? noListing = null;
@@ -1804,6 +1869,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             noListing?.Dispose();
             _beingSent.Clear(); // those that did not get their turn
             _uploadBatch = null;
+            _itemStates.BulkSending(false);
+            lock (_recentUploads) FlushHistory();
             SetSending(0);
             LookForUnsent();
         }
@@ -2075,9 +2142,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private void ClearStates(IReadOnlyList<LocalChange> from, bool echo = false)
     {
+        var hasOtherChange = _changes.OtherChangeCheck(from);
         foreach (var localPath in ChangedPaths(from).Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            if (!_changes.HasChangeFor(localPath, from) && !_notCopiedAside.ContainsKey(localPath))
+            if (!hasOtherChange(localPath) && !_notCopiedAside.ContainsKey(localPath))
             {
                 if (echo) _itemStates.ClearEcho(localPath);
                 else _itemStates.Clear(localPath);
@@ -2170,7 +2238,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             lock (_reporting)
             {
-                RecordMoved(LocalChanges.MovedWithFolder(_changes.Pending(), fileId, localPath, IsInNewFolder));
+                RecordMoved(LocalChanges.MovedWithFolder(_changes.Structural(), fileId, localPath, IsInNewFolder));
                 if (isDirectory)
                 {
                     RecordMovedWithFolders(localPath);
@@ -2186,7 +2254,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <summary>Before the delete of a folder is recorded: what went elsewhere with a new folder in it was moved, not deleted.</summary>
     private void RecordMovedWithFolders(string localFolder, bool isNameOfAnother = false) =>
         LocalChanges.MovedWithFolders(
-            _changes.Pending(), localFolder, isNameOfAnother ? null : folder => _store.GetWithFileIdIn(ServerPathFor(folder)), id => LocalFileVersion.FindIn(_syncRootPath, id), IsInNewFolder)
+            _changes.Structural(), localFolder, isNameOfAnother ? null : folder => _store.GetWithFileIdIn(ServerPathFor(folder)), id => LocalFileVersion.FindIn(_syncRootPath, id), IsInNewFolder)
             .ForEach(RecordMoved);
 
     /// <summary>Before a plan, which looks at the drive as it is now: that a new folder was moved is told only after it was.</summary>
@@ -2194,7 +2262,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         lock (_reporting)
         {
-            LocalChanges.MovedWithFolders(_changes.Pending(), id => LocalFileVersion.FindIn(_syncRootPath, id), IsInNewFolder).ForEach(RecordMoved);
+            LocalChanges.MovedWithFolders(_changes.Structural(), id => LocalFileVersion.FindIn(_syncRootPath, id), IsInNewFolder).ForEach(RecordMoved);
         }
     }
 
@@ -2228,7 +2296,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _conflicts.Renamed(oldLocalPath, newLocalPath);
         lock (_reporting)
         {
-            RecordMoved(LocalChanges.MovedWithFolder(_changes.Pending(), fileId, oldLocalPath, IsInNewFolder));
+            RecordMoved(LocalChanges.MovedWithFolder(_changes.Structural(), fileId, oldLocalPath, IsInNewFolder));
             _changes.Renamed(oldLocalPath, newLocalPath, remotePath, source, fileId);
         }
     }
@@ -3770,7 +3838,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// the remote keeps no hash or this version has none, for a file not all
     /// here, which reading would download, and for one that is not there.
     /// </summary>
-    private async Task<bool?> HasServerContentAsync(string localPath, string? serverHash)
+    private async Task<bool?> HasServerContentAsync(string localPath, string? serverHash, CancellationToken ct = default)
     {
         if (_capabilities.HashType is not { } hashType || serverHash is null ||
             CloudPlaceholderService.AttributesOf(localPath) is not { } attributes ||
@@ -3781,11 +3849,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         try
         {
-            var local = await Rc.HashLocalFileAsync(localPath, hashType).ConfigureAwait(false);
+            var local = await Rc.HashLocalFileAsync(localPath, hashType, ct).ConfigureAwait(false);
             return local is null ? null : FileVersions.SameHash($"{hashType}:{local}", serverHash);
         }
         catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or IOException or TaskCanceledException)
         {
+            ct.ThrowIfCancellationRequested();
             _log?.Invoke($"Could not hash '{RelativeOf(localPath)}' to compare it with the server's: {ex.Message}");
             return null;
         }
@@ -4047,11 +4116,47 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     internal static bool MayNotBeListedYet(DateTimeOffset sentAt, DateTimeOffset listedAt) => sentAt >= listedAt - ListingsLag;
 
+    // Unregistering a Cloud Files root leaves its downloaded files as plain
+    // files. They must not turn into a batch of thousands of overwrites on
+    // re-registration. Re-adopt only a byte-identical, tracked NTFS object.
+    // AdoptFile checks the change stamp and excludes writers on the handle
+    // used for conversion. A mismatch still goes through the overwrite gate.
+    private async ValueTask<bool> TryRestorePlaceholderAsync(string path, FileRecord? record, CancellationToken ct,
+        IReadOnlyList<LocalChange>? editorReplay = null)
+    {
+        if (record is not { IsDirectory: false, FileId: not 0, SyncedLocalState: { } synced, Hash: not null } ||
+            record.LocalPath != path ||
+            CloudPlaceholderService.AttributesOf(path) is not { } flags ||
+            (flags & (FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Offline |
+                      FileAttributes.Encrypted | RecallOnDataAccessAttribute)) != 0) return false;
+
+        using var quiet = await _itemStates.BeginReadAsync(path, ct).ConfigureAwait(false);
+        if (LocalFileVersion.ReviewStamp(path) is not { } stamp ||
+            stamp.Version.FileId != record.FileId || stamp.Version.Length != synced.Size ||
+            stamp.Version.WriteUtc != synced.WriteUtc ||
+            await HasServerContentAsync(path, record.Hash, ct).ConfigureAwait(false) != true)
+            return false;
+        ct.ThrowIfCancellationRequested();
+        // Only a fully matched, pre-restart backup sequence may itself
+        // be pending here. A later edit or ancestor operation invalidates it.
+        if (editorReplay == null ? _changes.IsPending(path) :
+            _changes.HasChangeFor(path, editorReplay) || _changes.IsPending(Path.GetDirectoryName(path)!))
+            return false;
+        var state = _placeholders.AdoptFile(path, CloudPlaceholderService.BuildFileIdentity(record.RemotePath),
+            stamp.Version, stamp.ChangeTime);
+        if (state is not { IsPlaceholder: true, InSync: true, Partial: false } || state.FileId != record.FileId)
+            return false;
+        _itemStates.ConvertedNewFile(path);
+        return true;
+    }
+
     /// <summary>
     /// True when the local file holds something the server does not have: a
     /// placeholder edited since it was last in sync, or a plain local file.
     /// </summary>
-    private bool HasUnsyncedLocalChanges(string localPath)
+    private bool HasUnsyncedLocalChanges(string localPath) => HasUnsyncedLocalChanges(localPath, null);
+
+    private bool HasUnsyncedLocalChanges(string localPath, SqliteMetadataStore.LocalLookup? lookup)
     {
         if (!File.Exists(localPath))
         {
@@ -4059,7 +4164,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
 
         var state = _placeholders.QueryState(localPath);
-        return !state.IsPlaceholder || !state.InSync || !MatchesLastSync(localPath, _store.GetByLocalPath(localPath));
+        if (!state.IsPlaceholder || !state.InSync) return true;
+        var record = lookup == null ? _store.GetByLocalPath(localPath) : lookup.Find(localPath);
+        return !MatchesLastSync(localPath, record);
     }
 
     /// <summary>
@@ -4077,8 +4184,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return true;
         }
 
-        var info = new FileInfo(localPath);
-        return info.Exists && info.Length == synced.Size && info.LastWriteTimeUtc == synced.WriteUtc;
+        // Editors can replace a document and restore its original timestamp.
+        // A different NTFS object cannot inherit the old one's acknowledgement.
+        var version = LocalFileVersion.At(localPath);
+        return version is { } current && current.Length == synced.Size && current.WriteUtc == synced.WriteUtc &&
+               (record.FileId == 0 || record.FileId == current.FileId);
     }
 
     private bool IsProviderWrite(string localPath)
@@ -4464,7 +4574,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // that same move as delete-old + create-new. It only matters for
             // what is no placeholder yet. That can be a new folder with the name
             // of one that Cloud Files reported.
-            RecordMovedWithFolders(localPath, isNameOfAnother: _changes.Pending().Any(c => c.FileId != 0 && LocalChanges.Same(c.LocalPath, localPath)));
+            RecordMovedWithFolders(localPath, isNameOfAnother: _changes.Structural().Any(c => c.FileId != 0 && LocalChanges.Same(c.LocalPath, localPath)));
             if (record is { IsPlaceholder: true })
             {
                 return;
@@ -4491,7 +4601,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // Cloud Files reports every rename of a placeholder (NOTIFY_RENAME,
         // with its state from before the rename). Files that are not
         // placeholders yet are the watcher's.
-        if (_placeholders.QueryState(newLocalPath).IsPlaceholder)
+        // The watcher needs the placeholder tag only. Opening the new file
+        // for its ID can race the next ReplaceFile operation on that name.
+        if (_placeholders.QueryState(newLocalPath, includeId: false).IsPlaceholder)
         {
             return;
         }
@@ -4500,6 +4612,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _conflicts.Renamed(oldLocalPath, newLocalPath);
         _conflicts.Found(newLocalPath);
         var record = _store.GetByLocalPath(oldLocalPath);
+        if (_policy != null && record == null && File.Exists(newLocalPath) &&
+            _changes.RepeatEditorSave(oldLocalPath, newLocalPath)) return;
         _changes.Renamed(oldLocalPath, newLocalPath, record?.RemotePath ?? RelativeOf(oldLocalPath), null);
     }
 
@@ -5168,7 +5282,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         if (!_placeholders.QueryState(localPath).IsPlaceholder)
         {
             var converted = _placeholders.ConvertToPlaceholder(localPath, CloudPlaceholderService.BuildFileIdentity(remotePath), markInSync: true);
-            if (converted && _policy != null && !_changes.HasMoveOrDelete)
+            if (converted && _policy != null && !_changes.IsPending(localPath) && !_changes.IsPendingIn(localPath))
                 _itemStates.ConvertedNewFolder(localPath);
         }
 
@@ -5345,7 +5459,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         foreach (var file in unsynced)
         {
             if (fresh && _policy != null) _itemStates.FirstWait(file);
-            else _itemStates.WaitingToUpload(file);
+            // A manual rescan can see a file in the middle of ReplaceFile.
+            // Its settled plan will publish the hint if it still exists.
+            else if (_policy == null || (!file.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) &&
+                     !_changes.IsPendingAt(file))) _itemStates.WaitingToUpload(file);
             _conflicts.Found(file);
             files++;
         }
@@ -5370,7 +5487,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private int? DiscoverRenames(IEnumerable<string> localPaths)
     {
         // What the server is yet to be told of, but for what Windows refused.
-        var waiting = _changes.Pending().Where(c => c.Kind != LocalChangeKind.Changed).ToList();
+        var waiting = _changes.Structural();
         var plan = LocalChangePlanner.Plan(waiting, this, DateTimeOffset.UtcNow + LocalChangePlanner.LeaveTimeout);
         var refused = plan.Dropped.Where(d => d.Reason is not null).SelectMany(d => d.Changes).Concat(plan.Later).ToHashSet();
 
@@ -5455,11 +5572,24 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         // A plain file still as it was last synced (unregistering leaves
         // downloaded files so): made a placeholder again, not sent again.
-        if (!state.IsPlaceholder && record is { IsDirectory: false, SyncedLocalState: not null } && MatchesLastSync(localPath, record))
+        if (!state.IsPlaceholder && record is { IsDirectory: false, SyncedLocalState: not null } &&
+            MatchesLastSync(localPath, record))
         {
-            _placeholders.ConvertToPlaceholder(localPath, CloudPlaceholderService.BuildFileIdentity(record.RemotePath), markInSync: true);
-            ClearState(localPath);
-            return false;
+            // Retries and uploads with structural changes bypass the early
+            // echo filter. Use the same handle-checked adoption here too.
+            if (_policy == null)
+            {
+                if (!_placeholders.ConvertToPlaceholder(localPath, CloudPlaceholderService.BuildFileIdentity(record.RemotePath),
+                        markInSync: true, unchangedFrom: version))
+                    throw new IOException("File changed before placeholder conversion.");
+                ClearState(localPath);
+                return false;
+            }
+            if (await TryRestorePlaceholderAsync(localPath, record, cancellationToken).ConfigureAwait(false))
+            {
+                ClearState(localPath);
+                return false;
+            }
         }
 
         // Sent only over the version this client last saw, or where the
@@ -5471,7 +5601,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var remoteDirectory = remoteFile.Contains('/')
             ? remoteFile[..remoteFile.LastIndexOf('/')]
             : string.Empty;
-        if (record is { IsDirectory: false }) _policy?.SaveRevision(localPath);
+        using var quiet = _policy != null && version.Length >= 2 * 1024 * 1024
+            ? await _itemStates.BeginReadAsync(localPath, cancellationToken).ConfigureAwait(false) : null;
+        using var revision = record is { IsDirectory: false } && _policy != null
+            ? await _policy.PrepareRevisionAsync(localPath, cancellationToken).ConfigureAwait(false) : null;
         var transfer = _transfers.Begin(TransferKind.Upload, relative, info.Length);
 
         // The version this is about: the one whose last upload ended in doubt,
@@ -5616,7 +5749,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             // Windows verified the exact version through the handle. A watcher
             // echo may keep the journal entry alive until the next pass. Retire
             // its old waiting icon now, without consuming any newer write.
-            if (_policy != null && !wasPlaceholder && !_changes.HasMoveOrDelete)
+            if (_policy != null && !wasPlaceholder && !_changes.IsPending(localPath))
             {
                 if (newFile) _itemStates.ConvertedNewFile(localPath);
                 else _itemStates.Clear(localPath);

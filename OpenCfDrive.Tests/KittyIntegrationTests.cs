@@ -37,6 +37,39 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
     }
 
     [Fact]
+    public async Task EditorReplacementWithSameSizeAndTimeUploadsOnlyTheNewDocument()
+    {
+        for (int i = 0; i < 48; ++i) File.WriteAllText(Path.Combine(Root, $"{i}.txt"), "draft");
+        await StartAsync();
+        await Until(() => Directory.GetFiles(Cloud).Length == 48);
+        var original = File.GetLastWriteTimeUtc(Path.Combine(Root, "0.txt"));
+        await UserAction("""
+            $old = [IO.File]::GetLastWriteTimeUtc('0.txt')
+            for ($i=1; $i -le 20; ++$i) {
+                [IO.File]::WriteAllBytes('writing.tmp',[Text.Encoding]::ASCII.GetBytes(('v{0:0000}' -f $i)))
+                [IO.File]::SetLastWriteTimeUtc('writing.tmp',$old)
+                [IO.File]::Replace('writing.tmp','0.txt',[System.Management.Automation.Language.NullString]::Value)
+            }
+            """);
+        Assert.Equal(original, File.GetLastWriteTimeUtc(Path.Combine(Root, "0.txt")));
+        await Sync();
+        var db = new SqliteMetadataStore(Options.StateFile);
+        await Until(() => File.ReadAllText(Path.Combine(Cloud, "0.txt")) == "v0020");
+        await Sync();
+        try { await Until(() => db.GetPendingChanges().Count == 0 && session!.Policy.Waiting.Length == 0); }
+        catch
+        {
+            foreach (var row in db.GetPendingChanges()) output.WriteLine($"left {row.Kind} {row.RemotePath} {Path.GetFileName(row.LocalPath)} -> {Path.GetFileName(row.NewLocalPath)} id={row.FileId}");
+            foreach (var hold in session!.Policy.Waiting) output.WriteLine($"hold {hold.Scope} {string.Join(",",hold.Paths)}");
+            throw;
+        }
+        Assert.Empty(session!.Policy.Waiting);
+        Assert.Equal(48, Directory.GetFiles(Cloud).Length);
+        Assert.Equal(48, Directory.GetFiles(Root).Length);
+        Assert.Equal("v0020", File.ReadAllText(Path.Combine(Root, "0.txt")));
+    }
+
+    [Fact]
     public async Task SafetyBatchRequiresUnchangedVersionsAndSingleUseConsent()
     {
         var paths = Enumerable.Range(0, 32).Select(i => Path.Combine(Root, $"音乐 {i}.txt")).ToArray();
@@ -78,6 +111,169 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
         Assert.Equal("RecoveryCorrupt", Assert.Throws<DriveException>(() => store.Restore(item, Root)).Code);
         Assert.Empty(Directory.GetFiles(Root, "*.part"));
         Assert.Empty(store.List(kind: CopyKind.Unsent));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReconnectWithReplaceFileNotificationsRecoversTheLatestVersion(bool edited)
+    {
+        const string name = "draft.txt";
+        var target = Path.Combine(Root, name);
+        var other = Path.Combine(Root, "other.txt");
+        File.WriteAllText(target, "v0260");
+        File.WriteAllText(other, "other");
+        await StartAsync();
+        await Until(() => Directory.GetFiles(Cloud).Length == 2);
+        await Sync();
+        await session!.DisposeAsync();
+        session = null;
+        DrivePolicy.Unregister(Root);
+        var db = new SqliteMetadataStore(Options.StateFile);
+        var time = File.GetLastWriteTimeUtc(target);
+        if (edited)
+        {
+            var input = Path.Combine(Root, "writing.tmp");
+            File.WriteAllText(input, "v0900");
+            File.SetLastWriteTimeUtc(input, time);
+            File.Replace(input, target, null);
+            db.AddPendingChange(PendingChangeKind.Rename, "writing.tmp", input, target);
+        }
+        // One orphan and twelve completed moves. Deletion of the scratch
+        // can be observed before the document is moved into it.
+        for (int i = 0; i < 13; ++i)
+        {
+            string backup = name + $"~RF{i:x7}.TMP";
+            string path = Path.Combine(Root, backup);
+            db.AddPendingChange(PendingChangeKind.Delete, backup, path);
+            if (i > 0) db.AddPendingChange(PendingChangeKind.Rename, name, target, path);
+        }
+        Assert.Equal(edited ? 26 : 25, db.GetPendingChanges().Count);
+        lock (log) log.Clear();
+        policy.Register(Root, Guid.NewGuid(), Guid.NewGuid(), Options.Label);
+        await StartAsync(reopen: true);
+        await Until(() => db.GetPendingChanges().Count == 0 && session!.Policy.Waiting.Length == 0);
+        await Sync();
+        Assert.Empty(session!.RecentErrors);
+        foreach (var folder in new[] { Root, Cloud })
+        {
+            Assert.Equal(2, Directory.GetFiles(folder).Length);
+            Assert.Equal(edited ? "v0900" : "v0260", File.ReadAllText(Path.Combine(folder, name)));
+            Assert.Equal("other", File.ReadAllText(Path.Combine(folder, "other.txt")));
+        }
+        lock (log)
+        {
+            Assert.DoesNotContain(log, entry => entry.StartsWith("Deleted remote ", StringComparison.Ordinal));
+            Assert.Equal(edited ? 1 : 0, log.Count(entry => entry.StartsWith("Uploaded 'draft.txt'", StringComparison.Ordinal)));
+        }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(32)]
+    public async Task ReattachedPlainFilesOnlyCountRealEditsTowardsTheOverwriteLimit(int edits)
+    {
+        var names = Enumerable.Range(0, 48).Select(i => $"note-{i}.txt").ToArray();
+        foreach (var name in names) File.WriteAllText(Path.Combine(Root, name), "old");
+        await StartAsync();
+        await Until(() => Directory.GetFiles(Cloud).Length == names.Length);
+        await Sync();
+        await session!.DisposeAsync();
+        session = null;
+        DrivePolicy.Unregister(Root);
+        foreach (var name in names.Take(edits))
+        {
+            var path = Path.Combine(Root, name);
+            var before = LocalFileVersion.At(path)!.Value;
+            File.WriteAllText(path, "new");
+            File.SetLastWriteTimeUtc(path, before.WriteUtc);
+            Assert.Equal(before, LocalFileVersion.At(path));
+        }
+        policy.Register(Root, Guid.NewGuid(), Guid.NewGuid(), Options.Label);
+        await StartAsync(reopen: true);
+        if (edits == 32)
+        {
+            await Until(() => session!.Policy.Waiting.Length > 0);
+            var held = Assert.Single(session!.Policy.Waiting);
+            Assert.True(held.Overwrites);
+            Assert.Equal(names.Take(edits).Order(), held.Paths.Order());
+        }
+        else
+        {
+            await Until(() => File.ReadAllText(Path.Combine(Cloud, names[0])) == "new");
+            Assert.Empty(session!.Policy.Waiting);
+        }
+        var cf = new CloudPlaceholderService();
+        foreach (var name in names.Skip(edits))
+            Assert.True(cf.QueryState(Path.Combine(Root, name)).InSync);
+        foreach (var name in names)
+        {
+            Assert.Equal(edits == 1 && name == names[0] ? "new" : "old", File.ReadAllText(Path.Combine(Cloud, name)));
+            Assert.Equal(names.Take(edits).Contains(name) ? "new" : "old", File.ReadAllText(Path.Combine(Root, name)));
+        }
+    }
+
+    [Fact]
+    public async Task LargeLabCopyLetsAnEditorSaveAndNeverPublishesMixedBlocks()
+    {
+        var store = new RecoveryStore(Path.Combine(home, "History"));
+        using var backend = new LabBackend(Lab, policy) { Recovery = store };
+        var path = Path.Combine(Root, "editing.bin");
+        var target = Path.Combine(Cloud, "editing.bin");
+        var scratch = Path.Combine(Lab, "Partial");
+        using (var f = File.Create(path)) f.SetLength(48 * 1024 * 1024);
+        var original = File.GetLastWriteTimeUtc(path);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var transfer = backend.UploadFileAsync("", "", path, stop.Token);
+        try
+        {
+            while (!transfer.IsCompleted && !Directory.EnumerateFiles(scratch).Any(p => new FileInfo(p).Length > 0))
+                await Task.Delay(1, stop.Token);
+            Assert.False(transfer.IsCompleted);
+            // The first block has already been copied. An exclusive writer
+            // must be able to save between blocks, even on a saturated disk.
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    using var editor = File.Open(path, FileMode.Open, FileAccess.Write, FileShare.None);
+                    editor.WriteByte(42);
+                    break;
+                }
+                catch (IOException) when (attempt < 100 && !transfer.IsCompleted) { await Task.Delay(1, stop.Token); }
+            }
+            File.SetLastWriteTimeUtc(path, original);
+            await Assert.ThrowsAnyAsync<IOException>(() => transfer);
+            Assert.False(File.Exists(target));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
+            Assert.Empty(store.List(kind: CopyKind.Unsent));
+            await backend.UploadFileAsync("", "", path, stop.Token);
+            Assert.Equal(new FileInfo(path).Length, new FileInfo(target).Length);
+            using var copy = File.OpenRead(target);
+            Assert.Equal(42, copy.ReadByte());
+        }
+        finally
+        {
+            stop.Cancel();
+            try { await transfer; }
+            catch (Exception ex) when (ex is IOException or OperationCanceledException) { }
+        }
+    }
+
+    [Fact]
+    public async Task LargeLabFailureRecoversOnlyACompleteImage()
+    {
+        var store = new RecoveryStore(Path.Combine(home, "History"));
+        using var backend = new LabBackend(Lab, policy) { Recovery = store };
+        var path = Path.Combine(Root, "busy.bin");
+        using (var f = File.Create(path)) { f.SetLength(5 * 1024 * 1024); f.WriteByte(81); }
+        Directory.CreateDirectory(Path.Combine(Cloud, "busy.bin"));
+        await Assert.ThrowsAnyAsync<IOException>(() => backend.UploadFileAsync("", "", path));
+        File.WriteAllText(path, "new");
+        var record = Assert.Single(store.List(kind: CopyKind.Unsent));
+        using var restored = File.OpenRead(store.Restore(record, Root));
+        Assert.Equal(5 * 1024 * 1024, restored.Length);
+        Assert.Equal(81, restored.ReadByte());
     }
 
     [Fact]

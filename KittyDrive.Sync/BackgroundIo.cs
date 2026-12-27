@@ -11,9 +11,57 @@ internal static class BackgroundIo
     private static readonly SemaphoreSlim singleWriter = new(1);
     private static long next, until, nextSmall, writesUntil, pressureUntil;
     private static readonly SemaphoreSlim copyGate = new(1, 1);
-    private static long nextCopy, copyingUntil;
+    private static long nextCopy, copyingUntil, smallUntil, lastFastBurst;
     private static int previousInterval;
     internal const int CopyBlock = 2 * 1024 * 1024;
+    // Three pending 16 MiB flushes can monopolize a slow disk even
+    // after all producers have been told to pause. Allow only one block
+    // writer at a time, and shrink its next write as soon as it slows.
+    private static readonly SemaphoreSlim imageWriter = new(1, 1);
+    private static long slowWriteUntil, writeBackUntil;
+    private static long shortWrites, slowWrites;
+    internal static long ShortWrites => Interlocked.Read(ref shortWrites);
+    internal static long SlowWrites => Interlocked.Read(ref slowWrites);
+
+    internal static bool WriteBackPressure(double queue, double latency) =>
+        latency >= 0.004 || (queue >= 2 && latency >= 0.002);
+
+    internal static int WriteWindow(bool stressed) => stressed ? 256 * 1024 : 4 * 1024 * 1024;
+
+    internal static async ValueTask WriteBlockAsync(FileStream output, ReadOnlyMemory<byte> block, long offset,
+        long length, CancellationToken ct)
+    {
+        await imageWriter.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            while (!block.IsEmpty)
+            {
+                ct.ThrowIfCancellationRequested();
+                var now = Environment.TickCount64;
+                bool pressured = now < slowWriteUntil || now < Volatile.Read(ref writeBackUntil) ||
+                    now < Volatile.Read(ref pressureUntil);
+                if (pressured) Interlocked.Increment(ref shortWrites);
+                int window = WriteWindow(pressured);
+                int size = Math.Min(block.Length, window - (int)(offset % window));
+                long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                await output.WriteAsync(block[..size], ct).ConfigureAwait(false);
+                offset += size;
+                block = block[size..];
+                if (offset == length || offset % window == 0) output.Flush(true);
+
+                // PDH is sampled asynchronously and may not be available.
+                // React to the actual write as well, including the flush.
+                var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                if (elapsed >= 8)
+                {
+                    Interlocked.Increment(ref slowWrites);
+                    slowWriteUntil = Environment.TickCount64 + 1500;
+                    if (!block.IsEmpty) await Task.Delay(1, ct).ConfigureAwait(false);
+                }
+            }
+        }
+        finally { imageWriter.Release(); }
+    }
     private static nint query, throughput, latency, writes, queueLength;
     private static long stalledUntil;
     private static long throttled, waits;
@@ -93,14 +141,28 @@ internal static class BackgroundIo
                 var total = Read(throughput);
                 // Sample faster only while streaming. Distinguish a read +
                 // write burst (a foreground copy) from our own cached writes.
-                if (Environment.TickCount64 < Volatile.Read(ref copyingUntil)) retry = 75;
+                var now = Environment.TickCount64;
+                bool streaming = now < Volatile.Read(ref copyingUntil);
+                bool small = now < Volatile.Read(ref smallUntil);
+                if (streaming || small) retry = 75;
                 var writeSpeed = writes != 0 ? Read(writes) : 0;
                 // With no completions both throughput and measured latency
                 // can fall to zero even though the device is backlogged.
-                var stalled = queueLength != 0 && QueueStalled(Read(queueLength), total);
-                var pressure = stalled || CopyPressure(total, writeSpeed, slow);
-                var protectWrites = pressure || writeSpeed >= 128 * 1024 * 1024;
-                var expiry = Environment.TickCount64 + (pressure ? 900 : 450);
+                var queued = queueLength == 0 ? 0 : Read(queueLength);
+                var stalled = QueueStalled(queued, total);
+                var burst = CopyPressure(total, writeSpeed, slow);
+                // A 16 MiB flush can briefly look like a competing copy.
+                // Give way immediately but reserve the deep backoff for a
+                // backlog, slow operation or consecutive high-rate samples.
+                var brief = burst && streaming && queueLength != 0 &&
+                    BriefFlush(queued, writeSpeed, slow, now - lastFastBurst);
+                if (burst) lastFastBurst = now;
+                if (streaming && WriteBackPressure(queued, slow))
+                    Volatile.Write(ref writeBackUntil, now + 1500);
+                var pressure = stalled || (burst && !brief);
+                var protectWrites = burst || stalled || writeSpeed >= 128 * 1024 * 1024 ||
+                    (small && MetadataPressure(queued, total, slow));
+                var expiry = now + (pressure ? 900 : 450);
                 if (stalled) Volatile.Write(ref stalledUntil, expiry);
                 if (pressure) Volatile.Write(ref pressureUntil, expiry);
                 if (protectWrites) Volatile.Write(ref writesUntil, Math.Max(expiry, Volatile.Read(ref writesUntil)));
@@ -188,6 +250,12 @@ internal static class BackgroundIo
         latency > 0.015 || writes >= 320 * 1024 * 1024 ||
         (writes >= 160 * 1024 * 1024 && total - writes >= 192 * 1024 * 1024);
 
+    internal static bool BriefFlush(double queue, double writes, double latency, long sinceBurst) =>
+        queue <= 1 && writes < 480 * 1024 * 1024 && latency < 0.0025 && sinceBurst > 200;
+
+    internal static bool MetadataPressure(double queue, double bytes, double latency) =>
+        latency >= 0.004 || (queue >= 2 && bytes < 64 * 1024 * 1024);
+
     internal static bool QueueStalled(double queued, double bytesPerSecond) =>
         (queued >= 2 && bytesPerSecond < 1024 * 1024) ||
         (queued >= 4 && bytesPerSecond < 64 * 1024 * 1024);
@@ -266,6 +334,7 @@ internal static class BackgroundIo
 
     internal static async ValueTask<IDisposable?> LimitSmallAsync(CancellationToken ct)
     {
+        Volatile.Write(ref smallUntil, Environment.TickCount64 + 500);
         if (!Busy()) return null;
         await singleWriter.WaitAsync(ct).ConfigureAwait(false);
         try

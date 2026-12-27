@@ -118,10 +118,52 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
         finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
     }
 
+    // One local post-upload comparison can use the digest taken from the
+    // actual upload stream. Never use it for the remote verification or
+    // without a matching NTFS journal entry, including the same-volume ID.
+    private readonly Dictionary<ContentStamp, string> uploaded = [];
+    private long skippedReadBytes;
+    internal long SkippedReadBytes => Interlocked.Read(ref skippedReadBytes);
+
+    private protected void RememberUpload(ContentStamp? stamp, string digest)
+    {
+        if (stamp == null) return;
+        lock (uploaded)
+        {
+            if (uploaded.Count >= 32) uploaded.Clear();
+            uploaded[stamp] = digest;
+        }
+    }
+
     public async Task<string?> HashLocalFileAsync(string localPath, string hashType, CancellationToken cancellationToken = default)
     {
         if (!hashType.Equals("sha256", StringComparison.OrdinalIgnoreCase)) return null;
+        cancellationToken.ThrowIfCancellationRequested();
         await using var file = File.Open(localPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (file.Length >= BackgroundIo.CopyBlock && LocalFileVersion.Of(file.SafeFileHandle) is { } version &&
+            ContentStamp.Read(file, version) is { } stamp)
+        {
+            lock (uploaded)
+            {
+                if (uploaded.Remove(stamp, out var digest))
+                {
+                    Interlocked.Add(ref skippedReadBytes, version.Length);
+                    return digest;
+                }
+            }
+            // Re-attaching a downloaded file can require a full hash pass.
+            // Only let go between reads if we can prove the NTFS identity
+            // and journal record still match. Do not reopen a cloud link.
+            if (LocalFileVersion.ReadBasic(file.SafeFileHandle, out var info) &&
+                ((FileAttributes)info.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Offline |
+                    FileAttributes.Encrypted)) == 0)
+            {
+                file.Dispose();
+                var digest = await RecoveryStore.ReadVerifiedBlocksAsync(localPath, null,
+                    (version, stamp.Changed), stamp, cancellationToken).ConfigureAwait(false);
+                return Convert.ToHexString(digest);
+            }
+        }
         return Convert.ToHexString(await HashStreamAsync(file, cancellationToken).ConfigureAwait(false));
     }
 

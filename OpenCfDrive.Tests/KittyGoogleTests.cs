@@ -1230,6 +1230,112 @@ public sealed class KittyGoogleTests : IDisposable
         finally { OpenCfDrive.Core.Storage.SqliteMetadataStore.Delete(db); }
     }
 
+    [Theory]
+    [InlineData("edit")]
+    [InlineData("replace")]
+    [InlineData("cancel")]
+    public async Task StagingRejectsMixedBytesAndReleasesSourceBetweenBlocks(string operation)
+    {
+        var path = Path.Combine(temp, "staging.bin");
+        var folder = Path.Combine(temp, "recovery");
+        var recovery = new RecoveryStore(folder);
+        var bytes = new byte[32 * 1024 * 1024];
+        new Random(447).NextBytes(bytes);
+        await File.WriteAllBytesAsync(path, bytes);
+        var time = File.GetLastWriteTimeUtc(path);
+        using var ct = new CancellationTokenSource();
+        using var source = File.OpenRead(path);
+        var version = OpenCfDrive.Core.Models.LocalFileVersion.Of(source.SafeFileHandle)!.Value;
+        var stage = recovery.FreezeAsync(source, version, ct.Token);
+        try
+        {
+            Assert.False(source.CanRead);
+            // Wait for a real partially written image, not a fixed delay.
+            for (int i = 0; i < 1000 && !stage.IsCompleted && !Directory.EnumerateFiles(folder, "*.part")
+                .Any(p => new FileInfo(p).Length > 0); i++) await Task.Delay(1);
+            Assert.False(stage.IsCompleted);
+            if (operation == "cancel")
+            {
+                ct.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stage);
+            }
+            else
+            {
+                bytes[0] ^= 1;
+                if (operation == "replace")
+                {
+                    var tmp = path + ".new";
+                    File.WriteAllBytes(tmp, bytes);
+                    File.SetLastWriteTimeUtc(tmp, time);
+                    File.Move(tmp, path, true);
+                }
+                else
+                {
+                    for (int i = 0; ; i++)
+                    {
+                        try
+                        {
+                            using var writer = File.Open(path, FileMode.Open, FileAccess.Write, FileShare.None);
+                            writer.WriteByte(bytes[0]);
+                            break;
+                        }
+                        catch (IOException) when (i < 100 && !stage.IsCompleted) { await Task.Delay(1); }
+                    }
+                    File.SetLastWriteTimeUtc(path, time);
+                }
+                var error = await Assert.ThrowsAnyAsync<IOException>(() => stage);
+                if (error is DriveException failure) Assert.Equal("FileBusy", failure.Code);
+            }
+            Assert.Empty(Directory.EnumerateFiles(folder, "*.part"));
+            Assert.Empty(recovery.List());
+            Assert.True(bytes.AsSpan().SequenceEqual(File.ReadAllBytes(path)));
+        }
+        finally
+        {
+            ct.Cancel();
+            try { using var abandoned = await stage; }
+            catch (Exception e) when (e is IOException or OperationCanceledException) { }
+        }
+    }
+
+    [Fact]
+    public async Task StagedRevisionAndInterruptedUploadShareOneImmutableFile()
+    {
+        var path = Path.Combine(temp, "revision.bin");
+        var folder = Path.Combine(temp, "recovery");
+        var recovery = new RecoveryStore(folder);
+        var bytes = new byte[GoogleDrive.ChunkSize + 42];
+        new Random(42).NextBytes(bytes);
+        await File.WriteAllBytesAsync(path, bytes);
+        string expected = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+        using (await recovery.PrepareRevisionAsync(path, default))
+        {
+            Assert.Equal(expected, Assert.Single(recovery.List(kind: CopyKind.Revision)).Digest);
+            string blob = Assert.Single(Directory.EnumerateFiles(folder, "*.bin"));
+            using var source = File.OpenRead(path);
+            var version = OpenCfDrive.Core.Models.LocalFileVersion.Of(source.SafeFileHandle)!.Value;
+            using var snapshot = await recovery.FreezeAsync(source, version, default);
+            Assert.Equal(blob, Assert.IsType<FileStream>(snapshot.Data).Name);
+            Assert.Empty(Directory.EnumerateFiles(folder, "*.part"));
+            using (var edit = File.Open(path, FileMode.Open, FileAccess.Write, FileShare.None))
+                edit.WriteByte((byte)(bytes[0] ^ 1));
+            Assert.Equal("FileBusy", Assert.Throws<DriveException>(snapshot.Check).Code);
+            snapshot.Preserve();
+            snapshot.Preserve();
+            Assert.Equal(expected, Assert.Single(recovery.List(kind: CopyKind.Unsent)).Digest);
+            Assert.Single(Directory.EnumerateFiles(folder, "*.bin"));
+            Assert.Equal(expected, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(snapshot.Data)));
+        }
+        using var newer = File.OpenRead(path);
+        using (var next = await recovery.FreezeAsync(newer,
+            OpenCfDrive.Core.Models.LocalFileVersion.Of(newer.SafeFileHandle)!.Value, default))
+        {
+            Assert.NotEqual(expected, next.Digest);
+            Assert.Single(Directory.EnumerateFiles(folder, "*.part"));
+        }
+        Assert.Empty(Directory.EnumerateFiles(folder, "*.part"));
+    }
+
     private sealed class BrokenReceipt : MemoryStream
     {
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)

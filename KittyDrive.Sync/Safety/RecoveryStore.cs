@@ -9,7 +9,7 @@ public sealed record SavedCopy(long Id, string Original, CopyKind Kind, DateTime
 
 // The catalogue is outside all mounts and survives disconnect. Publish data before metadata.
 // The original path is display-only. Never restore to a path supplied by the catalogue.
-public sealed class RecoveryStore(string directory)
+public sealed partial class RecoveryStore(string directory)
 {
     private readonly string root = Path.GetFullPath(directory);
     private static readonly CloudPlaceholderService Cloud = new();
@@ -94,21 +94,6 @@ public sealed class RecoveryStore(string directory)
             ((FileAttributes)info.Attributes).HasFlag(FileAttributes.Encrypted)) throw new DriveException("Protected");
     }
 
-    internal Stream UploadBuffer(string path, FileStream source)
-    {
-        CheckInput(path, source);
-        if (source.Length <= 4 * 1024 * 1024) return new MemoryStream((int)source.Length);
-        Directory.CreateDirectory(root);
-        CheckDirectory(root);
-        if (new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace - source.Length < 256L * 1024 * 1024)
-            throw new DriveException("RecoveryFull");
-        var buffer = new FileStream(Path.Combine(root, Guid.NewGuid().ToString("N") + ".part"),
-            FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536,
-            FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.DeleteOnClose | FileOptions.WriteThrough);
-        BackgroundIo.LowerPriority(buffer);
-        return buffer;
-    }
-
     internal void Save(string path, FileStream file, CopyKind kind)
     {
         CheckInput(path, file);
@@ -121,32 +106,47 @@ public sealed class RecoveryStore(string directory)
         try
         {
             using var db = Open();
-            if (new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace - file.Length < 256L * 1024 * 1024)
-                throw new DriveException("RecoveryFull");
+            RequireSpace(file.Length);
             file.Position = 0;
             var digest = Copy(file, temp, default);
-            var target = Blob(digest);
-            try { File.Move(temp, target); }
-            catch (IOException) when (File.Exists(target))
-            {
-                using var existing = File.OpenRead(target);
-                if (Convert.ToHexString(SHA256.HashData(existing)) != digest) throw new DriveException("RecoveryCorrupt");
-            }
-            using var cmd = db.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO Copies(Original,Kind,Utc,Size,Digest)
-                SELECT $path,$kind,$utc,$size,$digest WHERE $digest IS NOT
-                (SELECT Digest FROM Copies WHERE Original=$path AND Kind=$kind ORDER BY Id DESC LIMIT 1)
-                """;
-            cmd.Parameters.AddWithValue("$path", path);
-            cmd.Parameters.AddWithValue("$kind", (int)kind);
-            cmd.Parameters.AddWithValue("$utc", DateTime.UtcNow.Ticks);
-            cmd.Parameters.AddWithValue("$size", file.Length);
-            cmd.Parameters.AddWithValue("$digest", digest);
-            cmd.ExecuteNonQuery();
+            Publish(temp, digest);
+            Record(db, path, kind, file.Length, digest);
         }
         catch (SqliteException ex) { throw new IOException("Recovery catalogue", ex); }
         finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+
+    private void RequireSpace(long bytes)
+    {
+        if (new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace - bytes < 256L * 1024 * 1024)
+            throw new DriveException("RecoveryFull");
+    }
+
+    private void Publish(string temp, string digest)
+    {
+        var target = Blob(digest);
+        try { File.Move(temp, target); }
+        catch (IOException) when (File.Exists(target))
+        {
+            using var existing = File.OpenRead(target);
+            if (Convert.ToHexString(SHA256.HashData(existing)) != digest) throw new DriveException("RecoveryCorrupt");
+        }
+    }
+
+    private static void Record(SqliteConnection db, string path, CopyKind kind, long size, string digest)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO Copies(Original,Kind,Utc,Size,Digest)
+            SELECT $path,$kind,$utc,$size,$digest WHERE $digest IS NOT
+            (SELECT Digest FROM Copies WHERE Original=$path AND Kind=$kind ORDER BY Id DESC LIMIT 1)
+            """;
+        cmd.Parameters.AddWithValue("$path", path);
+        cmd.Parameters.AddWithValue("$kind", (int)kind);
+        cmd.Parameters.AddWithValue("$utc", DateTime.UtcNow.Ticks);
+        cmd.Parameters.AddWithValue("$size", size);
+        cmd.Parameters.AddWithValue("$digest", digest);
+        cmd.ExecuteNonQuery();
     }
 
     public List<SavedCopy> List(long before = long.MaxValue, CopyKind? kind = null, string filter = "")

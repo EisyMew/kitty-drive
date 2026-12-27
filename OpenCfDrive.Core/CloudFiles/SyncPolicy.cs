@@ -24,6 +24,11 @@ public interface ISyncPolicy
     bool CanApplyDeletes(bool onServer, IReadOnlyList<string> paths, string scope = "");
     void Preserve(string path, bool deleting) { }
     void SaveRevision(string path) { }
+    ValueTask<IDisposable?> PrepareRevisionAsync(string path, CancellationToken ct)
+    {
+        SaveRevision(path);
+        return ValueTask.FromResult<IDisposable?>(null);
+    }
     bool CanSendBatch(IReadOnlyList<string> deletes, IReadOnlyList<(string From, string To)> moves,
         IEnumerable<string> overwrites) => CanSendChanges(deletes, moves);
     bool CanSendChanges(IReadOnlyList<string> deletes, IReadOnlyList<(string From, string To)> moves)

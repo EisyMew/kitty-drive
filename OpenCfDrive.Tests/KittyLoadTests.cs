@@ -2,6 +2,7 @@ using KittyDrive.Sync;
 using KittyDrive.Sync.Host;
 using KittyDrive.Sync.Safety;
 using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Control;
 using OpenCfDrive.Core.Models;
 using OpenCfDrive.Core.Services;
 using OpenCfDrive.Core.Storage;
@@ -29,6 +30,61 @@ public class KittyLoadTests
         Assert.True(BackgroundIo.CopyPressure(0, 0, 0.016));
         Assert.False(BackgroundIo.CopyPressure(240 * mib, 215 * mib, 0.002));
         Assert.False(BackgroundIo.CopyPressure(880 * mib, 0, 0.002));
+    }
+
+    [Fact]
+    public async Task SlowImageFlushShrinksTheNextWriteAndAlwaysDrainsTheTail()
+    {
+        Assert.False(BackgroundIo.WriteBackPressure(0, 0.0003));
+        Assert.False(BackgroundIo.WriteBackPressure(3, 0.0003));
+        Assert.True(BackgroundIo.WriteBackPressure(2, 0.002));
+        Assert.True(BackgroundIo.WriteBackPressure(0, 0.005));
+        var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        var buffer = new byte[BackgroundIo.CopyBlock];
+        long length = 3L * buffer.Length + 301;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var stream = new SlowFirstFlush(path);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await BackgroundIo.WriteBlockAsync(stream, buffer, 0, length, new CancellationToken(true)));
+        for (long offset = 0; offset < length; offset += buffer.Length)
+        {
+            int count = (int)Math.Min(buffer.Length, length - offset);
+            await BackgroundIo.WriteBlockAsync(stream, buffer.AsMemory(0, count), offset, length, stop.Token);
+        }
+        Assert.True(stream.Drained.Count >= 3);
+        Assert.InRange(stream.Drained[0], 1L, 4 * 1024 * 1024L);
+        Assert.InRange(stream.Drained[1] - stream.Drained[0], 1L, 256 * 1024L);
+        Assert.Equal(length, stream.Drained[^1]);
+        Assert.Equal(length, stream.Length);
+    }
+
+    private sealed class SlowFirstFlush(string path) : FileStream(path, FileMode.CreateNew, FileAccess.Write,
+        FileShare.None, 1, FileOptions.DeleteOnClose | FileOptions.Asynchronous)
+    {
+        public List<long> Drained { get; } = [];
+        public override void Flush(bool flushToDisk)
+        {
+            if (flushToDisk)
+            {
+                Drained.Add(Position);
+                if (Drained.Count == 1) Thread.Sleep(15);
+            }
+            base.Flush(flushToDisk);
+        }
+    }
+
+    [Fact]
+    public void AShortFlushIsNotASustainedBacklog()
+    {
+        const int mib = 1024 * 1024;
+        Assert.True(BackgroundIo.BriefFlush(1, 337 * mib, 0.0004, 250));
+        Assert.False(BackgroundIo.BriefFlush(1, 337 * mib, 0.0004, 90));
+        Assert.False(BackgroundIo.BriefFlush(1, 337 * mib, 0.006, 250));
+        Assert.False(BackgroundIo.BriefFlush(2, 337 * mib, 0.0004, 250));
+        Assert.False(BackgroundIo.BriefFlush(0, 495 * mib, 0.0004, 250));
+        Assert.True(BackgroundIo.MetadataPressure(2, 24 * mib, 0.002));
+        Assert.True(BackgroundIo.MetadataPressure(0, 24 * mib, 0.006));
+        Assert.False(BackgroundIo.MetadataPressure(0, 24 * mib, 0.0004));
     }
 
     [Fact]
@@ -105,6 +161,160 @@ public class KittyLoadTests
             for (int i = start; i < end; ++i) Interlocked.Increment(ref seen[i]);
         }, default);
         Assert.All(seen, n => Assert.Equal(1, n));
+    }
+
+    [Fact]
+    public void HistoryBatchRetainsLatestEntriesAndTrimsOnce()
+    {
+        var dir = Directory.CreateTempSubdirectory("KittyHistory");
+        var path = Path.Combine(dir.FullName, "state.db");
+        try
+        {
+            var store = new SqliteMetadataStore(path);
+            store.Initialize();
+            Transfer Upload(string file, int size) =>
+                new(0, TransferKind.Upload, file, size, TransferState.Done, DateTimeOffset.UtcNow);
+            store.AddTransfer(Upload("old", 9), 3);
+            store.AddTransfers([Upload("A", 1), Upload("b", 2), Upload("a", 3), Upload("a", 4) with
+                { Kind = TransferKind.Download }], 3);
+            Assert.Equal(new long[] { 4, 3, 2 }, store.GetTransfers().Select(x => x.Size));
+            store.AddTransfer(Upload("B", 5) with { State = TransferState.Failed, Problem = "failed" }, 3);
+            Assert.Equal("failed", store.GetTransfers()[0].Problem);
+            Assert.Equal(new long[] { 5, 4, 3 }, store.GetTransfers().Select(x => x.Size));
+            store.RemoveTransfer(store.GetTransfers()[0]);
+            Assert.Equal(2, store.GetTransfers().Count);
+        }
+        finally
+        {
+            SqliteMetadataStore.Delete(path);
+            dir.Delete(true);
+        }
+    }
+
+    [Fact]
+    public void StructuralIndexKeepsBothNamesAcrossReplayAndStaleCompletions()
+    {
+        var dir = Directory.CreateTempSubdirectory("KittyJournal");
+        var path = Path.Combine(dir.FullName, "state.db");
+        try
+        {
+            var store = new SqliteMetadataStore(path);
+            store.Initialize();
+            var queue = new LocalChanges(store);
+            queue.Renamed(@"C:\root\Temp", @"C:\root\Docs", "Temp/", null, 10);
+            queue.Deleted(@"C:\root\docs", "docs/", 11, true);
+            queue.Renamed(@"C:\root\File", @"C:\root\FILE", "File", null, 12);
+            var replay = new LocalChanges(store);
+            replay.LoadJournal();
+            var moves = replay.Pending();
+            Assert.Equal(3, moves.Count);
+            for (int i = 0; i < 10000; ++i) replay.Changed($@"C:\root\data\{i}");
+            Assert.True(replay.IsPending(@"C:\ROOT\temp\nested\x"));
+            Assert.True(replay.IsPending(@"C:\root\Docs\song"));
+            Assert.False(replay.IsPendingAt(@"C:\root\Docs\song"));
+            Assert.False(replay.IsPending(@"C:\root\Docs2\song"));
+            Assert.False(replay.IsPending(@"C:\root\data\1"));
+            Assert.True(replay.HasChangeFor(@"C:\root\DOCS", [moves[0]]));
+            Assert.False(replay.HasChangeFor(@"C:\root\DOCS", [moves[0], moves[1]]));
+            replay.Complete([moves[0]]);
+            replay.Complete([moves[0]]);
+            Assert.False(replay.IsPending(@"C:\root\temp"));
+            Assert.True(replay.IsPending(@"C:\root\docs"));
+            replay.Complete(moves);
+            Assert.False(replay.IsPendingAt(@"C:\root\file"));
+            Assert.False(replay.HasMoveOrDelete);
+            Assert.Equal(10000, replay.Pending().Count);
+            Assert.Empty(store.GetPendingChanges());
+        }
+        finally
+        {
+            SqliteMetadataStore.Delete(path);
+            dir.Delete(true);
+        }
+    }
+
+    [Fact]
+    public void SharedJournalRowOutlivesAnyOneWatcherNotification()
+    {
+        var dir = Directory.CreateTempSubdirectory("KittySharedRow");
+        var path = Path.Combine(dir.FullName, "test.db");
+        try
+        {
+            var db = new SqliteMetadataStore(path);
+            db.Initialize();
+            var queue = new LocalChanges(db);
+            const string from = @"C:\root\save.tmp";
+            const string to = @"C:\root\doc.txt";
+            for (int i = 0; i < 32; ++i) queue.Renamed(from, to, "save.tmp", null);
+            var entries = queue.Structural();
+            Assert.Equal(32, entries.Count);
+            var other = queue.OtherChangeCheck(entries);
+            Assert.False(other(from));
+            Assert.False(other(to));
+            var id = Assert.Single(db.GetPendingChanges()).Id;
+            queue.Complete(entries.Skip(1));
+            queue.Complete(entries.Skip(1));
+            Assert.Equal(id, Assert.Single(db.GetPendingChanges()).Id);
+            queue.Renamed(from, to, "save.tmp", null);
+            Assert.True(other(from));
+            Assert.True(other(to));
+            queue.Complete(entries);
+            Assert.Equal(id, Assert.Single(db.GetPendingChanges()).Id);
+            var replay = new LocalChanges(db);
+            replay.LoadJournal();
+            Assert.True(replay.IsPendingAt(to));
+            queue.Complete(queue.Structural());
+            Assert.Empty(db.GetPendingChanges());
+            Assert.False(queue.IsPendingAt(to));
+            Assert.False(other(to));
+            queue.Changed(to);
+            Assert.True(other(to));
+        }
+        finally
+        {
+            SqliteMetadataStore.Delete(path);
+            dir.Delete(true);
+        }
+    }
+
+    [Fact]
+    public void RepeatedEditorMoveKeepsOneDurableEntryAndNeverAcknowledgesALaterSave()
+    {
+        var dir = Directory.CreateTempSubdirectory("EditorJournal");
+        var path = Path.Combine(dir.FullName, "db.sqlite");
+        try
+        {
+            const string from = @"C:\root\draft.tmp", to = @"C:\root\note.txt";
+            var db = new SqliteMetadataStore(path);
+            db.Initialize();
+            var queue = new LocalChanges(db);
+            for (int i = 0; i < 10000; i++) queue.Changed($@"C:\root\tree\{i}.txt");
+            Assert.False(queue.RepeatEditorSave(from, to));
+            queue.Renamed(from, to, "draft.tmp", null);
+            var first = Assert.Single(queue.Structural());
+            for (int i = 0; i < 1000; i++) Assert.True(queue.RepeatEditorSave(from, to));
+            queue.Complete([first]);
+            var last = Assert.Single(queue.Structural());
+            Assert.True(last.Seq > first.Seq);
+            Assert.Equal(first.JournalId, Assert.Single(db.GetPendingChanges()).Id);
+            Assert.True(queue.HasChangeFor(to, [first]));
+            Assert.True(queue.StillWriting(to));
+            var replay = new LocalChanges(db);
+            replay.LoadJournal();
+            Assert.False(replay.RepeatEditorSave(from, to));
+            queue.Deleted(@"C:\root\other", "other", 42, false);
+            Assert.False(queue.RepeatEditorSave(from, to));
+            queue.Complete([last]);
+            queue.Renamed(from, to, "draft.tmp", null);
+            Assert.Equal(new[] { LocalChangeKind.Deleted, LocalChangeKind.Renamed }, queue.Structural().Select(x => x.Kind));
+            queue.Complete(queue.Structural());
+            Assert.Empty(db.GetPendingChanges());
+        }
+        finally
+        {
+            SqliteMetadataStore.Delete(path);
+            dir.Delete(true);
+        }
     }
 
     [Fact]
@@ -297,6 +507,65 @@ public class KittyLoadTests
             File.SetLastWriteTimeUtc(path, time);
             Assert.NotEqual(first, await List());
             Assert.Equal(3, backend.LargeFileReads);
+        }
+        finally { Directory.Delete(lab, true); }
+    }
+
+    [Fact]
+    public async Task ReadOnlyComparisonReleasesTheHandleAndRejectsAnEditBetweenBlocks()
+    {
+        string file = Path.GetTempFileName();
+        try
+        {
+            using (var seed = File.OpenWrite(file)) seed.SetLength(BackgroundIo.CopyBlock + 1);
+            var before = LocalFileVersion.ReviewStamp(file)!.Value;
+            ContentStamp? stamp;
+            using (var input = File.OpenRead(file)) stamp = ContentStamp.Read(input, before.Version);
+            int reads = 0;
+            // Separate the edit from creation even on a coarse system clock.
+            await Task.Delay(35);
+            var failure = await Assert.ThrowsAsync<DriveException>(() =>
+                RecoveryStore.ReadVerifiedBlocksAsync(file, null, before, stamp, CancellationToken.None, count =>
+                {
+                    Assert.Equal(BackgroundIo.CopyBlock, count);
+                    using (var editor = File.Open(file, FileMode.Open, FileAccess.Write, FileShare.None))
+                        editor.WriteByte(1);
+                    File.SetLastWriteTimeUtc(file, before.Version.WriteUtc);
+                    reads++;
+                }));
+            Assert.Equal("FileBusy", failure.Code);
+            Assert.Equal(1, reads);
+            Assert.Equal(before.Version, LocalFileVersion.At(file));
+        }
+        finally { File.Delete(file); }
+    }
+
+    [Fact]
+    public async Task PostUploadComparisonRechecksIdentityAndDoesNotCacheAnEditedFile()
+    {
+        var lab = Directory.CreateTempSubdirectory("KittyVerifyUpload").FullName;
+        try
+        {
+            using var backend = new LabBackend(lab, new DrivePolicy([], 1));
+            string file = Path.Combine(lab, "source.bin");
+            var bytes = new byte[BackgroundIo.CopyBlock + 127];
+            new Random(42).NextBytes(bytes);
+            string Digest() => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+            File.WriteAllBytes(file, bytes);
+            var time = File.GetLastWriteTimeUtc(file);
+            await backend.UploadFileAsync(backend.RemoteKey, "", file);
+            Assert.Equal(Digest(), await backend.HashLocalFileAsync(file, "sha256"));
+            long skipped = backend.SkippedReadBytes;
+            Assert.True(skipped == 0 || skipped == bytes.Length); // NTFS journal may not be available
+            Assert.Equal(Digest(), await backend.HashLocalFileAsync(file, "sha256"));
+            Assert.Equal(skipped, backend.SkippedReadBytes);
+            await backend.UploadFileAsync(backend.RemoteKey, "", file);
+            bytes[0] ^= 1;
+            File.WriteAllBytes(file, bytes);
+            File.SetLastWriteTimeUtc(file, time);
+            Assert.Equal(Digest(), await backend.HashLocalFileAsync(file, "sha256"));
+            Assert.Equal(skipped, backend.SkippedReadBytes);
+            Assert.NotEqual("sha256:" + Digest(), (await backend.StatAsync("", "source.bin", new("sha256")))!.Hash);
         }
         finally { Directory.Delete(lab, true); }
     }

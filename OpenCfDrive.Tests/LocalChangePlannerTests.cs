@@ -64,6 +64,81 @@ public class LocalChangePlannerTests
             RecordedAt = change.RecordedAt == default ? Now - TimeSpan.FromSeconds(1) : change.RecordedAt,
         }).ToList();
 
+    [Fact]
+    public void ImmediateSyncDoesNotSplitAnActiveSaveOrDelayUnrelatedFiles()
+    {
+        var original = "Docs/song.txt";
+        var backup = original + "~RFABC1234.TMP";
+        var changes = InOrder(Deleted(backup), Renamed(original, backup), Renamed("Docs/editor.tmp", original),
+            Changed(original), Changed("Docs/unrelated"), Deleted("Docs/real-delete.txt"));
+        changes[0] = changes[0] with { RecordedAt = Now };
+        var ready = LocalChangePlanner.SettledForPlan(changes, Now);
+        Assert.Equal(changes.Skip(4), ready);
+        Assert.Same(changes, LocalChangePlanner.SettledForPlan(changes, Now.AddSeconds(1)));
+        changes[0] = changes[0] with { BeforeStart = true };
+        Assert.Same(changes, LocalChangePlanner.SettledForPlan(changes, Now));
+        var folder = InOrder(Deleted("Docs/"), Renamed("Docs/editor.tmp", original) with { RecordedAt = Now });
+        Assert.Same(folder, LocalChangePlanner.SettledForPlan(folder, Now));
+    }
+
+    [Fact]
+    public void EditorSaveKeepsJournalUntilUploadAndDoesNotMaskRealMovesOrDeletes()
+    {
+        const string name = "Docs/song.txt", input = "Docs/editor.tmp", backup = name + "~RFABC1234.TMP";
+        var drive = new Drive().File(name, 22);
+        var original = new FileRecord { LocalPath = Local(name), FileId = 11 };
+        FileRecord? Lookup(string path) => path == Local(name) ? original : null;
+        var scratch = Deleted(backup);
+        var leave = Renamed(name, backup);
+        var arrive = Renamed(input, name);
+        foreach (var order in Orders<LocalChange>([scratch, leave, arrive]))
+        {
+            var changes = InOrder(order);
+            var saves = LocalChangePlanner.EditorSaves(changes, drive, Lookup, _ => false);
+            var plan = LocalChangePlanner.Plan(changes, drive, Now, saves);
+            Assert.Empty(plan.Steps);
+            var upload = Assert.Single(plan.Uploads);
+            Assert.Equal(Local(name), upload.LocalPath);
+            Assert.Equal(changes, upload.From);
+        }
+
+        var group = InOrder(scratch, leave, arrive);
+        Assert.Empty(LocalChangePlanner.EditorSaves(group, new Drive(), Lookup, _ => true));
+        Assert.Empty(LocalChangePlanner.EditorSaves(group, new Drive().File(name).File(backup), Lookup, _ => true));
+        foreach (var tracked in new[] { input, backup })
+            Assert.Empty(LocalChangePlanner.EditorSaves(group, drive, p =>
+                p == Local(tracked) ? new FileRecord { LocalPath = p } : Lookup(p), _ => true));
+        foreach (var extra in new[] { Deleted(name), Deleted("Docs/"), Renamed(input, "other"), Renamed("other", backup) })
+            Assert.Empty(LocalChangePlanner.EditorSaves(InOrder(scratch, leave, arrive, extra), drive, Lookup, _ => true));
+        Assert.Empty(LocalChangePlanner.EditorSaves(InOrder(leave, arrive), drive, Lookup, _ => true));
+        Assert.Empty(LocalChangePlanner.EditorSaves(InOrder(scratch, leave), drive, Lookup, _ => false));
+        var verify = new HashSet<string>();
+        var replay = InOrder(scratch, leave with { BeforeStart = true });
+        Assert.Empty(LocalChangePlanner.EditorSaves(replay, drive, Lookup, _ => false, verify));
+        Assert.Equal(Local(name), Assert.Single(verify));
+        Assert.Equal(2, LocalChangePlanner.EditorSaves(replay, drive, Lookup, _ => true).Count);
+        verify.Clear();
+        Assert.Empty(LocalChangePlanner.EditorSaves(InOrder(scratch, leave), drive, Lookup, _ => false, verify));
+        Assert.Empty(verify);
+        Assert.Empty(LocalChangePlanner.EditorSaves(InOrder(scratch, leave with { FileId = 11 }), drive, Lookup, _ => true));
+        Assert.Empty(LocalChangePlanner.EditorSaves(InOrder(Deleted(backup)), drive, Lookup, _ => true));
+
+        const string abandoned = name + "~RF2123456.TMP";
+        var retried = InOrder(Deleted(abandoned), scratch, leave, arrive);
+        var merged = LocalChangePlanner.EditorSaves(retried, drive, Lookup, _ => false);
+        Assert.Equal(retried.Count, merged.Count);
+        Assert.Empty(LocalChangePlanner.Plan(retried, drive, Now, merged).Deletes);
+        var kept = LocalChangePlanner.EditorSaves(retried, drive, path =>
+            path == Local(abandoned) ? new FileRecord { LocalPath = path } : Lookup(path), _ => false);
+        Assert.False(kept.ContainsKey(retried[0].Seq));
+        foreach (var real in new[] { Deleted(abandoned, 82), Deleted(abandoned + "/"),
+            Deleted(name + "~RFxyz.TMP"), Deleted(backup + ".tmp"), Deleted("Docs/other.txt~RF123.TMP") })
+        {
+            var batch = InOrder(real, scratch, leave, arrive);
+            Assert.False(LocalChangePlanner.EditorSaves(batch, drive, Lookup, _ => false).ContainsKey(batch[0].Seq));
+        }
+    }
+
     private static IEnumerable<T[]> Orders<T>(T[] items) =>
         items.Length <= 1
             ? [items]

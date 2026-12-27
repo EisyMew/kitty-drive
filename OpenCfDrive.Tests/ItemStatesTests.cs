@@ -42,6 +42,78 @@ public class ItemStatesTests
     }
 
     [Fact]
+    public async Task SnapshotDefersOnlyItsOwnExplorerHintsAndStillCoalescesTheClear()
+    {
+        var writer = new RecordingWriter();
+        using var states = new ItemStates(writer, workers: 2, paceHints: true);
+        using (await states.BeginReadAsync("video", default))
+        {
+            states.FirstWait("video");
+            states.WaitingToUpload("note");
+            await writer.Started.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Empty(writer.ValuesFor("video"));
+            states.ConvertedNewFile("video");
+        }
+        await states.WhenIdleAsync();
+        Assert.Empty(writer.ValuesFor("video"));
+        Assert.Single(writer.ValuesFor("note"));
+        Assert.Equal(0, states.PendingCount);
+    }
+
+    [Fact]
+    public async Task ActivePropertyWriteFinishesBeforeSnapshotAndCancellationReleasesThePath()
+    {
+        // Failing excludes paths that have since disappeared.
+        var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write,
+            FileShare.ReadWrite, 1, FileOptions.DeleteOnClose);
+        var writer = new RecordingWriter(block: true);
+        using var states = new ItemStates(writer, paceHints: true);
+        states.WaitingToUpload(path);
+        await writer.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        var held = states.BeginReadAsync(path, default).AsTask();
+        using var token = new CancellationTokenSource();
+        var second = states.BeginReadAsync(path.ToUpperInvariant(), token.Token).AsTask();
+        Assert.False(held.IsCompleted);
+        token.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => second);
+        writer.Release();
+        using (await held)
+        {
+            Assert.Single(writer.ValuesFor(path));
+            states.CouldNotSync(path, "problem");
+            Assert.Equal(1, states.Failing);
+            Assert.Equal(1, states.PendingCount);
+            states.Clear(path);
+            Assert.Equal(0, states.Failing);
+        }
+        await states.WhenIdleAsync();
+        Assert.Equal(2, writer.ValuesFor(path).Count);
+        Assert.Null(writer.ValuesFor(path)[1]);
+    }
+
+    [Fact]
+    public async Task PausingAQueuedPathDoesNotConsumeAnotherPathsSignal()
+    {
+        var writer = new RecordingWriter(block: true);
+        using var states = new ItemStates(writer, paceHints: true);
+        states.WaitingToUpload("blocked");
+        await writer.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        states.FirstWait("pending");
+        using (await states.BeginReadAsync("pending", default))
+        {
+            using (await states.BeginReadAsync("pending", default)) states.Clear("pending");
+            states.WaitingToUpload("other");
+            Assert.Equal(2, states.PendingCount);
+            writer.Release();
+        }
+        await states.WhenIdleAsync();
+        Assert.Single(writer.ValuesFor("pending"));
+        Assert.Null(writer.ValuesFor("pending")[0]);
+        Assert.Single(writer.ValuesFor("other"));
+    }
+
+    [Fact]
     public async Task FirstBurstCanCollapseBeforeExplorerGetsAWaitingHint()
     {
         var writer = new RecordingWriter();

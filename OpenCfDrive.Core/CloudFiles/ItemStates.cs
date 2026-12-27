@@ -59,6 +59,7 @@ public sealed class ItemStates : IDisposable
         internal LinkedListNode<string>? Node;
         internal bool Dirty;
         internal bool FirstWait;
+        internal TaskCompletionSource? Written;
     }
     private readonly Dictionary<string, RequestEntry> _pending = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<string> _ready = new();
@@ -76,6 +77,79 @@ public sealed class ItemStates : IDisposable
     private readonly Task _worker;
     private readonly bool _paceHints;
     private long _deferFirstUntil;
+    private bool _bulkSending;
+    private long _nextBulkHint;
+
+    // File properties set by Explorer change the NTFS change stamp. Never
+    // write them into a file while using that stamp to validate a multi-block
+    // copy. Hold only this path; unrelated markers keep moving. In the rare
+    // case where its property write has already started, wait for just that
+    // write, with a bound and the same cancellation token as the transfer.
+    private readonly LinkedList<string> _deferred = new();
+    private readonly Dictionary<string, int> _reading = new(StringComparer.OrdinalIgnoreCase);
+
+    internal async ValueTask<IDisposable?> BeginReadAsync(string path, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        Task? active = null;
+        lock (_gate)
+        {
+            if (_disposed || !_paceHints) return null;
+            _reading[path] = _reading.GetValueOrDefault(path) + 1;
+            if (_pending.TryGetValue(path, out var entry))
+            {
+                if (entry.Node == null)
+                    active = (entry.Written ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+                else if (entry.Node.List != _deferred)
+                {
+                    _signal.Wait(0);
+                    entry.Node.List!.Remove(entry.Node);
+                    _deferred.AddLast(entry.Node);
+                }
+            }
+        }
+
+        try
+        {
+            if (active != null)
+            {
+                try { await active.WaitAsync(TimeSpan.FromMilliseconds(500), ct).ConfigureAwait(false); }
+                catch (TimeoutException) { } // validation still rejects any overlapping change
+            }
+            return new Reading(this, path);
+        }
+        catch { EndRead(path); throw; }
+    }
+
+    private sealed class Reading(ItemStates owner, string path) : IDisposable
+    {
+        private ItemStates? current = owner;
+        public void Dispose() => Interlocked.Exchange(ref current, null)?.EndRead(path);
+    }
+
+    private void EndRead(string path)
+    {
+        lock (_gate)
+        {
+            if (--_reading[path] != 0) return;
+            _reading.Remove(path);
+            if (!_pending.TryGetValue(path, out var entry) || entry.Node?.List != _deferred) return;
+            _deferred.Remove(entry.Node);
+            Enqueue(path, entry);
+        }
+    }
+
+    // A long video can leave a gap of many seconds between conversions.
+    // Do not spend that whole time writing status properties for thousands
+    // of files which may finish before Explorer next looks at them.
+    internal void BulkSending(bool active)
+    {
+        lock (_gate)
+        {
+            _bulkSending = active && _paceHints;
+            _nextBulkHint = 0;
+        }
+    }
     private TaskCompletionSource _idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _disposed;
 
@@ -218,8 +292,8 @@ public sealed class ItemStates : IDisposable
             if (converted && state == null && _pending.TryGetValue(localPath, out var waiting) &&
                 waiting.FirstWait && waiting.Node != null && waiting.State == ItemState.WaitingToUpload)
             {
-                _signal.Wait(0);
-                _ready.Remove(waiting.Node);
+                if (waiting.Node.List != _deferred) _signal.Wait(0);
+                waiting.Node.List!.Remove(waiting.Node);
                 _pending.Remove(localPath);
                 RememberClear(localPath);
                 if (_pending.Count == 0) _idle.TrySetResult();
@@ -251,7 +325,7 @@ public sealed class ItemStates : IDisposable
                 entry.FirstWait = false;
                 entry.State = state;
                 if (entry.Node == null) entry.Dirty = true;
-                else
+                else if (entry.Node.List != _deferred)
                 {
                     var queue = QueueFor(entry);
                     if (entry.Node.List != queue)
@@ -271,8 +345,9 @@ public sealed class ItemStates : IDisposable
 
     private void Enqueue(string path, RequestEntry entry)
     {
-        entry.Node = QueueFor(entry).AddLast(path);
-        _signal.Release();
+        var queue = _reading.ContainsKey(path) ? _deferred : QueueFor(entry);
+        entry.Node = queue.AddLast(path);
+        if (queue != _deferred) _signal.Release();
     }
 
     private void RememberClear(string path)
@@ -301,10 +376,13 @@ public sealed class ItemStates : IDisposable
                     var queue = _urgent.Count != 0 ? _urgent : _edits.Count != 0 ? _edits : _ready;
                     // The last hint can be retired between WaitAsync and this lock.
                     if (queue.Count == 0) continue;
-                    if (queue == _ready && Environment.TickCount64 < _deferFirstUntil)
+                    long now = Environment.TickCount64;
+                    bool bulkHint = _bulkSending && queue == _ready && _ready.Count > 256;
+                    if (queue == _ready && (now < _deferFirstUntil || (bulkHint && now < _nextBulkHint)))
                         _signal.Release();
                     else
                     {
+                        if (bulkHint) _nextBulkHint = now + 200;
                         localPath = queue.First!.Value;
                         queue.RemoveFirst();
                         entry = _pending[localPath];
@@ -341,6 +419,8 @@ public sealed class ItemStates : IDisposable
 
                 lock (_gate)
                 {
+                    entry.Written?.TrySetResult();
+                    entry.Written = null;
                     if (entry.Dirty)
                     {
                         entry.Dirty = false;
@@ -371,7 +451,7 @@ public sealed class ItemStates : IDisposable
         {
             lock (_gate)
             {
-                return _ready.Count + _urgent.Count + _edits.Count;
+                return _ready.Count + _urgent.Count + _edits.Count + _deferred.Count;
             }
         }
     }

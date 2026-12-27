@@ -53,10 +53,39 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
 {
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly object _gate = new();
+    // Serialize reuse and retirement of journal IDs, without holding the
+    // in-memory write queue lock across SQLite I/O.
+    private readonly object _journalGate = new();
     private readonly LinkedList<LocalChange> _changes = new();
     // Stable nodes preserve journal order and let a completed upload leave in O(1).
     private readonly Dictionary<string, LinkedListNode<LocalChange>> _written = new(StringComparer.OrdinalIgnoreCase);
+    // A single editor rename must not turn every lookup into a walk of the
+    // entire upload queue. Index both ends, counting repeated operations and
+    // case-only renames. The linked list still determines journal order.
+    private readonly Dictionary<string, int> _structuralNames = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<long, LinkedListNode<LocalChange>> _structural = new();
+    // Multiple watcher notifications can share a durable row. Count those
+    // references instead of rebuilding the entire retained journal for each
+    // completed move in a long editor or directory rename queue.
+    private readonly Dictionary<long, int> _journalReferences = new();
     private long _seq;
+
+    private void AddStructural(LocalChange change)
+    {
+        _structural.Add(change.Seq, _changes.AddLast(change));
+        if (change.JournalId != 0)
+            _journalReferences[change.JournalId] = _journalReferences.GetValueOrDefault(change.JournalId) + 1;
+        Count(change.LocalPath);
+        if (change.NewLocalPath is { } to) Count(to);
+
+        void Count(string path) => _structuralNames[path] = _structuralNames.GetValueOrDefault(path) + 1;
+    }
+
+    private void ForgetName(string path)
+    {
+        if (_structuralNames[path] == 1) _structuralNames.Remove(path);
+        else --_structuralNames[path];
+    }
 
     /// <summary>After every change recorded: the cue for a local run.</summary>
     public event Action? Recorded;
@@ -139,8 +168,8 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
         LocalChange? before;
         lock (_gate)
         {
-            var index = fileId == 0 ? null : _changes.Last;
-            while (index != null && index.Value.FileId != fileId) index = index.Previous;
+            var index = fileId == 0 ? null : _structural.Values
+                .Where(n => n.Value.FileId == fileId).MaxBy(n => n.Value.Seq);
             before = index?.Value is { Kind: LocalChangeKind.Deleted } last && Same(last.LocalPath, localPath) ? last : null;
             if (before is not null && !isDirectory)
             {
@@ -157,8 +186,7 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
         // With its id, as a rename: Windows may have refused either, or left a
         // deleted folder behind (see LocalChangePlanner), and only the id tells
         // that what is there is still that item once the service was restarted.
-        var journal = store.AddPendingChange(PendingChangeKind.Delete, remotePath, localPath, fileId: fileId);
-        Add(new LocalChange(0, LocalChangeKind.Deleted, localPath, null, remotePath, fileId, isDirectory, null, journal));
+        Add(new LocalChange(0, LocalChangeKind.Deleted, localPath, null, remotePath, fileId, isDirectory));
         if (before is not null)
         {
             Complete([before]);
@@ -175,9 +203,10 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     {
         lock (_gate)
         {
-            for (var i = _changes.First; i != null; i = i.Next)
+            foreach (var i in _structural.Values)
             {
-                if (i.Value is { Kind: not LocalChangeKind.Changed } change && IsAtOrUnder(localPath, change.LocalPath))
+                var change = i.Value;
+                if (IsAtOrUnder(localPath, change.LocalPath))
                 {
                     i.Value = change with { RecordedAt = _time.GetUtcNow() };
                 }
@@ -187,8 +216,7 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
 
     public void Renamed(string oldLocalPath, string newLocalPath, string remotePath, SyncRootConnection.RenameSource? source, long fileId = 0, bool beforeStart = false)
     {
-        var journal = store.AddPendingChange(PendingChangeKind.Rename, remotePath, oldLocalPath, newLocalPath, fileId);
-        Add(new LocalChange(0, LocalChangeKind.Renamed, oldLocalPath, newLocalPath, remotePath, fileId, remotePath.EndsWith('/'), source, journal, BeforeStart: beforeStart));
+        Add(new LocalChange(0, LocalChangeKind.Renamed, oldLocalPath, newLocalPath, remotePath, fileId, remotePath.EndsWith('/'), source, BeforeStart: beforeStart));
 
         AlsoWrittenAt(oldLocalPath, newLocalPath);
     }
@@ -223,8 +251,8 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     {
         lock (_gate)
         {
-            return _changes.Any(c => c is { Kind: not LocalChangeKind.Changed, BeforeStart: false } &&
-                                     (Touch(c.LocalPath, localPath) || (c.NewLocalPath is { } to && Touch(to, localPath))));
+            return _structural.Values.Any(n => !n.Value.BeforeStart &&
+                (Touch(n.Value.LocalPath, localPath) || (n.Value.NewLocalPath is { } to && Touch(to, localPath))));
         }
     }
 
@@ -255,11 +283,42 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
             lock (_gate)
             {
                 var (kind, newLocalPath) = row.Kind == PendingChangeKind.Delete ? (LocalChangeKind.Deleted, null) : (LocalChangeKind.Renamed, row.NewLocalPath);
-                _changes.AddLast(new LocalChange(
+                AddStructural(new LocalChange(
                     ++_seq, kind, row.LocalPath, newLocalPath, row.RemotePath, row.FileId, row.RemotePath.EndsWith('/'),
                     JournalId: row.Id, RecordedAt: _time.GetUtcNow(), BeforeStart: true));
             }
         }
+    }
+
+    // Only renames and deletes participate in following a moved subtree.
+    // Dictionary slots can be reused, so order by the original sequence.
+    internal IReadOnlyList<LocalChange> Structural()
+    {
+        lock (_gate)
+            return _structural.Values.Select(node => node.Value).OrderBy(c => c.Seq).ToArray();
+    }
+
+    // An editor can replace the same file hundreds of times during one
+    // transfer. The watcher already shares a durable row for identical moves.
+    // Reuse it only when no other move or delete could depend on the order.
+    internal bool RepeatEditorSave(string from, string to)
+    {
+        lock (_gate)
+        {
+            if (_structural.Count != 1 || !from.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
+                Path.GetDirectoryName(from) != Path.GetDirectoryName(to) || Same(from, to)) return false;
+            var node = _structural.Values.First();
+            var last = node.Value;
+            if (last is not { FileId: 0, Kind: LocalChangeKind.Renamed, BeforeStart: false, IsDirectory: false, Source: null } ||
+                last.LocalPath != from || last.NewLocalPath != to) return false;
+            _structural.Remove(last.Seq);
+            _changes.Remove(node);
+            node.Value = last with { Seq = ++_seq, RecordedAt = _time.GetUtcNow() };
+            _structural.Add(node.Value.Seq, node);
+            _changes.AddLast(node);
+        }
+        if (!RepeatWrite(to)) Changed(to);
+        return true;
     }
 
     /// <summary>What is waiting, oldest first.</summary>
@@ -277,12 +336,22 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
         var journal = new List<long>();
         lock (_gate)
         {
-            HashSet<long>? structural = null;
             foreach (var change in done)
             {
                 if (change.Kind != LocalChangeKind.Changed)
                 {
-                    (structural ??= []).Add(change.Seq);
+                    if (_structural.Remove(change.Seq, out var entry))
+                    {
+                        _changes.Remove(entry);
+                        ForgetName(entry.Value.LocalPath);
+                        if (entry.Value.NewLocalPath is { } to) ForgetName(to);
+                        long row = entry.Value.JournalId;
+                        if (row != 0 && --_journalReferences[row] == 0)
+                        {
+                            _journalReferences.Remove(row);
+                            journal.Add(row);
+                        }
+                    }
                     continue;
                 }
                 // A newer notification could have replaced this exact node during transfer.
@@ -292,27 +361,24 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
                     _changes.Remove(node);
                 }
             }
-            if (structural != null)
+            if (_structural.EnsureCapacity(0) > 8192 && _structural.Count < _structural.EnsureCapacity(0) / 4)
             {
-                for (var node = _changes.First; node != null;)
-                {
-                    var next = node.Next;
-                    if (structural.Contains(node.Value.Seq))
-                    {
-                        if (node.Value.JournalId != 0) journal.Add(node.Value.JournalId);
-                        _changes.Remove(node);
-                    }
-                    node = next;
-                }
-                journal.RemoveAll(id => _changes.Any(c => c.JournalId == id));
+                _structural.TrimExcess();
+                _structuralNames.TrimExcess();
+                _journalReferences.TrimExcess();
             }
             if (_written.EnsureCapacity(0) > 8192 && _written.Count < _written.EnsureCapacity(0) / 4)
                 _written.TrimExcess();
         }
 
-        foreach (var id in journal.Distinct())
+        if (journal.Count == 0) return;
+        lock (_journalGate)
         {
-            store.RemovePendingChange(id);
+            // A watcher may have re-added the same durable row between the
+            // in-memory completion above and this deletion.
+            lock (_gate)
+                journal.RemoveAll(_journalReferences.ContainsKey);
+            if (journal.Count != 0) store.RemovePendingChanges(journal);
         }
     }
 
@@ -471,9 +537,14 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     {
         lock (_gate)
         {
-            return _changes.Count != _written.Count && _changes.Any(c => c.Kind != LocalChangeKind.Changed &&
-                                     (IsAtOrUnder(localPath, c.LocalPath) ||
-                                      (c.NewLocalPath is not null && IsAtOrUnder(localPath, c.NewLocalPath))));
+            if (_structuralNames.Count == 0) return false;
+            if (_structuralNames.ContainsKey(localPath)) return true;
+            var names = _structuralNames.GetAlternateLookup<ReadOnlySpan<char>>();
+            var path = localPath.AsSpan();
+            for (int i = 0; i < path.Length - 1; i++)
+                if (path[i] == Path.DirectorySeparatorChar && names.ContainsKey(path[..i]))
+                    return true;
+            return false;
         }
     }
 
@@ -505,9 +576,8 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
         var folder = Path.TrimEndingDirectorySeparator(localDirectory);
         lock (_gate)
         {
-            return _changes.Count != _written.Count && _changes.Any(c => c.Kind != LocalChangeKind.Changed &&
-                                     (IsUnder(c.LocalPath, folder) ||
-                                      (c.NewLocalPath is not null && IsUnder(c.NewLocalPath, folder))));
+            return _structural.Values.Any(n => IsUnder(n.Value.LocalPath, folder) ||
+                                      (n.Value.NewLocalPath is { } to && IsUnder(to, folder)));
         }
     }
 
@@ -539,10 +609,40 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     {
         lock (_gate)
         {
-            return _changes.Count != _written.Count && _changes.Any(c => c.Kind != LocalChangeKind.Changed &&
-                                     (Same(c.LocalPath, localPath) ||
-                                      (c.NewLocalPath is not null && Same(c.NewLocalPath, localPath))));
+            return _structuralNames.ContainsKey(localPath);
         }
+    }
+
+    // Large ReplaceFile groups have many different backup names. Build
+    // the exclusion set once for the group, not once per name. A newer
+    // notification always wins, including a second write at the same path.
+    internal Func<string, bool> OtherChangeCheck(IReadOnlyList<LocalChange> from)
+    {
+        if (from.Count <= 16) return name => HasChangeFor(name, from);
+        var completed = from.Select(c => c.Seq).ToHashSet();
+        var remaining = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long snapshot;
+        lock (_gate)
+        {
+            snapshot = _seq;
+            foreach (var entry in _structural.Values)
+            {
+                if (completed.Contains(entry.Value.Seq)) continue;
+                remaining.Add(entry.Value.LocalPath);
+                if (entry.Value.NewLocalPath is { } to) remaining.Add(to);
+            }
+        }
+        return name =>
+        {
+            lock (_gate)
+            {
+                if (_written.TryGetValue(name, out var write) && !completed.Contains(write.Value.Seq)) return true;
+                if (!_structuralNames.ContainsKey(name)) return false;
+                if (_seq == snapshot && !remaining.Contains(name)) return false;
+                return _structural.Values.Any(entry => !completed.Contains(entry.Value.Seq) &&
+                    (Same(entry.Value.LocalPath, name) || (entry.Value.NewLocalPath is { } to && Same(to, name))));
+            }
+        };
     }
 
     /// <summary>Any change of this item is waiting.</summary>
@@ -558,17 +658,27 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
         lock (_gate)
         {
             if (_written.TryGetValue(localPath, out var node) && !except.Any(c => c.Seq == node.Value.Seq)) return true;
-            return _changes.Count != _written.Count && _changes.Any(c =>
-                c.Kind != LocalChangeKind.Changed && !except.Any(e => e.Seq == c.Seq) &&
-                (Same(c.LocalPath, localPath) || (c.NewLocalPath is not null && Same(c.NewLocalPath, localPath))));
+            if (!_structuralNames.ContainsKey(localPath)) return false;
+            if (except.Count == 0) return true;
+            var excluded = except.Count > 16 ? except.Select(e => e.Seq).ToHashSet() : null;
+            foreach (var entry in _structural.Values)
+            {
+                var c = entry.Value;
+                if ((Same(c.LocalPath, localPath) || (c.NewLocalPath is not null && Same(c.NewLocalPath, localPath))) &&
+                    !(excluded?.Contains(c.Seq) ?? except.Any(e => e.Seq == c.Seq))) return true;
+            }
+            return false;
         }
     }
 
     private void Add(LocalChange change)
     {
-        lock (_gate)
+        lock (_journalGate)
         {
-            _changes.AddLast(change with { Seq = ++_seq, RecordedAt = _time.GetUtcNow() });
+            var kind = change.Kind == LocalChangeKind.Deleted ? PendingChangeKind.Delete : PendingChangeKind.Rename;
+            var journal = store.AddPendingChange(kind, change.RemotePath!, change.LocalPath, change.NewLocalPath, change.FileId);
+            lock (_gate)
+                AddStructural(change with { Seq = ++_seq, RecordedAt = _time.GetUtcNow(), JournalId = journal });
         }
 
         Recorded?.Invoke();
@@ -760,7 +870,175 @@ public static class LocalChangePlanner
         return left.OrderByDescending(c => c.LocalPath.Length).ToList();
     }
 
-    public static LocalChangePlan Plan(IReadOnlyList<LocalChange> changes, ILocalSide side, DateTimeOffset now)
+    private static string? BackupTarget(string path)
+    {
+        if (!path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) return null;
+        int marker = path.LastIndexOf("~RF", StringComparison.OrdinalIgnoreCase);
+        return marker > 0 && marker > path.LastIndexOf(Path.DirectorySeparatorChar) &&
+            path.Length - marker is >= 8 and <= 15 &&
+            !path.AsSpan(marker + 3, path.Length - marker - 7).ContainsAnyExcept("0123456789abcdefABCDEF")
+            ? path[..marker] : null;
+    }
+
+    // A manual run may catch ReplaceFile between moving the original out and
+    // installing the new file. Retain that whole sequence in the journal
+    // until the writer pauses. Independent paths can be sent immediately.
+    internal static IReadOnlyList<LocalChange> SettledForPlan(IReadOnlyList<LocalChange> changes, DateTimeOffset now)
+    {
+        var earliest = now - TimeSpan.FromMilliseconds(400);
+        static bool Temp(string? path) => path?.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) == true;
+        bool Recent(LocalChange c) => !c.BeforeStart && !c.IsDirectory && c.RecordedAt > earliest && c.RecordedAt <= now &&
+            (Temp(c.LocalPath) || Temp(c.NewLocalPath));
+        if (!changes.Any(Recent)) return changes;
+
+        var related = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var deferred = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var visit = new Queue<string>();
+        void Defer(string name)
+        {
+            if (deferred.Add(name)) visit.Enqueue(name);
+        }
+        void Link(string a, string b)
+        {
+            if (!related.TryGetValue(a, out var edges)) related.Add(a, edges = []);
+            edges.Add(b);
+        }
+
+        foreach (var c in changes)
+        {
+            if (Recent(c)) Defer(c.LocalPath);
+            if (c.Kind == LocalChangeKind.Changed) continue;
+            if (c.IsDirectory) parents.Add(c.LocalPath);
+            var other = c.NewLocalPath;
+            if (other == null && !c.IsDirectory && Temp(c.LocalPath))
+            {
+                // A backup delete can arrive before its rename.
+                other = BackupTarget(c.LocalPath);
+            }
+            if (other == null) continue;
+            if (c.IsDirectory) parents.Add(other);
+            Link(c.LocalPath, other);
+            Link(other, c.LocalPath);
+        }
+        while (visit.TryDequeue(out var name))
+        {
+            if (parents.Count != 0)
+                for (string? p = name; p != null; p = Path.GetDirectoryName(p))
+                    if (parents.Contains(p)) return changes; // never split a folder operation
+            if (related.TryGetValue(name, out var edges))
+                foreach (var other in edges) Defer(other);
+        }
+        return changes.Where(c => !deferred.Contains(c.LocalPath)).ToList();
+    }
+
+    // ReplaceFile can report a delete of its scratch name *before* the rename
+    // into it, then delete that name a second time. Keep the exact journal
+    // entries until the upload of the replacement has completed.
+    internal static Dictionary<long, string> EditorSaves(IReadOnlyList<LocalChange> changes, ILocalSide side,
+        Func<string, FileRecord?> lookup, Func<string, bool> alreadySynced, ISet<string>? verifyOnReopen = null)
+    {
+        var replacements = new Dictionary<long, string>();
+        var confirmedSaves = new HashSet<string>(StringComparer.Ordinal);
+        var names = new Dictionary<string, List<LocalChange>>(StringComparer.OrdinalIgnoreCase);
+        var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Index(string name, LocalChange change)
+        {
+            if (!names.TryGetValue(name, out var list)) names.Add(name, list = []);
+            list.Add(change);
+        }
+
+        foreach (var change in changes)
+        {
+            if (change.Kind == LocalChangeKind.Changed) continue;
+            Index(change.LocalPath, change);
+            if (change.NewLocalPath is not { } to) continue;
+            Index(to, change);
+            if (change is { IsDirectory: false, FileId: 0 } &&
+                change.LocalPath.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) &&
+                Path.GetDirectoryName(change.LocalPath) == Path.GetDirectoryName(to))
+                candidates.Add(to);
+            if (change is { IsDirectory: false, FileId: 0 } && to.StartsWith(change.LocalPath + "~RF", StringComparison.OrdinalIgnoreCase))
+                candidates.Add(change.LocalPath);
+        }
+
+        foreach (var target in candidates)
+        {
+            if (lookup(target) is not { IsDirectory: false } record || record.LocalPath != target ||
+                side.Find(target) is not { IsDirectory: false } || side.NameOf(target) != Path.GetFileName(target))
+                continue;
+            bool underMove = false;
+            for (var parent = Path.GetDirectoryName(target); parent != null; parent = Path.GetDirectoryName(parent))
+                if (names.ContainsKey(parent)) { underMove = true; break; }
+            if (underMove) continue;
+
+            var group = names[target];
+            var inputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var backups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool PartOfSave(LocalChange c)
+            {
+                if (c.IsDirectory || c.NewLocalPath is not { } to) return false;
+                if (to == target && c.FileId == 0 && c.LocalPath.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
+                    && Path.GetDirectoryName(c.LocalPath) == Path.GetDirectoryName(target))
+                {
+                    inputs.Add(c.LocalPath);
+                    return true;
+                }
+                if (c.LocalPath != target || BackupTarget(to) != target
+                    || (c.FileId != 0 && record.FileId != 0 && c.FileId != record.FileId))
+                    return false;
+                backups.Add(to);
+                return true;
+            }
+
+            bool Gone(string p) => lookup(p) is null && side.Find(p) is null;
+            // After the new file is converted, the watcher omits its move.
+            // Late scratch notifications alone are harmless only when the exact
+            // destination is already in sync and no tracked move is involved.
+            if (!group.All(PartOfSave) ||
+                (inputs.Count == 0 && group.Any(c => c.FileId != 0)) ||
+                inputs.Overlaps(backups) ||
+                inputs.Any(p => !Gone(p) || names[p].Any(c => c.NewLocalPath != target)) ||
+                backups.Any(p => !Gone(p) || !names[p].Any(c => c.Kind == LocalChangeKind.Deleted) ||
+                    names[p].Any(c => c.IsDirectory || (c.Kind != LocalChangeKind.Deleted && c.LocalPath != target))))
+                continue;
+
+            if (inputs.Count == 0 && !alreadySynced(target))
+            {
+                // Registration can be lost after the upload but before
+                // the watcher has finished reporting the scratch renames.
+                // No acknowledgement until the engine verifies the bytes.
+                if (group.All(c => c.BeforeStart)) verifyOnReopen?.Add(target);
+                continue;
+            }
+            if (backups.Count > 0) confirmedSaves.Add(target);
+            foreach (var c in group) replacements[c.Seq] = target;
+            foreach (var p in backups)
+                foreach (var c in names[p]) replacements[c.Seq] = target;
+        }
+        // A failed ReplaceFile may clean up a scratch name without ever
+        // moving the document there. Never ask the provider to delete that
+        // untracked, absent name as part of a subsequent successful save.
+        // A real tracked backup, a folder, or an isolated delete stays intact.
+        if (confirmedSaves.Count != 0)
+            foreach (var c in changes)
+            {
+                if (c is not { Kind: LocalChangeKind.Deleted, IsDirectory: false, FileId: 0 } ||
+                    replacements.ContainsKey(c.Seq) || BackupTarget(c.LocalPath) is not { } target ||
+                    !confirmedSaves.Contains(target) || Path.GetFileName(c.RemotePath) != Path.GetFileName(c.LocalPath) ||
+                    names[c.LocalPath].Any(e => e.Kind != LocalChangeKind.Deleted || e.IsDirectory || e.FileId != 0) ||
+                    lookup(c.LocalPath) != null || side.Find(c.LocalPath) != null)
+                    continue;
+                replacements[c.Seq] = target;
+            }
+        return replacements;
+    }
+
+    public static LocalChangePlan Plan(IReadOnlyList<LocalChange> changes, ILocalSide side, DateTimeOffset now) =>
+        Plan(changes, side, now, null);
+
+    internal static LocalChangePlan Plan(IReadOnlyList<LocalChange> changes, ILocalSide side, DateTimeOffset now,
+        Dictionary<long, string>? saves)
     {
         var steps = new List<Step>();
         var changed = new List<Item>();
@@ -797,7 +1075,7 @@ public static class LocalChangePlanner
         // replace, reported as deleted there, is, and nothing says that the
         // item ever was at that name. A rename that changes only the case
         // leaves it at both, as Windows has it: there the name itself tells.
-        var left = inOrder.Where(c => c.Kind != LocalChangeKind.Changed).ToList();
+        var left = inOrder.Where(c => c.Kind != LocalChangeKind.Changed && saves?.ContainsKey(c.Seq) != true).ToList();
         var happened = new Dictionary<long, bool?>();
         bool? Happened(int index)
         {
@@ -862,6 +1140,11 @@ public static class LocalChangePlanner
 
         foreach (var change in inOrder)
         {
+            if (saves != null && saves.TryGetValue(change.Seq, out var targetPath))
+            {
+                ChangedAt(targetPath).From.Add(change);
+                continue;
+            }
             if (happened.GetValueOrDefault(change.Seq, true) is not true and var refused)
             {
                 if (refused is null)
@@ -981,7 +1264,12 @@ public static class LocalChangePlanner
         foreach (var item in changed)
         {
             var found = side.Find(item.LocalPath);
-            if (found is null)
+            if (saves is { Count: > 0 } && found is not { IsDirectory: false } &&
+                item.From.Any(c => saves.ContainsKey(c.Seq)))
+            {
+                later.AddRange(item.From); // another replacement raced this plan
+            }
+            else if (found is null)
             {
                 dropped.Add(new DroppedChange(item.From, null)); // gone again
             }

@@ -6,9 +6,14 @@ Run Kitty Drive + relevant upstream tests on Windows. No Google account or rclon
 The Windows tests register and unregister disposable Cloud Files roots under a new NTFS directory.
 -Window checks the native application and tray callback. -MotionPreview also records WinUI frames.
 -NoRestore uses previously restored package assets.
+-NoBuild runs already compiled Release tests. For window checks, provide the Debug
+publish directory in -PublishedWindow to run without compiling or publishing.
 #>
 [CmdletBinding()]
-param([switch] $Window, [switch] $MotionPreview, [switch] $NoRestore, [string] $TestDirectory)
+param(
+    [switch] $Window, [switch] $MotionPreview, [switch] $NoRestore, [string] $TestDirectory,
+    [switch] $NoBuild, [string] $PublishedWindow
+)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'Windows is required.' }
@@ -28,19 +33,28 @@ $classes = @(
 $filter = ($classes | ForEach-Object { "FullyQualifiedName~$_" }) -join '|'
 $restore = @()
 if ($NoRestore) { $restore += '--no-restore' }
+$testFlags = @($restore)
+if ($NoBuild) { $testFlags += '--no-build' }
+if ($NoBuild -and ($Window -or $MotionPreview) -and -not $PublishedWindow) {
+    throw 'Specify the prebuilt Debug directory in -PublishedWindow when combining -NoBuild with window checks.'
+}
 $previousTests = $env:KITTY_TEST_HOME
 $previousSmoke = $env:KITTY_SMOKE_DIR
 try {
     $env:KITTY_TEST_HOME = $session
     $env:KITTY_SMOKE_DIR = $session
     Write-Host "Isolated acceptance run: $session"
-    & dotnet test "$repo/OpenCfDrive.Tests" -c Release -m:1 --filter $filter --results-directory $session --logger trx @restore
+    & dotnet test "$repo/OpenCfDrive.Tests" -c Release -m:1 --filter $filter --results-directory $session --logger trx @testFlags
     if ($LASTEXITCODE -ne 0) { throw "Test suite failed ($LASTEXITCODE)." }
     if (-not ($Window -or $MotionPreview)) { return }
 
-    $publish = Join-Path $session 'Debug'
-    & dotnet publish "$repo/KittyDrive.WinUI" -c Debug -r win-x64 -m:1 --self-contained true -p:WindowsAppSDKSelfContained=true -o $publish @restore
-    if ($LASTEXITCODE -ne 0) { throw "Debug publish failed ($LASTEXITCODE)." }
+    if ($PublishedWindow) {
+        $publish = (Resolve-Path -LiteralPath $PublishedWindow).Path
+    } else {
+        $publish = Join-Path $session 'Debug'
+        & dotnet publish "$repo/KittyDrive.WinUI" -c Debug -r win-x64 -m:1 --self-contained true -p:WindowsAppSDKSelfContained=true -o $publish @restore
+        if ($LASTEXITCODE -ne 0) { throw "Debug publish failed ($LASTEXITCODE)." }
+    }
     $options = @('--smoke-test', '--check-tray')
     if ($MotionPreview) { $options += '--motion-preview' }
     $process = Start-Process -FilePath "$publish/KittyDrive.WinUI.exe" -ArgumentList $options -WindowStyle Hidden -PassThru

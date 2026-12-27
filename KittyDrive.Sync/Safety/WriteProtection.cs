@@ -23,6 +23,18 @@ public sealed partial class DrivePolicy
     }
 
     public void SaveRevision(string path) => SaveLocal(path, CopyKind.Revision);
+    public async ValueTask<IDisposable?> PrepareRevisionAsync(string path, CancellationToken ct)
+    {
+        if (Server is Google.GoogleDrive or Host.LabBackend && Recovery != null &&
+            new FileInfo(path).Length > Google.GoogleDrive.ChunkSize)
+        {
+            CheckLocal(path);
+            return await Recovery.PrepareRevisionAsync(path, ct).ConfigureAwait(false);
+        }
+        SaveRevision(path);
+        return null;
+    }
+
     internal void SaveLocal(string path, CopyKind kind)
     {
         if (Recovery == null) return;

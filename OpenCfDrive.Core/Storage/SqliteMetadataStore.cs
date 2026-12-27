@@ -248,6 +248,8 @@ public sealed class SqliteMetadataStore
                 NewLocalPath TEXT,
                 FileId INTEGER NOT NULL DEFAULT 0
             );
+            CREATE INDEX IF NOT EXISTS IX_PendingChanges_Lookup
+                ON PendingChanges (Kind, RemotePath, IFNULL(NewLocalPath, ''));
         ";
         pendingTable.ExecuteNonQuery();
         EnsureColumn(connection, "FileId", "INTEGER NOT NULL DEFAULT 0", table: "PendingChanges");
@@ -1085,22 +1087,39 @@ public sealed class SqliteMetadataStore
     }
 
     /// <summary>Keeps a transfer that ended, in place of an earlier one of the same file, and the last <paramref name="keep"/>.</summary>
-    public void AddTransfer(Transfer transfer, int keep)
+    public void AddTransfer(Transfer transfer, int keep) => AddTransfers([transfer], keep);
+
+    internal void AddTransfers(IReadOnlyList<Transfer> transfers, int keep)
     {
+        if (transfers.Count == 0) return;
         using var connection = Open();
+        using var transaction = connection.BeginTransaction();
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = @"
             DELETE FROM Transfers WHERE Kind = @kind AND Path = @path COLLATE NOCASE;
-            INSERT INTO Transfers(Kind, Path, Size, State, Time, Problem) VALUES (@kind, @path, @size, @state, @time, @problem);
-            DELETE FROM Transfers WHERE Id NOT IN (SELECT Id FROM Transfers ORDER BY Id DESC LIMIT @keep);";
-        command.Parameters.AddWithValue("@kind", transfer.Kind.ToString());
-        command.Parameters.AddWithValue("@path", transfer.Path);
-        command.Parameters.AddWithValue("@size", transfer.Size);
-        command.Parameters.AddWithValue("@state", transfer.State.ToString());
-        command.Parameters.AddWithValue("@time", transfer.Time.UtcDateTime.ToString("O", CultureInfo.InvariantCulture));
-        command.Parameters.AddWithValue("@problem", transfer.Problem ?? (object)DBNull.Value);
+            INSERT INTO Transfers(Kind, Path, Size, State, Time, Problem) VALUES (@kind, @path, @size, @state, @time, @problem);";
+        var kind = command.Parameters.Add("@kind", SqliteType.Text);
+        var path = command.Parameters.Add("@path", SqliteType.Text);
+        var size = command.Parameters.Add("@size", SqliteType.Integer);
+        var state = command.Parameters.Add("@state", SqliteType.Text);
+        var time = command.Parameters.Add("@time", SqliteType.Text);
+        var problem = command.Parameters.Add("@problem", SqliteType.Text);
+        foreach (var transfer in transfers)
+        {
+            kind.Value = transfer.Kind.ToString();
+            path.Value = transfer.Path;
+            size.Value = transfer.Size;
+            state.Value = transfer.State.ToString();
+            time.Value = transfer.Time.UtcDateTime.ToString("O", CultureInfo.InvariantCulture);
+            problem.Value = transfer.Problem ?? (object)DBNull.Value;
+            command.ExecuteNonQuery();
+        }
+        command.Parameters.Clear();
+        command.CommandText = "DELETE FROM Transfers WHERE Id NOT IN (SELECT Id FROM Transfers ORDER BY Id DESC LIMIT @keep);";
         command.Parameters.AddWithValue("@keep", keep);
         command.ExecuteNonQuery();
+        transaction.Commit();
     }
 
     /// <summary>No longer keeps a transfer.</summary>
@@ -1138,13 +1157,22 @@ public sealed class SqliteMetadataStore
         return results;
     }
 
-    public void RemovePendingChange(long id)
+    public void RemovePendingChange(long id) => RemovePendingChanges([id]);
+
+    internal void RemovePendingChanges(IEnumerable<long> ids)
     {
         using var connection = Open();
+        using var transaction = connection.BeginTransaction();
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = "DELETE FROM PendingChanges WHERE Id = @id;";
-        command.Parameters.AddWithValue("@id", id);
-        command.ExecuteNonQuery();
+        var key = command.Parameters.Add("@id", SqliteType.Integer);
+        foreach (var id in ids)
+        {
+            key.Value = id;
+            command.ExecuteNonQuery();
+        }
+        transaction.Commit();
     }
 }
 

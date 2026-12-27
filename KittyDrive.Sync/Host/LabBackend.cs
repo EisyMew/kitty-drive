@@ -273,44 +273,20 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
         }
     }
 
-    // Unlike a network upload the playground also writes to the local disk.
-    // Pace the read and write together, including the first seconds before
-    // disk counters have warmed up. Foreground hydration bypasses this gate.
-    private static async Task CopyLargeAsync(Stream input, Stream output, Action<long> progress, CancellationToken ct)
-    {
-        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(1024 * 1024);
-        try
-        {
-            long total = 0;
-            while (total < input.Length)
-            {
-                await BackgroundIo.ReserveCopyAsync(ct).ConfigureAwait(false);
-                int remaining = (int)Math.Min(BackgroundIo.CopyBlock, input.Length - total);
-                while (remaining > 0)
-                {
-                    var block = buffer.AsMemory(0, Math.Min(remaining, buffer.Length));
-                    await input.ReadExactlyAsync(block, ct).ConfigureAwait(false);
-                    await output.WriteAsync(block, ct).ConfigureAwait(false);
-                    total += block.Length;
-                    remaining -= block.Length;
-                }
-                progress(total);
-            }
-        }
-        finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
-    }
-
     private string BackupPath() => Path.Combine(trash, Guid.NewGuid().ToString("N"));
 
     protected override async Task UploadAsync(string path, FileStream file, LocalFileVersion version, Action<long> progress, CancellationToken ct)
     {
         var partial = Path.Combine(staging, Guid.NewGuid().ToString("N"));
         var dest = Resolve(path);
+        var source = file.Name;
+        byte[]? digest = null;
         try
         {
             bool large = version.Length >= BackgroundIo.CopyBlock;
+            var stamp = large ? ContentStamp.Read(file, version) : null;
             await using (var target = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                4096, large ? FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.WriteThrough : FileOptions.None))
+                4096, large ? FileOptions.Asynchronous | FileOptions.SequentialScan : FileOptions.None))
             {
                 BackgroundIo.LowerPriority(target);
                 if (!large)
@@ -320,7 +296,13 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
                 }
                 else
                 {
-                    await CopyLargeAsync(file, target, progress, ct).ConfigureAwait(false);
+                    // Use the same short read leases as the Google snapshot.
+                    // No lock on an editor's file during output or backoff.
+                    if (LocalFileVersion.ReviewStamp(source) is not { } initial || initial.Version != version)
+                        throw new DriveException("FileBusy");
+                    file.Dispose();
+                    digest = await RecoveryStore.ReadVerifiedBlocksAsync(source, target, initial, stamp, ct, progress)
+                        .ConfigureAwait(false);
                 }
             }
             File.SetLastWriteTimeUtc(partial, version.WriteUtc);
@@ -329,6 +311,19 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
                 if (File.Exists(dest)) File.Replace(partial, dest, BackupPath());
                 else File.Move(partial, dest);
             }
+            if (stamp != null && digest != null) RememberUpload(stamp, Convert.ToHexString(digest));
+        }
+        catch (Exception failure) when (digest != null && Recovery != null && File.Exists(partial))
+        {
+            // A complete copy that failed at commit is recoverable. A
+            // partially staged file must never be offered for restoration.
+            try
+            {
+                using var complete = File.OpenRead(partial);
+                Recovery.Save(source, complete, CopyKind.Unsent);
+            }
+            catch (Exception error) { throw new IOException("Recovery failed", new AggregateException(failure, error)); }
+            throw;
         }
         finally { File.Delete(partial); }
     }

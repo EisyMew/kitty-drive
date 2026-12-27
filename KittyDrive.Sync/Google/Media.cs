@@ -122,29 +122,6 @@ public sealed partial class GoogleDrive
         ContentStamp? Stamp = null, string? Sha256 = null);
     internal long ReusedHashBytes { get; private set; }
 
-    // Keep uploads independent of an editor's handle. Freeze exactly the
-    // opened bytes before network I/O and check the live path on every PUT.
-    private sealed class UploadSnapshot(RecoveryStore store, string path, Stream data,
-        (LocalFileVersion Version, long ChangeTime) initial, string digest, ContentStamp? stamp)
-    {
-        public string Digest => digest;
-        public ContentStamp? Stamp => stamp;
-        private bool saved;
-
-        public void Check()
-        {
-            if (LocalFileVersion.ReviewStamp(path) != initial || new FileInfo(path).LinkTarget != null)
-                throw new DriveException("FileBusy");
-        }
-
-        public void Preserve()
-        {
-            if (saved) return;
-            store.SaveChecked(path, data, CopyKind.Unsent);
-            saved = true;
-        }
-    }
-
     protected override async Task UploadAsync(string path, FileStream file, LocalFileVersion version,
         Action<long> progress, CancellationToken ct)
     {
@@ -153,21 +130,11 @@ public sealed partial class GoogleDrive
             await TransferAsync(path, file, version, progress, ct, null).ConfigureAwait(false);
             return;
         }
-        var source = file.Name;
-        if (LocalFileVersion.ReviewStamp(source) is not { } initial || initial.Version != version)
-            throw new DriveException("FileBusy");
-        var stamp = version.Length > ChunkSize ? ContentStamp.Read(file, version) : null;
-        await using var data = recovery.UploadBuffer(source, file);
-        var digest = Convert.ToHexString(await HashStreamAsync(file, ct, data).ConfigureAwait(false));
-        if (data.Length != version.Length || (stamp != null && ContentStamp.Read(file, version) != stamp))
-            throw new DriveException("FileBusy");
-        var snapshot = new UploadSnapshot(recovery, source, data, initial, digest, stamp);
-        snapshot.Check();
-        data.Position = 0;
-        await file.DisposeAsync().ConfigureAwait(false);
+        using var snapshot = await recovery.FreezeAsync(file, version, ct).ConfigureAwait(false);
         try
         {
-            await TransferAsync(path, data, version, progress, ct, snapshot).ConfigureAwait(false);
+            await TransferAsync(path, snapshot.Data, version, progress, ct, snapshot).ConfigureAwait(false);
+            RememberUpload(snapshot.Stamp, snapshot.Digest);
         }
         catch (Exception failure)
         {
@@ -178,7 +145,7 @@ public sealed partial class GoogleDrive
     }
 
     private async Task TransferAsync(string path, Stream file, LocalFileVersion version,
-        Action<long> progress, CancellationToken ct, UploadSnapshot? snapshot)
+        Action<long> progress, CancellationToken ct, RecoveryStore.UploadSnapshot? snapshot)
     {
         var current = await BeforeWriteAsync(path, ct).ConfigureAwait(false);
         if (current is { Folder: true } or { CanEdit: false }) throw new DriveException("Permission");
@@ -374,7 +341,11 @@ public sealed partial class GoogleDrive
             {
                 // One dropped response is common. Only a failed follow-up
                 // query warrants publishing a recovery copy.
-                if (probe && failures > 0 && checksum != null) snapshot?.Preserve();
+                if (probe && failures > 0 && checksum != null && snapshot != null)
+                {
+                    snapshot.Preserve();
+                    file = snapshot.Data;
+                }
                 await Task.Delay(ProbeDelay(failures++), ct).ConfigureAwait(false);
                 probe = true;
                 continue;
