@@ -51,7 +51,21 @@ public sealed class ItemStates : IDisposable
     private readonly Action<string>? _log;
 
     private readonly object _gate = new();
-    private readonly Dictionary<string, ItemState?> _pending = new(StringComparer.OrdinalIgnoreCase);
+    // Read the latest value at dispatch, never a snapshot of the entire backlog.
+    // At most one worker may touch a given path, even if a clear arrives mid-write.
+    private sealed class RequestEntry(ItemState? state)
+    {
+        internal ItemState? State = state;
+        internal LinkedListNode<string>? Node;
+        internal bool Dirty;
+    }
+    private readonly Dictionary<string, RequestEntry> _pending = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<string> _ready = new();
+    private readonly LinkedList<string> _urgent = new();
+    // Bounded history only for duplicate notifications from placeholder conversion.
+    // Ordinary clears (including files moved in under an old name) always go through.
+    private HashSet<string> _cleared = new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<string> _previous = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _reportedFailures = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Failure> _failing = new(StringComparer.OrdinalIgnoreCase);
     private long _failures;
@@ -64,16 +78,16 @@ public sealed class ItemStates : IDisposable
     /// <param name="log">Told each state shown, and what could not be.</param>
     /// <param name="listing">Called with a folder before the shell lists it, to find a file in it; what it gives is disposed once that is over.</param>
     public ItemStates(Action<string>? log = null, Func<string, IDisposable?>? listing = null, ISyncPolicy? policy = null)
-        : this(new ShellItemStateWriter(listing: listing, policy: policy), log)
+        : this(new ShellItemStateWriter(listing: listing, policy: policy), log, policy == null ? 1 : 3)
     {
     }
 
-    internal ItemStates(IItemStateWriter writer, Action<string>? log = null)
+    internal ItemStates(IItemStateWriter writer, Action<string>? log = null, int workers = 1)
     {
         _writer = writer;
         _log = log;
         _idle.SetResult(); // nothing to apply yet
-        _worker = Task.Run(RunAsync);
+        _worker = Task.WhenAll(Enumerable.Range(0, workers).Select(_ => Task.Run(RunAsync)));
     }
 
     /// <summary>The file has a local change that the server does not have yet.</summary>
@@ -101,6 +115,8 @@ public sealed class ItemStates : IDisposable
     /// (its rename clears it under the new name).
     /// </summary>
     public void Clear(string localPath) => Set(localPath, IsConflictCopy(localPath) ? ItemState.ConflictCopy : null);
+    internal void ClearEcho(string localPath) =>
+        Set(localPath, IsConflictCopy(localPath) ? ItemState.ConflictCopy : null, echo: true);
 
     private static bool IsConflictCopy(string localPath) => ConflictCopies.IsConflictCopy(Path.GetFileName(localPath));
 
@@ -151,7 +167,7 @@ public sealed class ItemStates : IDisposable
 
     private sealed record Failure(string Problem, DateTimeOffset Time, long Order);
 
-    private void Set(string localPath, ItemState? state, string? problem = null)
+    private void Set(string localPath, ItemState? state, string? problem = null, bool echo = false)
     {
         if (_disposed || string.IsNullOrEmpty(localPath))
         {
@@ -161,6 +177,9 @@ public sealed class ItemStates : IDisposable
         bool changed;
         lock (_gate)
         {
+            if (echo && state == null && (_cleared.Contains(localPath) || _previous.Contains(localPath))) return;
+            _cleared.Remove(localPath);
+            _previous.Remove(localPath);
             if (state is { Failure: true })
             {
                 // A file that fails again says why this time.
@@ -171,49 +190,39 @@ public sealed class ItemStates : IDisposable
             {
                 changed = _failing.Remove(localPath);
             }
+            if (_idle.Task.IsCompleted)
+                _idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!_pending.TryGetValue(localPath, out var entry))
+            {
+                _pending.Add(localPath, entry = new(state));
+                Enqueue(localPath, entry);
+            }
+            else if (entry.State != state)
+            {
+                entry.State = state;
+                if (entry.Node == null) entry.Dirty = true;
+                else
+                {
+                    var queue = QueueFor(state);
+                    if (entry.Node.List != queue)
+                    {
+                        entry.Node.List!.Remove(entry.Node);
+                        queue.AddLast(entry.Node);
+                    }
+                }
+            }
         }
-
-        if (changed)
-        {
-            FailingChanged?.Invoke();
-        }
-
-        if (_disposed)
-        {
-            return;
-        }
-
-        lock (_gate)
-        {
-            Request(localPath, state);
-        }
-
-        Wake();
+        if (changed) FailingChanged?.Invoke();
     }
 
-    /// <summary>Must be called under <see cref="_gate"/>.</summary>
-    private void Request(string localPath, ItemState? state)
-    {
-        // The first request after all were applied starts a new idle signal;
-        // one made while others are being applied is waited for with them.
-        if (_idle.Task.IsCompleted)
-        {
-            _idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        }
+    // FIFO within a priority so an older clear is never starved by newer clears.
+    private LinkedList<string> QueueFor(ItemState? state) =>
+        state == ItemState.WaitingToUpload ? _ready : _urgent;
 
-        _pending[localPath] = state;
-    }
-
-    private void Wake()
+    private void Enqueue(string path, RequestEntry entry)
     {
-        try
-        {
-            _signal.Release();
-        }
-        catch (ObjectDisposedException)
-        {
-            // Disposed between the request and the wake-up.
-        }
+        entry.Node = QueueFor(entry.State).AddLast(path);
+        _signal.Release();
     }
 
     private async Task RunAsync()
@@ -223,53 +232,55 @@ public sealed class ItemStates : IDisposable
             while (true)
             {
                 await _signal.WaitAsync(_stop.Token).ConfigureAwait(false);
-
-                Dictionary<string, ItemState?> batch;
+                string localPath;
+                ItemState? state;
+                RequestEntry entry;
                 lock (_gate)
                 {
-                    batch = new Dictionary<string, ItemState?>(_pending, StringComparer.OrdinalIgnoreCase);
-                    _pending.Clear();
+                    var queue = _urgent.Count == 0 ? _ready : _urgent;
+                    localPath = queue.First!.Value;
+                    queue.RemoveFirst();
+                    entry = _pending[localPath];
+                    entry.Node = null;
+                    state = entry.State;
                 }
-
-                foreach (var (localPath, state) in batch)
+                try
                 {
-                    try
+                    await _writer.ApplyAsync(localPath, state, _stop.Token).ConfigureAwait(false);
+                    _log?.Invoke(state is null
+                        ? $"Cleared Explorer state for '{localPath}'."
+                        : $"Explorer state for '{localPath}': {state.Value}.");
+                    lock (_gate)
                     {
-                        await _writer.ApplyAsync(localPath, state, _stop.Token).ConfigureAwait(false);
-                        _log?.Invoke(state is null
-                            ? $"Cleared Explorer state for '{localPath}'."
-                            : $"Explorer state for '{localPath}': {state.Value}.");
-                        lock (_gate)
+                        _reportedFailures.Remove(localPath);
+                        if (state == null && !entry.Dirty)
                         {
-                            _reportedFailures.Remove(localPath);
-                        }
-                    }
-                    catch (OperationCanceledException) when (_stop.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex)
-                    {
-                        bool first;
-                        lock (_gate)
-                        {
-                            first = _reportedFailures.Add(localPath);
-                        }
-
-                        if (first)
-                        {
-                            _log?.Invoke($"Could not show the sync state of '{localPath}': {ex.Message}");
+                            if (_cleared.Count >= 16384)
+                            {
+                                _previous.Clear();
+                                (_previous, _cleared) = (_cleared, _previous);
+                            }
+                            _cleared.Add(localPath);
                         }
                     }
                 }
+                catch (OperationCanceledException) when (_stop.IsCancellationRequested) { throw; }
+                catch (Exception ex)
+                {
+                    bool first;
+                    lock (_gate) first = _reportedFailures.Add(localPath);
+                    if (first) _log?.Invoke($"Could not show the sync state of '{localPath}': {ex.Message}");
+                }
 
-                // Under the lock: with a request made meanwhile it is not idle yet.
                 lock (_gate)
                 {
-                    if (_pending.Count == 0)
+                    if (entry.Dirty)
                     {
-                        _idle.TrySetResult();
+                        entry.Dirty = false;
+                        Enqueue(localPath, entry);
                     }
+                    else _pending.Remove(localPath);
+                    if (_pending.Count == 0) _idle.TrySetResult();
                 }
             }
         }
@@ -290,7 +301,7 @@ public sealed class ItemStates : IDisposable
         {
             lock (_gate)
             {
-                return _pending.Count;
+                return _ready.Count + _urgent.Count;
             }
         }
     }
@@ -330,7 +341,6 @@ public sealed class ItemStates : IDisposable
 
         _disposed = true;
         _stop.Cancel();
-        Wake();
         try
         {
             _worker.Wait(TimeSpan.FromSeconds(2));

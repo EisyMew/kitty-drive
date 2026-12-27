@@ -184,6 +184,7 @@ public sealed partial class MainWindow
             await CaptureAsync("activity");
             while (sampling) await Task.Delay(20);
             var saved = transfers;
+            var savedBatch = uploadBatch;
             sampling = true;
             try
             {
@@ -191,7 +192,11 @@ public sealed partial class MainWindow
                     $"Demo/Music/Track {i}.mp3", 8000000, i < 2 ? TransferState.Active : TransferState.Done,
                     DateTimeOffset.Now, 1200000)).ToArray();
                 transfers = new(examples[..2], examples[2..]);
+                uploadBatch = new(1560, 12000, 9600000000, 10000000000);
                 RenderTransfers(true);
+                Check(ActivityBatch.Visibility == Visibility.Visible && ActivityBatch.Text == HomeBatch.Text
+                    && ActivityBatch.Text.Contains(Bytes(9600000000)) && ActivityBatch.Text.Contains(12000.ToString("N0")),
+                    "Confirmed files and bytes on both dashboards");
                 var firstRow = activityRows[0];
                 transfers = transfers with { Active = [examples[0] with { Bytes = 4600000 }, examples[1]] };
                 RenderTransfers(false);
@@ -202,6 +207,7 @@ public sealed partial class MainWindow
             finally
             {
                 transfers = saved;
+                uploadBatch = savedBatch;
                 sampling = false;
                 RenderTransfers(true);
             }

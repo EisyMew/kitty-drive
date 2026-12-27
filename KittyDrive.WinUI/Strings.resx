@@ -338,4 +338,5 @@
   <data name="AuditRemote" xml:space="preserve"><value>Not found remotely</value></data>
   <data name="AuditUnknown" xml:space="preserve"><value>Unverified</value></data>
   <data name="AuditDifferent" xml:space="preserve"><value>Different content</value></data>
+  <data name="UploadBatch" xml:space="preserve"><value>Current upload batch · {0:N0} of {1:N0} files confirmed · {2} of about {3}</value></data>
 </root>

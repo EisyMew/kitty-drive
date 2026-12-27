@@ -20,6 +20,9 @@ public sealed record SyncRootStatus(
 /// </summary>
 public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 {
+    private volatile UploadBatch? _uploadBatch;
+    public UploadProgress Uploads => _uploadBatch?.Snapshot() ?? default;
+
     private readonly string _syncRootPath;
     private readonly string? _driveName;
     private readonly string _remote;
@@ -1523,7 +1526,22 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // Where something was really changed here (not the client's own
         // writes, which the plan dropped), the folder is in use. Asked of the
         // disk once per file: the same uploads are marked as waiting below.
-        var changedUploads = plan.Uploads.Where(u => HasUnsyncedLocalChanges(u.LocalPath)).ToList();
+        var changedUploads = new List<PlannedItem>(plan.Uploads.Count);
+        var echoed = new List<LocalChange>();
+        foreach (var file in plan.Uploads)
+        {
+            if (HasUnsyncedLocalChanges(file.LocalPath)) changedUploads.Add(file);
+            else if (_policy != null && plan.Steps.Count == 0 && !_retries.Has(file.LocalPath) && File.Exists(file.LocalPath) &&
+                file.From.All(c => c.Kind == LocalChangeKind.Changed))
+            {
+                // Conversion to a placeholder can echo the entire initial upload.
+                // Only acknowledge this snapshot. A later write has a newer sequence.
+                ClearStates(file.From, echo: true);
+                echoed.AddRange(file.From);
+            }
+            else changedUploads.Add(file);
+        }
+        if (echoed.Count != 0) _changes.Complete(echoed);
         foreach (var path in plan.Steps.SelectMany(PathsOf)
                      .Concat(plan.Folders.Select(f => f.LocalPath))
                      .Concat(changedUploads.Select(u => u.LocalPath)))
@@ -1598,19 +1616,34 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // New items found on the way (a folder moved in, or renamed before the
         // server had it) join the plan's later steps.
         var folders = new Queue<PlannedItem>(plan.Folders);
-        var uploads = new List<PlannedItem>(plan.Uploads);
+        var uploads = new List<PlannedItem>(changedUploads);
+        var knownFolders = folders.Select(f => f.LocalPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var knownFiles = uploads.Select(f => f.LocalPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var batch = _policy is null ? null : new UploadBatch();
+        if (batch != null)
+        {
+            foreach (var item in uploads)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                batch.Plan(SizeOf(item.LocalPath));
+            }
+        }
         void Follow(string localPath)
         {
-            if (IsStateFile(localPath)) return;
+            // New directories enumerate their children again to catch changes during
+            // the scan. Avoid both a second enqueue and a linear scan per child.
+            if (knownFiles.Contains(localPath) || knownFolders.Contains(localPath) || IsStateFile(localPath)) return;
             if (Directory.Exists(localPath))
             {
+                knownFolders.Add(localPath);
                 folders.Enqueue(new PlannedItem(localPath, []));
                 underWay.Add(localPath);
                 AddSending(1);
             }
-            else if (File.Exists(localPath) && !uploads.Any(u => LocalChanges.Same(u.LocalPath, localPath)))
+            else if (File.Exists(localPath) && knownFiles.Add(localPath))
             {
                 uploads.Add(new PlannedItem(localPath, []));
+                batch?.Plan(SizeOf(localPath));
                 underWay.Add(localPath);
                 AddSending(1);
             }
@@ -1621,14 +1654,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         bool HoldsHeld(params string[] paths) => paths.Any(path => held.Any(h => LocalChanges.IsAtOrUnder(h, path)));
         bool WaitsItsTurn(string path) => _stepRetries.NextTry(path) is { } at && at > DateTimeOffset.UtcNow;
 
-        var steps = plan.Steps.Count + plan.Folders.Count + plan.Uploads.Count;
+        var steps = plan.Steps.Count + plan.Folders.Count + uploads.Count;
         if (steps > 0)
         {
             _log?.Invoke(
                 $"Local changes: {plan.Moves.Count()} move(s), {plan.Deletes.Count()} delete(s), " +
-                $"{plan.Folders.Count} new folder(s), {plan.Uploads.Count} upload(s).");
+                $"{plan.Folders.Count} new folder(s), {uploads.Count} upload(s).");
         }
 
+        _uploadBatch = batch;
         SetSending(steps);
         ChangesCounted();
         IDisposable? noListing = null;
@@ -1724,7 +1758,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     {
                         try
                         {
-                            if (await UploadAsync(upload.LocalPath, cancellationToken).ConfigureAwait(false) &&
+                            if (await UploadCoreAsync(upload.LocalPath, cancellationToken, batch).ConfigureAwait(false) &&
                                 _backend?.UsesTemporaryUploadNames != false)
                             {
                                 sentTo[Path.GetDirectoryName(upload.LocalPath)!] = 0;
@@ -1768,6 +1802,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             noListing?.Dispose();
             _beingSent.Clear(); // those that did not get their turn
+            _uploadBatch = null;
             SetSending(0);
             LookForUnsent();
         }
@@ -2036,13 +2071,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// was sent, or put back because the file was still downloading), or the
     /// step found a conflict it could not keep a copy of, and marked it.
     /// </summary>
-    private void ClearStates(IReadOnlyList<LocalChange> from)
+    private void ClearStates(IReadOnlyList<LocalChange> from, bool echo = false)
     {
         foreach (var localPath in ChangedPaths(from).Distinct(StringComparer.OrdinalIgnoreCase))
         {
             if (!_changes.HasChangeFor(localPath, from) && !_notCopiedAside.ContainsKey(localPath))
             {
-                _itemStates.Clear(localPath);
+                if (echo) _itemStates.ClearEcho(localPath);
+                else _itemStates.Clear(localPath);
             }
         }
     }
@@ -5267,14 +5303,20 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                             synced.WriteUtc.ToFileTimeUtc() == entry.WriteTime) continue;
                     }
 
-                    // Revalidate all candidates, including the parent chain, before
-                    // accepting a change. An old listing cannot authorize an upload.
-                    if (!IsStateFile(path) && HasUnsyncedLocalChanges(path)) QueueFile(path);
+                    // Ordinary children of a checked parent are only candidates here.
+                    // Discovery.Read rejects links, and UploadAsync rechecks the entire
+                    // path immediately before opening it. Never skip policy checks on a
+                    // custom provider that needs per-file admission.
+                    if (_policy.CanQueuePlainFiles && (entry.Attributes & FileAttributes.ReparsePoint) == 0)
+                        QueueFile(path);
+                    else if (!IsStateFile(path) && HasUnsyncedLocalChanges(path)) QueueFile(path);
                 }
             }
         }
 
-        if ((atStart ? DiscoverRenames(allFolders.Concat(unsynced)) : 0) is not { } renames)
+        // A fresh empty index has no previous names to recover.
+        if ((atStart && (TrackedCount() != 0 || _changes.HasMoveOrDelete)
+            ? DiscoverRenames(allFolders.Concat(unsynced)) : 0) is not { } renames)
         {
             DiscoverLocalChanges(atStart);
             return;
@@ -5361,7 +5403,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         return renames.Count - leftOut.Count;
     }
 
-    public async Task<bool> UploadAsync(string localPath, CancellationToken cancellationToken = default)
+    public Task<bool> UploadAsync(string localPath, CancellationToken cancellationToken = default)
+        => UploadCoreAsync(localPath, cancellationToken, null);
+
+    private async Task<bool> UploadCoreAsync(string localPath, CancellationToken cancellationToken, UploadBatch? batch)
     {
         if (_policy is not null && IsStateFile(localPath)) return false;
         _notCopiedAside.TryRemove(localPath, out _);
@@ -5533,6 +5578,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             : $"Uploaded '{relative}' ({sent.Length} bytes) to {fs}{remoteDirectory}.");
 
         MarkSent(localPath, relative, state.IsPlaceholder, sent);
+        batch?.Complete(sent.Length);
         return !alreadyThere;
     }
 
@@ -5560,6 +5606,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             : _placeholders.ConvertToPlaceholder(localPath, identity, markInSync: true, unchangedFrom: sent);
         if (marked)
         {
+            // Windows verified the exact version through the handle. A watcher
+            // echo may keep the journal entry alive until the next pass. Retire
+            // its old waiting icon now, without consuming any newer write.
+            if (_policy != null && !wasPlaceholder && !_changes.HasMoveOrDelete)
+                _itemStates.Clear(localPath);
             return;
         }
 

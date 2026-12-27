@@ -42,6 +42,45 @@ public class ItemStatesTests
     }
 
     [Fact]
+    public async Task EchoSkipsOnlyAnUninterruptedSuccessfulClear()
+    {
+        var writer = new RecordingWriter();
+        using var states = new ItemStates(writer, workers: 3);
+        const string file = @"C:\drive\track.mp3";
+        states.Clear(file);
+        await states.WhenIdleAsync(TimeSpan.FromSeconds(5));
+        states.ClearEcho(file);
+        await states.WhenIdleAsync(TimeSpan.FromSeconds(5));
+        Assert.Single(writer.Applied);
+        states.WaitingToUpload(file);
+        await states.WhenIdleAsync(TimeSpan.FromSeconds(5));
+        states.ClearEcho(file);
+        await states.WhenIdleAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal([null, ItemState.WaitingToUpload.Value, null], writer.ValuesFor(file));
+    }
+
+    [Fact]
+    public async Task CompletedFilesJumpAheadOfTheWaitingBacklog()
+    {
+        var writer = new RecordingWriter(block: true);
+        using var states = new ItemStates(writer);
+        const string busy = @"C:\drive\busy";
+        const string last = @"C:\drive\last";
+        states.WaitingToUpload(busy);
+        await writer.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        for (int i = 0; i < 12000; ++i) states.WaitingToUpload($@"C:\drive\{i}");
+        states.WaitingToUpload(last);
+        states.Clear(last);
+        states.Clear(busy);
+        writer.Release();
+        await states.WhenIdleAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal([ItemState.WaitingToUpload.Value, null], writer.ValuesFor(busy));
+        Assert.Equal([null], writer.ValuesFor(last));
+        Assert.All(writer.Applied.Skip(1).Take(2), entry => Assert.Null(entry.Value));
+        Assert.Equal(12003, writer.Applied.Count);
+    }
+
+    [Fact]
     public async Task ABurstForOneFile_WhileTheShellIsBusy_IsAppliedOnce()
     {
         var writer = new RecordingWriter(block: true);

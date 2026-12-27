@@ -106,6 +106,7 @@ public sealed partial class MainWindow
         previousPoll = default;
         sampledRoots = [];
         currentTransfers = sendingSteps = waitingSteps = 0;
+        uploadBatch = default;
         uploadSpeed = 0;
         Navigation.SelectedItem = HomeTab;
         InvalidatePreview();

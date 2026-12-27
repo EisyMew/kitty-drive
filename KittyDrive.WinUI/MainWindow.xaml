@@ -122,6 +122,7 @@
          <TextBlock Style="{StaticResource Section}" x:Name="RecentHeading" k:Words.Key="Recent" VerticalAlignment="Center" Margin="0"/>
          <HyperlinkButton Grid.Column="1" k:Words.Key="SeeAll" Click="GoActivity"/>
         </Grid>
+        <TextBlock x:Name="HomeBatch" Style="{StaticResource Muted}" TextWrapping="Wrap" Visibility="Collapsed"/>
         <Border Style="{StaticResource Card}" Padding="19,4"><StackPanel x:Name="RecentRows"/></Border>
        </StackPanel>
       </StackPanel>
@@ -129,6 +130,7 @@
        <Grid ColumnDefinitions="*,Auto">
         <StackPanel Spacing="4" VerticalAlignment="Center">
          <TextBlock FontWeight="SemiBold" x:Name="TransferTitle" TextWrapping="Wrap"/>
+         <TextBlock x:Name="ActivityBatch" Style="{StaticResource Muted}" TextWrapping="Wrap" Visibility="Collapsed"/>
          <TextBlock x:Name="TransferDetail" Style="{StaticResource Muted}"/>
         </StackPanel>
         <Button Style="{StaticResource Touch}" k:Words.Key="SyncNow" Click="SyncClick" Grid.Column="1" x:Name="RefreshActivity"/>

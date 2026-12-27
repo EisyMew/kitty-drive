@@ -92,6 +92,7 @@ public sealed partial class DrivePolicy : ISyncPolicy
         return false;
     }
 
+    public bool CanQueuePlainFiles => true;
     public bool LocalProtected(string relative)
     {
         if (Excluded(relative)) return true;

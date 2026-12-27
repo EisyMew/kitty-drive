@@ -11,6 +11,18 @@ namespace OpenCfDrive.Tests;
 public class KittyLoadTests
 {
     [Fact]
+    public void BatchShowsConfirmedFilesAndBytesSeparately()
+    {
+        var batch = new UploadBatch();
+        batch.Plan(96);
+        for (int i = 0; i < 4; ++i) batch.Plan(1);
+        batch.Complete(96);
+        Assert.Equal(new UploadProgress(1, 5, 96, 100), batch.Snapshot());
+        Parallel.For(0, 4, _ => batch.Complete(2));
+        Assert.Equal(new UploadProgress(5, 5, 104, 104), batch.Snapshot());
+    }
+
+    [Fact]
     public void PathChecksPreserveReservedNamesSegmentsAndUnicode()
     {
         var rules = new DrivePolicy(["private", @"路径\temp"]);

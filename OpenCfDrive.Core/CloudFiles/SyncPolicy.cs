@@ -17,6 +17,7 @@ public interface IRemoteHints
 public interface ISyncPolicy
 {
     string FormatItemState(string value, bool failure) => value;
+    bool CanQueuePlainFiles => false;
     bool Excluded(string relative);
     bool LocalProtected(string relative);
     bool ProtectedTree(string relative);

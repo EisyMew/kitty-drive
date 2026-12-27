@@ -271,6 +271,30 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
         }
     }
 
+    // Unlike a network upload the playground also writes to the local disk.
+    // Report intermediate bytes and yield at 8 MiB boundaries under contention.
+    private static async Task CopyLargeAsync(Stream input, Stream output, Action<long> progress, CancellationToken ct)
+    {
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(256 * 1024);
+        try
+        {
+            long total = 0, reported = 0, started = Environment.TickCount64;
+            int read;
+            while ((read = await input.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false)) > 0)
+            {
+                await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                total += read;
+                if (total - reported < 8 * 1024 * 1024) continue;
+                progress(total);
+                reported = total;
+                await BackgroundIo.YieldAsync(started, ct).ConfigureAwait(false);
+                started = Environment.TickCount64;
+            }
+            if (total != reported) progress(total);
+        }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer); }
+    }
+
     private string BackupPath() => Path.Combine(trash, Guid.NewGuid().ToString("N"));
 
     protected override async Task UploadAsync(string path, FileStream file, LocalFileVersion version, Action<long> progress, CancellationToken ct)
@@ -282,8 +306,15 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
             await using (var target = File.Open(partial, FileMode.CreateNew, FileAccess.Write))
             {
                 BackgroundIo.LowerPriority(target);
-                await file.CopyToAsync(target, ct).ConfigureAwait(false);
-                progress(file.Length);
+                if (version.Length < 8 * 1024 * 1024)
+                {
+                    await file.CopyToAsync(target, ct).ConfigureAwait(false);
+                    progress(file.Length);
+                }
+                else
+                {
+                    await CopyLargeAsync(file, target, progress, ct).ConfigureAwait(false);
+                }
             }
             File.SetLastWriteTimeUtc(partial, version.WriteUtc);
             using (new NameLease(names, write: true))

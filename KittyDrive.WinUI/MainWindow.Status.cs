@@ -14,6 +14,7 @@ namespace KittyDrive.WinUI;
 public sealed partial class MainWindow
 {
     private long currentTransfers, sendingSteps, waitingSteps;
+    private OpenCfDrive.Core.CloudFiles.UploadProgress uploadBatch;
     private double uploadSpeed;
     private DriveSession[] sampledRoots = [];
 
@@ -49,6 +50,9 @@ public sealed partial class MainWindow
             currentTransfers = snapshot.Count;
             uploadSpeed = snapshot.Speed;
             var states = roots.Select(s => s.Engine.Activity).ToArray();
+            var batches = roots.Select(s => s.Engine.Uploads).ToArray();
+            uploadBatch = new(batches.Sum(b => b.Files), batches.Sum(b => b.TotalFiles),
+                batches.Sum(b => b.Bytes), batches.Sum(b => b.TotalBytes));
             sendingSteps = states.Sum(a => (long)a.Sending);
             waitingSteps = states.Sum(a => (long)a.Waiting);
             if (!roots.SequenceEqual(sampledRoots)) previousPoll = default;
@@ -270,6 +274,11 @@ public sealed partial class MainWindow
         var summary = model.Session != null && (sendingSteps > 0 || waitingSteps > 0)
             ? T("TransferWork", sendingSteps, waitingSteps) : null;
         TransferTitle.Text = title != null && summary != null ? $"{title}  ·  {summary}" : title ?? summary ?? T("History");
+        var hasBatch = model.Session != null && uploadBatch.TotalFiles > 0;
+        HomeBatch.Visibility = ActivityBatch.Visibility = Show(hasBatch);
+        HomeBatch.Text = ActivityBatch.Text = hasBatch
+            ? T("UploadBatch", uploadBatch.Files, uploadBatch.TotalFiles, Bytes(uploadBatch.Bytes), Bytes(uploadBatch.TotalBytes))
+            : "";
         RecentHeading.Text = title ?? T("Recent");
         TransferDetail.Text = T("Speeds", Bytes(count > 0 ? uploadSpeed : 0), Bytes(downloadSpeed));
         var panel = page == 0 ? RecentRows : TransferRows;

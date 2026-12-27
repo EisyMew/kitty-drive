@@ -53,9 +53,9 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
 {
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly object _gate = new();
-    private readonly List<LocalChange> _changes = [];
-    // Appends preserve positions. Only Complete compacts the ordered queue.
-    private Dictionary<string, int> _written = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<LocalChange> _changes = new();
+    // Stable nodes preserve journal order and let a completed upload leave in O(1).
+    private readonly Dictionary<string, LinkedListNode<LocalChange>> _written = new(StringComparer.OrdinalIgnoreCase);
     private long _seq;
 
     /// <summary>After every change recorded: the cue for a local run.</summary>
@@ -79,7 +79,7 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
         {
             lock (_gate)
             {
-                return _changes.Exists(c => c.Kind != LocalChangeKind.Changed);
+                return _changes.Count != _written.Count;
             }
         }
     }
@@ -98,7 +98,7 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     internal bool StillWriting(string path)
     {
         lock (_gate)
-            return _written.TryGetValue(path, out var i) && _changes[i].LastRepeat is { } at &&
+            return _written.TryGetValue(path, out var i) && i.Value.LastRepeat is { } at &&
                 _time.GetElapsedTime(at) < SyncScheduler.LocalChangeDelay;
     }
 
@@ -106,18 +106,18 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     {
         lock (_gate)
         {
-            if (!_written.TryGetValue(localPath, out int index))
+            if (!_written.TryGetValue(localPath, out var index))
             {
                 if (existingOnly) return false;
-                _written.Add(localPath, _changes.Count);
-                _changes.Add(new LocalChange(++_seq, LocalChangeKind.Changed, localPath, RecordedAt: _time.GetUtcNow()));
+                var item = new LocalChange(++_seq, LocalChangeKind.Changed, localPath, RecordedAt: _time.GetUtcNow());
+                _written.Add(localPath, _changes.AddLast(item));
             }
             else
             {
-                _changes[index] = _changes[index] with
+                index.Value = index.Value with
                 {
                     Seq = ++_seq,
-                    LastRepeat = existingOnly ? _time.GetTimestamp() : _changes[index].LastRepeat
+                    LastRepeat = existingOnly ? _time.GetTimestamp() : index.Value.LastRepeat
                 };
             }
         }
@@ -139,11 +139,12 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
         LocalChange? before;
         lock (_gate)
         {
-            var index = fileId == 0 ? -1 : _changes.FindLastIndex(c => c.FileId == fileId);
-            before = index >= 0 && _changes[index] is { Kind: LocalChangeKind.Deleted } last && Same(last.LocalPath, localPath) ? last : null;
+            var index = fileId == 0 ? null : _changes.Last;
+            while (index != null && index.Value.FileId != fileId) index = index.Previous;
+            before = index?.Value is { Kind: LocalChangeKind.Deleted } last && Same(last.LocalPath, localPath) ? last : null;
             if (before is not null && !isDirectory)
             {
-                _changes[index] = before with { RecordedAt = _time.GetUtcNow() };
+                index!.Value = before with { RecordedAt = _time.GetUtcNow() };
             }
         }
 
@@ -174,11 +175,11 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     {
         lock (_gate)
         {
-            for (var i = 0; i < _changes.Count; i++)
+            for (var i = _changes.First; i != null; i = i.Next)
             {
-                if (_changes[i] is { Kind: not LocalChangeKind.Changed } change && IsAtOrUnder(localPath, change.LocalPath))
+                if (i.Value is { Kind: not LocalChangeKind.Changed } change && IsAtOrUnder(localPath, change.LocalPath))
                 {
-                    _changes[i] = change with { RecordedAt = _time.GetUtcNow() };
+                    i.Value = change with { RecordedAt = _time.GetUtcNow() };
                 }
             }
         }
@@ -254,7 +255,7 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
             lock (_gate)
             {
                 var (kind, newLocalPath) = row.Kind == PendingChangeKind.Delete ? (LocalChangeKind.Deleted, null) : (LocalChangeKind.Renamed, row.NewLocalPath);
-                _changes.Add(new LocalChange(
+                _changes.AddLast(new LocalChange(
                     ++_seq, kind, row.LocalPath, newLocalPath, row.RemotePath, row.FileId, row.RemotePath.EndsWith('/'),
                     JournalId: row.Id, RecordedAt: _time.GetUtcNow(), BeforeStart: true));
             }
@@ -276,27 +277,40 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
         var journal = new List<long>();
         lock (_gate)
         {
-            var seqs = done.Select(c => c.Seq).ToHashSet();
-            var finished = _changes.Where(c => seqs.Contains(c.Seq)).ToList();
-            if (_changes.RemoveAll(c => seqs.Contains(c.Seq)) != 0)
+            HashSet<long>? structural = null;
+            foreach (var change in done)
             {
-                if (_written.Count > 8192 && _changes.Count < _written.Count / 4)
-                    _written = new(StringComparer.OrdinalIgnoreCase);
-                else
-                    _written.Clear();
-                for (int i = 0; i < _changes.Count; i++)
-                    if (_changes[i].Kind == LocalChangeKind.Changed)
-                        _written.Add(_changes[i].LocalPath, i);
-                if (_changes.Capacity > 8192 && _changes.Count < _changes.Capacity / 4)
-                    _changes.TrimExcess();
+                if (change.Kind != LocalChangeKind.Changed)
+                {
+                    (structural ??= []).Add(change.Seq);
+                    continue;
+                }
+                // A newer notification could have replaced this exact node during transfer.
+                if (_written.TryGetValue(change.LocalPath, out var node) && node.Value.Seq == change.Seq)
+                {
+                    _written.Remove(change.LocalPath);
+                    _changes.Remove(node);
+                }
             }
-            journal.AddRange(finished
-                .Where(c => c.JournalId != 0 && !_changes.Any(other => other.JournalId == c.JournalId))
-                .Select(c => c.JournalId)
-                .Distinct());
+            if (structural != null)
+            {
+                for (var node = _changes.First; node != null;)
+                {
+                    var next = node.Next;
+                    if (structural.Contains(node.Value.Seq))
+                    {
+                        if (node.Value.JournalId != 0) journal.Add(node.Value.JournalId);
+                        _changes.Remove(node);
+                    }
+                    node = next;
+                }
+                journal.RemoveAll(id => _changes.Any(c => c.JournalId == id));
+            }
+            if (_written.EnsureCapacity(0) > 8192 && _written.Count < _written.EnsureCapacity(0) / 4)
+                _written.TrimExcess();
         }
 
-        foreach (var id in journal)
+        foreach (var id in journal.Distinct())
         {
             store.RemovePendingChange(id);
         }
@@ -457,7 +471,7 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     {
         lock (_gate)
         {
-            return _changes.Any(c => c.Kind != LocalChangeKind.Changed &&
+            return _changes.Count != _written.Count && _changes.Any(c => c.Kind != LocalChangeKind.Changed &&
                                      (IsAtOrUnder(localPath, c.LocalPath) ||
                                       (c.NewLocalPath is not null && IsAtOrUnder(localPath, c.NewLocalPath))));
         }
@@ -479,7 +493,7 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
         var these = move.Select(c => c.Seq).ToHashSet();
         lock (_gate)
         {
-            return _changes.Any(c => c.Kind != LocalChangeKind.Changed && !these.Contains(c.Seq) &&
+            return _changes.Count != _written.Count && _changes.Any(c => c.Kind != LocalChangeKind.Changed && !these.Contains(c.Seq) &&
                                      (IsAtOrUnder(back, c.LocalPath) || (c.FileId != 0 && Same(c.LocalPath, here)) ||
                                       (c.NewLocalPath is { } to && (IsAtOrUnder(back, to) || IsAtOrUnder(to, here) || IsUnder(c.LocalPath, here)))));
         }
@@ -491,7 +505,7 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
         var folder = Path.TrimEndingDirectorySeparator(localDirectory);
         lock (_gate)
         {
-            return _changes.Any(c => c.Kind != LocalChangeKind.Changed &&
+            return _changes.Count != _written.Count && _changes.Any(c => c.Kind != LocalChangeKind.Changed &&
                                      (IsUnder(c.LocalPath, folder) ||
                                       (c.NewLocalPath is not null && IsUnder(c.NewLocalPath, folder))));
         }
@@ -507,6 +521,7 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
         var path = remotePath.TrimEnd('/');
         lock (_gate)
         {
+            if (_changes.Count == _written.Count) return null;
             return _changes.LastOrDefault(c =>
                 c.Kind == LocalChangeKind.Renamed &&
                 c.RemotePath is { } renamed &&
@@ -524,7 +539,7 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     {
         lock (_gate)
         {
-            return _changes.Any(c => c.Kind != LocalChangeKind.Changed &&
+            return _changes.Count != _written.Count && _changes.Any(c => c.Kind != LocalChangeKind.Changed &&
                                      (Same(c.LocalPath, localPath) ||
                                       (c.NewLocalPath is not null && Same(c.NewLocalPath, localPath))));
         }
@@ -540,11 +555,11 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     /// </summary>
     public bool HasChangeFor(string localPath, IReadOnlyCollection<LocalChange> except)
     {
-        var excluded = except.Select(c => c.Seq).ToHashSet();
         lock (_gate)
         {
-            return _changes.Any(c =>
-                !excluded.Contains(c.Seq) &&
+            if (_written.TryGetValue(localPath, out var node) && !except.Any(c => c.Seq == node.Value.Seq)) return true;
+            return _changes.Count != _written.Count && _changes.Any(c =>
+                c.Kind != LocalChangeKind.Changed && !except.Any(e => e.Seq == c.Seq) &&
                 (Same(c.LocalPath, localPath) || (c.NewLocalPath is not null && Same(c.NewLocalPath, localPath))));
         }
     }
@@ -553,7 +568,7 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     {
         lock (_gate)
         {
-            _changes.Add(change with { Seq = ++_seq, RecordedAt = _time.GetUtcNow() });
+            _changes.AddLast(change with { Seq = ++_seq, RecordedAt = _time.GetUtcNow() });
         }
 
         Recorded?.Invoke();
@@ -749,16 +764,17 @@ public static class LocalChangePlanner
     {
         var steps = new List<Step>();
         var changed = new List<Item>();
+        var byPath = new Dictionary<string, Item>(StringComparer.OrdinalIgnoreCase);
         var dropped = new List<DroppedChange>();
         var later = new List<LocalChange>();
         var inOrder = changes.OrderBy(c => c.Seq).ToList();
 
         Item ChangedAt(string localPath)
         {
-            var item = changed.FirstOrDefault(i => LocalChanges.Same(i.LocalPath, localPath));
-            if (item is null)
+            if (!byPath.TryGetValue(localPath, out var item))
             {
                 item = new Item(localPath);
+                byPath.Add(localPath, item);
                 changed.Add(item);
             }
 

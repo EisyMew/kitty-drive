@@ -338,4 +338,5 @@
   <data name="AuditRemote" xml:space="preserve"><value>云端未找到</value></data>
   <data name="AuditUnknown" xml:space="preserve"><value>无法核实</value></data>
   <data name="AuditDifferent" xml:space="preserve"><value>内容不同</value></data>
+  <data name="UploadBatch" xml:space="preserve"><value>本批上传已确认 {0:N0} / {1:N0} 个文件  ·  {2} / 约 {3}</value></data>
 </root>
