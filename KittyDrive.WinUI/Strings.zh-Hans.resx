@@ -43,6 +43,8 @@
   <data name="LabQuota" xml:space="preserve"><value>体验盘所在磁盘</value></data>
   <data name="ReloadSpace" xml:space="preserve"><value>刷新容量</value></data>
   <data name="Used" xml:space="preserve"><value>已用 {0} / {1}  ·  {2:P1}</value></data>
+  <data name="ExplorerQuota" xml:space="preserve"><value>{0} / {1} · 剩余 {2}</value></data>
+  <data name="ExplorerPreviewQuota" xml:space="preserve"><value>Google · {0} / {1} · 剩余 {2}</value></data>
   <data name="Left" xml:space="preserve"><value>剩余 {0}</value></data>
   <data name="UsedOnly" xml:space="preserve"><value>已用 {0}</value></data>
   <data name="Unavailable" xml:space="preserve"><value>暂时无法获取容量</value></data>

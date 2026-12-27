@@ -173,9 +173,13 @@ public sealed partial class MainWindow
             "ReviewNeeded" => StorageProviderState.Warning, "NeedsHelp" => StorageProviderState.Error,
             "Ready" => StorageProviderState.InSync, _ => StorageProviderState.Syncing
         };
-        var storage = SpaceDetail.Text + (SpaceFree.Text.Length == 0 ? "" : "   ·   " + SpaceFree.Text);
+        // Explorer sizes the flyout to its longest label. Leave the detailed breakdown in the app.
+        var storage = quota is { Total: > 0 } space
+            ? T(drive is { Demo: true, PreviewQuota: true } ? "ExplorerPreviewQuota" : "ExplorerQuota",
+                Bytes(space.Used), Bytes(space.Total.Value), Bytes(space.Remaining!.Value))
+            : SpaceDetail.Text;
         explorer.Update(drive == null ? null : new ExplorerSnapshot(DrivePolicy.ShellId(drive.Root),
-            providerState, currentLabel, T("Show"), quota, drive is { Demo: true, PreviewQuota: true } ? T("PreviewLabel") + " · " + storage : storage));
+            providerState, currentLabel, T("Show"), quota, storage));
         tray?.Update(drive == null ? T("NotConnected") : currentLabel, SpaceFree.Text, drive != null, live != null, busy);
         SafetyTab.InfoBadge = pending || issue != null || activity.Conflicts + activity.Failing > 0
             ? SafetyTab.InfoBadge ?? new InfoBadge() : null;

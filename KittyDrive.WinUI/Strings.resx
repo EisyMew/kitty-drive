@@ -43,6 +43,8 @@
   <data name="LabQuota" xml:space="preserve"><value>Local disk · playground</value></data>
   <data name="ReloadSpace" xml:space="preserve"><value>Refresh storage</value></data>
   <data name="Used" xml:space="preserve"><value>{0} of {1} used  ·  {2:P1}</value></data>
+  <data name="ExplorerQuota" xml:space="preserve"><value>{0} of {1} · {2} free</value></data>
+  <data name="ExplorerPreviewQuota" xml:space="preserve"><value>Google · {0} of {1} · {2} free</value></data>
   <data name="Left" xml:space="preserve"><value>{0} free</value></data>
   <data name="UsedOnly" xml:space="preserve"><value>{0} used</value></data>
   <data name="Unavailable" xml:space="preserve"><value>Storage unavailable</value></data>
