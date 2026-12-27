@@ -105,6 +105,33 @@ internal sealed class Motion
             To(target, "Opacity", 0.2, 1, 200));
     }
 
+    // ContentDialog hosts its surface in a separate popup. Keep the native scale
+    // transform intact and animate the surface, including its title and buttons.
+    public void OnDialogLoad(FrameworkElement content)
+    {
+        content.Loaded += Start;
+        void Start(object sender, RoutedEventArgs args)
+        {
+            content.Loaded -= Start;
+            if (!Runs) return;
+            for (DependencyObject? node = content; node != null; node = VisualTreeHelper.GetParent(node))
+            {
+                if (node is not Border { Name: "BackgroundElement" } surface) continue;
+                var visual = Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(surface);
+                var slide = visual.Compositor.CreateVector3KeyFrameAnimation();
+                slide.Target = "Translation";
+                slide.Duration = TimeSpan.FromMilliseconds(270);
+                slide.InsertKeyFrame(0, new System.Numerics.Vector3(0, 18, 0));
+                slide.InsertKeyFrame(1, System.Numerics.Vector3.Zero,
+                    visual.Compositor.CreateCubicBezierEasingFunction(new(.12f, .85f), new(.24f, 1)));
+                surface.StartAnimation(slide);
+                Run(surface, To(surface, "Opacity", .05, 1, 210));
+                return;
+            }
+            Enter(content);
+        }
+    }
+
     public void Pop(FrameworkElement badge)
     {
         var t = Prepare(badge);

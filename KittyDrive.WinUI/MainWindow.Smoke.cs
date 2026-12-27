@@ -141,6 +141,7 @@ public sealed partial class MainWindow
             await CaptureAsync("protection");
             await CheckReviewInWindowAsync();
             Navigation.SelectedItem = DriveTab;
+            if (PeerButton.CornerRadius.TopLeft <= 0) throw new InvalidOperationException("Square secondary button");
             await CaptureAsync("drive-info");
             Navigation.SelectedItem = HomeTab;
             Themes.SelectedIndex = 2;
@@ -205,8 +206,10 @@ public sealed partial class MainWindow
         }
         foreach (bool accept in new[] { false, true })
         {
+            var started = motion.Started;
             var result = NoticeAsync(true);
             await ClickDialog(accept ? "AcceptNotice" : "Quit");
+            if (motion.Runs && motion.Started <= started) throw new InvalidOperationException("Missing dialog transition");
             if (await result != accept || model.NoticeAccepted) throw new InvalidOperationException("Notice decision");
         }
         Navigation.SelectedItem = DriveTab;

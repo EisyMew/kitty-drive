@@ -174,9 +174,10 @@
          <Expander x:Name="ClientGuide" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" k:Words.Key="ClientSetup">
           <StackPanel Spacing="8">
            <TextBlock k:Words.Key="PersonalHelp" TextWrapping="Wrap"/>
-           <HyperlinkButton k:Words.Key="PersonalLink" NavigateUri="https://console.cloud.google.com/auth/overview/personal"/>
+           <HyperlinkButton Padding="0,6" HorizontalContentAlignment="Left" k:Words.Key="PersonalLink" NavigateUri="https://console.cloud.google.com/auth/overview/personal"/>
            <TextBlock k:Words.Key="ApiHelp" TextWrapping="Wrap"/>
-           <HyperlinkButton k:Words.Key="ApiLink" NavigateUri="https://console.cloud.google.com/apis/library/drive.googleapis.com"/>
+           <HyperlinkButton Padding="0,6" HorizontalContentAlignment="Left" k:Words.Key="ApiLink" NavigateUri="https://console.cloud.google.com/apis/library/drive.googleapis.com"/>
+           <TextBlock k:Words.Key="ClientPurpose" TextWrapping="Wrap"/>
            <TextBlock k:Words.Key="ClientHelp" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
            <Button x:Name="ManualClient" k:Words.Key="ManualClient" Click="ManualClientClick"/>
           </StackPanel>
@@ -194,6 +195,14 @@
           <Button x:Name="GoogleButton" k:Words.Key="SignInRead" Click="LoginClick" Style="{StaticResource Touch}"/>
           <Button x:Name="AuthorizeButton" k:Words.Key="SignInWrite" Click="GrantClick" Style="{StaticResource Primary}"/>
          </StackPanel>
+         <Expander HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" k:Words.Key="PermissionTitle">
+          <StackPanel Spacing="10">
+           <TextBlock k:Words.Key="NoApi" TextWrapping="Wrap"/>
+           <TextBlock k:Words.Key="ReadScopeHelp" TextWrapping="Wrap"/>
+           <TextBlock k:Words.Key="WriteScopeHelp" TextWrapping="Wrap"/>
+           <TextBlock k:Words.Key="FolderPermissionHelp" Style="{StaticResource Muted}"/>
+          </StackPanel>
+         </Expander>
          <TextBlock x:Name="PermissionNote" k:Words.Key="AccessNote" Style="{StaticResource Muted}"/>
         </StackPanel>
        </Border>
@@ -291,11 +300,11 @@
        <TextBlock k:Words.Key="About" Style="{StaticResource Section}"/>
        <Border Style="{StaticResource Card}">
         <Grid ColumnDefinitions="Auto,*" ColumnSpacing="15">
-         <Image Source="ms-appx:///Assets/Kitty.png" Width="44" Height="44"/>
+         <Image Source="ms-appx:///Assets/Kitty.png" Width="44" Height="44" VerticalAlignment="Top" Margin="0,2,0,0"/>
          <StackPanel Grid.Column="1" Spacing="5">
           <TextBlock x:Name="ProductVersion" FontWeight="SemiBold"/>
           <TextBlock k:Words.Key="Credits" Style="{StaticResource Muted}"/>
-          <HyperlinkButton k:Words.Key="NoticeTitle" Click="NoticeClick"/>
+          <HyperlinkButton Padding="0,6" HorizontalContentAlignment="Left" k:Words.Key="NoticeTitle" Click="NoticeClick"/>
          </StackPanel>
         </Grid>
        </Border>

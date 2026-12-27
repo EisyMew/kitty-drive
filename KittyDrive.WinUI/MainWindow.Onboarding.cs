@@ -50,6 +50,7 @@ public sealed partial class MainWindow
                 PrimaryButtonText = first ? T("AcceptNotice") : "",
                 CloseButtonText = T(first ? "Quit" : "Close"), DefaultButton = ContentDialogButton.None
             };
+            motion.OnDialogLoad(content);
             return await dialog.ShowAsync() == ContentDialogResult.Primary;
         }
         finally { dialogOpen = false; }
@@ -65,6 +66,7 @@ public sealed partial class MainWindow
         try
         {
             var fields = new StackPanel { Spacing = 12 };
+            fields.Children.Add(new TextBlock { Text = T("ClientPurpose"), TextWrapping = TextWrapping.Wrap });
             fields.Children.Add(new TextBlock { Text = T("ClientHelp"), TextWrapping = TextWrapping.Wrap });
             fields.Children.Add(id);
             fields.Children.Add(secret);
@@ -89,6 +91,7 @@ public sealed partial class MainWindow
                     error.Visibility = Visibility.Visible;
                 }
             };
+            motion.OnDialogLoad(fields);
             if (await dialog.ShowAsync() == ContentDialogResult.Primary)
             {
                 ClientGuide.IsExpanded = false;

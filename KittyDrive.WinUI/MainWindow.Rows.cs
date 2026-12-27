@@ -229,6 +229,7 @@ public sealed partial class MainWindow
                 Title = title, Content = stack, PrimaryButtonText = action ?? "",
                 CloseButtonText = T(action == null ? "Close" : "Cancel"), DefaultButton = ContentDialogButton.Close
             };
+            motion.OnDialogLoad(stack);
             return await dialog.ShowAsync() == ContentDialogResult.Primary;
         }
         finally { dialogOpen = false; }

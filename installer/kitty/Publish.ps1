@@ -96,10 +96,53 @@ if ($MakeMsix) {
     $makeAppx = Get-ChildItem -LiteralPath "$sdk/bin" -Recurse -File -Filter 'makeappx.exe' |
         Where-Object { $_.Directory.Name -eq 'x64' } | Select-Object -First 1
     if (-not $makeAppx) { throw 'Missing x64 MakeAppx.exe.' }
+    # Reuse the original transparent PNG frames. Shell icon variants need a
+    # package resource index that also includes embedded WinUI XAML.
+    $priTool = Join-Path $makeAppx.DirectoryName 'makepri.exe'
+    $priRoot = Join-Path $destination 'shell-assets'
+    $assetsDir = [IO.Directory]::CreateDirectory((Join-Path $priRoot 'Assets')).FullName
+    $ico = [IO.File]::ReadAllBytes((Join-Path $publish 'Assets/Kitty.ico'))
+    for ($i = 0; $i -lt [BitConverter]::ToUInt16($ico, 4); $i++) {
+        $entry = 6 + 16 * $i
+        $size = if ($ico[$entry]) { [int]$ico[$entry] } else { 256 }
+        $offset = [BitConverter]::ToInt32($ico, $entry + 12)
+        $count = [BitConverter]::ToInt32($ico, $entry + 8)
+        if ([BitConverter]::ToString($ico, $offset, 8) -ne '89-50-4E-47-0D-0A-1A-0A') { throw "Expected PNG icon at $size" }
+        $png = [byte[]]::new($count)
+        [Array]::Copy($ico, $offset, $png, 0, $count)
+        if ($size -eq 48) { [IO.File]::WriteAllBytes("$assetsDir/KittyApp.png", $png) }
+        foreach ($form in 'unplated', 'lightunplated') {
+            [IO.File]::WriteAllBytes("$assetsDir/KittyApp.targetsize-$($size)_altform-$form.png", $png)
+        }
+    }
+    $config = Join-Path $destination 'shell-pri.xml'
+    & $priTool createconfig /cf $config /dq en-US /pv 10.0.0 /o | Out-Null
+    if ($LASTEXITCODE) { throw 'Cannot create shell resource configuration.' }
+    # Keep languages in one package and include XAML in its primary index.
+    [xml]$settings = Get-Content -LiteralPath $config -Raw
+    if ($settings.resources.SelectSingleNode('packaging')) {
+        [void]$settings.resources.RemoveChild($settings.resources.packaging)
+    }
+    $settings.Save($config)
+    Copy-Item -LiteralPath "$publish/KittyDrive.WinUI.pri" -Destination $priRoot
+    $merged = Join-Path $destination 'resources.pri'
+    & $priTool new /pr $priRoot /cf $config /mn $manifest /of $merged /o | Out-Null
+    if ($LASTEXITCODE) { throw 'Cannot generate shell resource index.' }
+    $dump = Join-Path $destination 'package-resources.xml'
+    & $priTool dump /if $merged /of $dump /o | Out-Null
+    if ($LASTEXITCODE) { throw 'Cannot inspect package resource index.' }
+    [xml]$map = Get-Content -LiteralPath $dump -Raw
+    foreach ($key in 'App.xbf', 'MainWindow.xbf', 'KittyApp.png') {
+        if (!$map.SelectSingleNode("//NamedResource[@name='$key']")) { throw "Missing package resource: $key" }
+    }
     $layout = Join-Path $destination 'msix-files.map'
     $package = Join-Path $destination "$name.unsigned.msix"
     $lines = @('[Files]', ('"' + $manifest + '" "AppxManifest.xml"'))
     $lines += $files | ForEach-Object { '"' + $_.FullName + '" "' + [IO.Path]::GetRelativePath($publish, $_.FullName) + '"' }
+    $lines += '"' + $merged + '" "resources.pri"'
+    $lines += Get-ChildItem -LiteralPath $assetsDir -Recurse -File | ForEach-Object {
+        '"' + $_.FullName + '" "' + [IO.Path]::GetRelativePath($priRoot, $_.FullName) + '"'
+    }
     Set-Content -LiteralPath $layout -Value $lines -Encoding utf8BOM
     & $makeAppx.FullName pack /f $layout /p $package /nc
     if ($LASTEXITCODE -ne 0) { throw "MakeAppx failed ($LASTEXITCODE)." }

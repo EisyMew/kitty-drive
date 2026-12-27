@@ -87,7 +87,7 @@
   <data name="Reauthorize" xml:space="preserve"><value>Sign in again</value></data>
   <data name="ReadGranted" xml:space="preserve"><value>Read-only preview</value></data>
   <data name="WriteGranted" xml:space="preserve"><value>Two-way access granted</value></data>
-  <data name="AccessNote" xml:space="preserve"><value>Read-only access covers your entire Drive. Two-way access allows reading, editing and deleting files across Drive. Kitty Drive syncs only the folder you confirm.</value></data>
+  <data name="AccessNote" xml:space="preserve"><value>Read-only access allows viewing and downloading all Drive files. Two-way access also allows editing and deleting them. Kitty Drive syncs only the folder you confirm.</value></data>
   <data name="SelectFolders" xml:space="preserve"><value>Choose folders</value></data>
   <data name="CloudFolder" xml:space="preserve"><value>Google Drive folder link or ID</value></data>
   <data name="CloudHint" xml:space="preserve"><value>Paste a folder link from drive.google.com</value></data>
@@ -183,11 +183,11 @@
   <data name="Protected" xml:space="preserve"><value>This folder contains protected items. Exclude the whole folder.</value></data>
   <data name="Credentials" xml:space="preserve"><value>Check your desktop Client ID and Client Secret or import the original desktop client JSON.</value></data>
   <data name="DisconnectFirst" xml:space="preserve"><value>Disconnect the current drive before changing its account.</value></data>
-  <data name="Consent" xml:space="preserve"><value>Google did not grant all required permissions.</value></data>
+  <data name="Consent" xml:space="preserve"><value>Authorization incomplete. Existing access is unchanged. Checks need read access to all Drive files. Sync needs full Drive access.</value></data>
   <data name="WrongAccount" xml:space="preserve"><value>Sign in with the account originally linked to this folder.</value></data>
   <data name="SignIn" xml:space="preserve"><value>Google authorization is missing or expired. Sign in again.</value></data>
   <data name="Endpoint" xml:space="preserve"><value>The requested service endpoint could not be verified.</value></data>
-  <data name="Permission" xml:space="preserve"><value>Google Drive denied this operation. Check your account and folder permissions.</value></data>
+  <data name="Permission" xml:space="preserve"><value>Drive refused this operation. Check that the Drive API is enabled and your account has permission for this action.</value></data>
   <data name="RemoteMissing" xml:space="preserve"><value>The folder or file was not found or is no longer accessible.</value></data>
   <data name="Changed" xml:space="preserve"><value>A remote item changed. Refresh before trying again.</value></data>
   <data name="Expired" xml:space="preserve"><value>The remote session expired. Retry the operation.</value></data>
@@ -238,4 +238,10 @@
   <data name="LiabilityTitle" xml:space="preserve"><value>Limitation of liability</value></data>
   <data name="Liability" xml:space="preserve"><value>To the extent permitted by applicable law, developers and contributors are not liable for data loss, property damage, business interruption or other financial losses arising from use of or inability to use this software. This does not exclude or limit liability where prohibited by law.</value></data>
   <data name="AcceptNotice" xml:space="preserve"><value>I have read and agree</value></data>
+  <data name="ClientPurpose" xml:space="preserve"><value>The Client ID identifies your desktop app to Google. The Client Secret is used to obtain and refresh tokens. Neither is your Google password or grants file access on its own.</value></data>
+  <data name="PermissionTitle" xml:space="preserve"><value>What does each permission allow?</value></data>
+  <data name="NoApi" xml:space="preserve"><value>Drive API disabled — Google sign-in may work, but quota, folder checks and sync will fail. Enable the API in the project that owns the client.</value></data>
+  <data name="ReadScopeHelp" xml:space="preserve"><value>Read-only — check storage and compare files without uploading, renaming or deleting. Metadata-only or per-file access does not meet the sign-in requirement.</value></data>
+  <data name="WriteScopeHelp" xml:space="preserve"><value>Two-way sync — requires full Drive access. If you decline, you can still choose read-only checks. You must confirm a folder before sync starts.</value></data>
+  <data name="FolderPermissionHelp" xml:space="preserve"><value>Owner and organization restrictions still apply. Uploads, renames and trash operations require the corresponding file or folder permissions. The local playground works without Google access.</value></data>
 </root>

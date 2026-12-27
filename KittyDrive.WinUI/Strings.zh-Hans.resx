@@ -87,7 +87,7 @@
   <data name="Reauthorize" xml:space="preserve"><value>重新授权</value></data>
   <data name="ReadGranted" xml:space="preserve"><value>只读预检权限</value></data>
   <data name="WriteGranted" xml:space="preserve"><value>已授权双向读写</value></data>
-  <data name="AccessNote" xml:space="preserve"><value>只读预检可读取整个云端硬盘。双向授权可读写和删除整个云端硬盘中的文件。Kitty Drive 只同步你确认的目录。</value></data>
+  <data name="AccessNote" xml:space="preserve"><value>只读可查看和下载整个云端硬盘的文件。双向同步还允许修改和删除。Kitty Drive 只同步你确认的目录。</value></data>
   <data name="SelectFolders" xml:space="preserve"><value>选择要同步的文件夹</value></data>
   <data name="CloudFolder" xml:space="preserve"><value>Google Drive 文件夹链接或 ID</value></data>
   <data name="CloudHint" xml:space="preserve"><value>粘贴 drive.google.com 中的文件夹链接</value></data>
@@ -183,11 +183,11 @@
   <data name="Protected" xml:space="preserve"><value>目录中有受保护内容。请排除整个目录。</value></data>
   <data name="Credentials" xml:space="preserve"><value>请检查桌面应用的 Client ID 和 Client Secret，或导入原始桌面客户端 JSON。</value></data>
   <data name="DisconnectFirst" xml:space="preserve"><value>请先解除当前同步目录的关联，再更换账号。</value></data>
-  <data name="Consent" xml:space="preserve"><value>未获得所需的 Google 权限。</value></data>
+  <data name="Consent" xml:space="preserve"><value>授权未完成，原有授权未替换。只读预检需要读取全部 Drive 文件，双向同步需要完整读写权限。</value></data>
   <data name="WrongAccount" xml:space="preserve"><value>请使用与此文件夹原先关联的 Google 账号。</value></data>
   <data name="SignIn" xml:space="preserve"><value>Google 授权不存在或已过期。请重新登录。</value></data>
   <data name="Endpoint" xml:space="preserve"><value>无法验证服务地址，已停止请求。</value></data>
-  <data name="Permission" xml:space="preserve"><value>Google Drive 拒绝了操作，请检查账号和目录权限。</value></data>
+  <data name="Permission" xml:space="preserve"><value>Google Drive 拒绝了操作。请检查项目是否启用了 Drive API，并确认账号有这项文件操作权限。</value></data>
   <data name="RemoteMissing" xml:space="preserve"><value>找不到云端文件或目录，或已无权访问。</value></data>
   <data name="Changed" xml:space="preserve"><value>云端内容发生了变化，请刷新后重试。</value></data>
   <data name="Expired" xml:space="preserve"><value>服务会话已过期，请重试。</value></data>
@@ -238,4 +238,10 @@
   <data name="LiabilityTitle" xml:space="preserve"><value>责任限制</value></data>
   <data name="Liability" xml:space="preserve"><value>在适用法律允许的范围内，开发者和贡献者对使用或无法使用本软件造成的数据丢失、财产损失、业务中断或其他经济损失不承担赔偿责任。法律规定不得免除或限制的责任不受影响。</value></data>
   <data name="AcceptNotice" xml:space="preserve"><value>我已阅读并同意</value></data>
+  <data name="ClientPurpose" xml:space="preserve"><value>Client ID 让 Google 识别你创建的桌面应用。Client Secret 用于换取和刷新授权令牌。它们不是 Google 账号密码，也不会自动授予文件访问权。</value></data>
+  <data name="PermissionTitle" xml:space="preserve"><value>不同授权能用哪些功能？</value></data>
+  <data name="NoApi" xml:space="preserve"><value>未启用 Drive API：即使能登录 Google，也无法读取容量、预检文件夹或同步。请在创建客户端的项目中启用 API。</value></data>
+  <data name="ReadScopeHelp" xml:space="preserve"><value>只读预检：可查看账号容量并比对文件，不会上传、改名或删除。仅授予元数据权限或部分文件访问权，无法完成新版只读登录。</value></data>
+  <data name="WriteScopeHelp" xml:space="preserve"><value>双向同步：需要整个云端硬盘的读写权限。拒绝后不能建立双向同步，仍可选择只读预检。授权后还要确认同步目录。</value></data>
+  <data name="FolderPermissionHelp" xml:space="preserve"><value>共享文件夹仍受所有者和组织限制。没有编辑权限就不能上传或改名，没有移入回收站的权限就不能同步删除。未授权也可使用本机体验盘。</value></data>
 </root>
