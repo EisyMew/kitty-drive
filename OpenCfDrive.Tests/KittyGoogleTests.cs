@@ -206,15 +206,13 @@ public sealed class KittyGoogleTests : IDisposable
             if (req.Method == HttpMethod.Post)
             {
                 Assert.Equal("/upload/drive/v3/files", uri.AbsolutePath);
-                var meta = await req.Content!.ReadFromJsonAsync<JsonElement>();
+                Assert.Contains("uploadType=multipart", uri.Query);
+                var parts = Assert.IsType<MultipartContent>(req.Content).ToArray();
+                var meta = await parts[0].ReadFromJsonAsync<JsonElement>();
                 Assert.Equal(name, meta.GetProperty("name").GetString());
                 Assert.Equal(Root, meta.GetProperty("parents")[0].GetString());
                 sentTime = meta.GetProperty("modifiedTime").GetString();
-                return new(HttpStatusCode.OK) { Headers = { Location = new Uri(DriveTransport.Upload + "?upload_id=local") } };
-            }
-            if (req.Method == HttpMethod.Put)
-            {
-                Assert.Equal(content, await req.Content!.ReadAsByteArrayAsync());
+                Assert.Equal(content, await parts[1].ReadAsByteArrayAsync());
                 Interlocked.Increment(ref uploads);
                 return Json(entries[name] = FileRow(id, name, content.Length, digest: Digest(content), time: sentTime));
             }
@@ -260,7 +258,7 @@ public sealed class KittyGoogleTests : IDisposable
             await Until(() => !entries.ContainsKey(name));
             Assert.Equal(1, uploads);
             Assert.Equal(1, trashed);
-            Assert.Equal(3, writes);
+            Assert.Equal(2, writes); // one multipart upload, one trash request
         }
         finally { DrivePolicy.Unregister(root); }
     }
@@ -866,15 +864,42 @@ public sealed class KittyGoogleTests : IDisposable
         Assert.Equal(1, writes);
     }
 
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    [InlineData(4096, false)]
+    [InlineData(GoogleDrive.MultipartLimit, true)]
+    public async Task OneWriteForSmallItems(int length, bool existing)
+    {
+        using var drive = Drive();
+        const string name = "文件 # 01.dat";
+        var file = Path.Combine(temp, name);
+        var bytes = new byte[length];
+        new Random(42).NextBytes(bytes);
+        await File.WriteAllBytesAsync(file, bytes);
+        if (existing) entries[name] = FileRow("item", name);
+        handler = async req =>
+        {
+            Assert.Equal(existing ? HttpMethod.Patch : HttpMethod.Post, req.Method);
+            Assert.Contains("uploadType=multipart", req.RequestUri!.Query);
+            var parts = Assert.IsType<MultipartContent>(req.Content).ToArray();
+            Assert.Equal(2, parts.Length);
+            var metadata = await parts[0].ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(!existing, metadata.TryGetProperty("name", out _));
+            Assert.Equal(bytes, await parts[1].ReadAsByteArrayAsync());
+            return Json(FileRow("item", name, length, digest: Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))));
+        };
+        await drive.UploadFileAsync("", "", file);
+        Assert.Equal(1, writes);
+    }
+
     [Fact]
     public async Task RejectsWrongUploadChecksumEvenAtSameLength()
     {
         using var drive = Drive();
         var path = Path.Combine(temp, "song.mp3");
         await File.WriteAllTextAsync(path, "music");
-        handler = req => Task.FromResult(req.Method == HttpMethod.Post
-            ? new HttpResponseMessage(HttpStatusCode.OK) { Headers = { Location = new Uri(DriveTransport.Upload + "?upload_id=music") } }
-            : Json(FileRow("song", "song.mp3", 5)));
+        handler = req => Task.FromResult(Json(FileRow("song", "song.mp3", 5)));
         var error = await Assert.ThrowsAsync<DriveException>(() => drive.UploadFileAsync("", "", path));
         Assert.Equal("Changed", error.Code);
     }

@@ -80,7 +80,10 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
     internal static async Task<byte[]> HashStreamAsync(FileStream file, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (file.Length < 65536) return await SHA256.HashDataAsync(file, ct).ConfigureAwait(false);
+        if (file.Length < 65536)
+            return file.IsAsync ? await SHA256.HashDataAsync(file, ct).ConfigureAwait(false) : SHA256.HashData(file);
+        BackgroundIo.LowerPriority(file);
+        int sinceYield = 0;
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(256 * 1024);
         try
@@ -91,6 +94,12 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
                 int n = await file.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false);
                 if (n == 0) return hash.GetHashAndReset();
                 hash.AppendData(buffer, 0, n);
+                sinceYield += n;
+                if (sinceYield >= 2 * 1024 * 1024)
+                {
+                    sinceYield = 0;
+                    await BackgroundIo.YieldAsync(ct).ConfigureAwait(false);
+                }
             }
         }
         finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
@@ -155,9 +164,12 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
         RequireWritable();
         var relative = Checked(Join(remoteDirectory.TrimEnd('/'), Path.GetFileName(localFilePath)));
         if (new FileInfo(localFilePath).LinkTarget != null) throw new DriveException("BadPath");
+        using var lane = new FileInfo(localFilePath).Length <= 256 * 1024
+            ? await BackgroundIo.LimitSmallAsync(cancellationToken).ConfigureAwait(false) : null;
         await using var file = new FileStream(localFilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
             65536, FileOptions.Asynchronous | FileOptions.SequentialScan);
         var version = LocalFileVersion.Of(file.SafeFileHandle) ?? throw new IOException("Unable to read the opened file.");
+        BackgroundIo.LowerPriority(file);
         opened?.Invoke(version);
         var clock = Stopwatch.StartNew();
         try

@@ -97,12 +97,16 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
     private async Task<CloudItem?> InspectAsync(string path, CancellationToken ct)
     {
         string full = Resolve(path);
-        if (!Path.Exists(full)) return null;
-        bool folder = Directory.Exists(full);
-        if (folder) return new CloudItem { Path = path, Name = Path.GetFileName(full), IsDirectory = true,
-            ModifiedTime = File.GetLastWriteTimeUtc(full) };
-        await using var stream = File.Open(full, FileMode.Open, FileAccess.Read, FileShare.Read);
-        return await DescribeFileAsync(path, stream, 0, ct).ConfigureAwait(false);
+        FileStream stream;
+        lock (names)
+        {
+            if (!Path.Exists(full)) return null;
+            if (Directory.Exists(full)) return new CloudItem { Path = path, Name = Path.GetFileName(full), IsDirectory = true,
+                ModifiedTime = File.GetLastWriteTimeUtc(full) };
+            stream = File.Open(full, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        }
+        await using (stream)
+            return await DescribeFileAsync(path, stream, 0, ct).ConfigureAwait(false);
     }
 
     private async Task<CloudItem> DescribeFileAsync(string path, FileStream stream, long change, CancellationToken ct)
@@ -122,8 +126,11 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
             if (change != 0)
                 lock (hashes)
                 {
-                    if (hashes.Count >= 32768) hashes.Clear();
-                    hashes[path] = (version, change, hash);
+                    // A full-cache flush makes repeated walks of 32,769 files
+                    // miss every time. Keep a bounded reserve for expensive reads.
+                    var limit = version.Length >= 1024 * 1024 ? 73728 : 65536;
+                    if (hashes.Count < limit || hashes.ContainsKey(path))
+                        hashes[path] = (version, change, hash);
                 }
         }
         return new CloudItem
@@ -165,7 +172,8 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
         var parent = new DirectoryInfo(Resolve(folder));
         // Keep the parent from being renamed out from under a long listing.
         using var guard = OpenListedEntry(parent.FullName, true, out _);
-        var entries = parent.GetFileSystemInfos();
+        FileSystemInfo[] entries;
+        lock (names) entries = parent.GetFileSystemInfos();
         if (entries.Any(p => p.Name.EndsWith(".cryptomator", StringComparison.OrdinalIgnoreCase))) throw new DriveException("Protected");
         int omitted = 0;
         foreach (var entry in entries)
@@ -181,7 +189,10 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
                 result.Add(new CloudItem { Path = path, Name = entry.Name, IsDirectory = true, ModifiedTime = File.GetLastWriteTimeUtc(entry.FullName) });
                 continue;
             }
-            using var handle = OpenListedEntry(entry.FullName, false, out var change);
+            SafeFileHandle opened;
+            long change;
+            lock (names) opened = OpenListedEntry(entry.FullName, false, out change);
+            using var handle = opened;
             await using var stream = new FileStream(handle, FileAccess.Read);
             result.Add(await DescribeFileAsync(path, stream, change, ct).ConfigureAwait(false));
         }
@@ -191,7 +202,8 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
 
     protected override Task<Stream> DownloadAsync(string path, long offset, long length, Action<ServedVersion>? check, CancellationToken ct)
     {
-        var file = File.Open(Resolve(path), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        FileStream file;
+        lock (names) file = File.Open(Resolve(path), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         try
         {
             check?.Invoke(new(file.Length, File.GetLastWriteTimeUtc(file.SafeFileHandle)));
@@ -200,6 +212,10 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
         }
         catch { file.Dispose(); throw; }
     }
+
+    // ReplaceFile with a backup may briefly hide the destination. Keep the
+    // name snapshot consistent with our own replacements, never lock hashing.
+    private readonly object names = new();
 
     private string BackupPath() => Path.Combine(trash, Guid.NewGuid().ToString("N"));
 
@@ -211,12 +227,16 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
         {
             await using (var target = File.Open(partial, FileMode.CreateNew, FileAccess.Write))
             {
+                BackgroundIo.LowerPriority(target);
                 await file.CopyToAsync(target, ct).ConfigureAwait(false);
                 progress(file.Length);
             }
             File.SetLastWriteTimeUtc(partial, version.WriteUtc);
-            if (File.Exists(dest)) File.Replace(partial, dest, BackupPath());
-            else File.Move(partial, dest);
+            lock (names)
+            {
+                if (File.Exists(dest)) File.Replace(partial, dest, BackupPath());
+                else File.Move(partial, dest);
+            }
         }
         finally { File.Delete(partial); }
     }
@@ -233,7 +253,10 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
             _ = RemovalReview.OnDisk(server, from, filter, ct);
             Directory.Move(a, b);
         }
-        else if (File.Exists(b) && !a.Equals(b, StringComparison.OrdinalIgnoreCase)) File.Replace(a, b, BackupPath());
+        else if (File.Exists(b) && !a.Equals(b, StringComparison.OrdinalIgnoreCase))
+        {
+            lock (names) File.Replace(a, b, BackupPath());
+        }
         else File.Move(a, b);
         return Task.CompletedTask;
     }

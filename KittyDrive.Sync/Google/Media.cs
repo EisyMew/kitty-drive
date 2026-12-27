@@ -12,6 +12,7 @@ namespace KittyDrive.Sync.Google;
 
 public sealed partial class GoogleDrive
 {
+    internal const int MultipartLimit = 256 * 1024;
     internal const int ChunkSize = 4 * 1024 * 1024;
 
     protected override async Task<Stream> DownloadAsync(string path, long offset, long length, Action<ServedVersion>? check, CancellationToken ct)
@@ -162,16 +163,33 @@ public sealed partial class GoogleDrive
                 return;
             }
         }
-        if (version.Length == 0)
+        async Task CheckTargetAsync()
         {
-            using var empty = await api.SendAsync(() =>
+            if (LocalFileVersion.Of(file.SafeFileHandle) != version) throw new DriveException("FileBusy");
+            await VerifyBeforeCommitAsync(path, current, ct).ConfigureAwait(false);
+            if (!paths.TryGetValue(Parent(path), out var latest) || latest.Id != parent.Id)
+                throw new DriveException("MovedElsewhere");
+        }
+
+        if (version.Length <= MultipartLimit)
+        {
+            // Small uploads fit in one bounded request. Re-create the body on
+            // token renewal, never replay an ambiguous write after a timeout.
+            var bytes = new byte[(int)version.Length];
+            await file.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
+            await CheckTargetAsync().ConfigureAwait(false);
+            digest.AppendData(bytes);
+            hashed = bytes.Length;
+            using var response = await api.SendAsync(() =>
             {
-                var data = new ByteArrayContent([]);
+                var data = new ByteArrayContent(bytes);
                 data.Headers.ContentType = new("application/octet-stream");
-                var multipart = new MultipartContent("related") { JsonContent.Create(meta), data };
+                var metadata = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(meta));
+                metadata.Headers.ContentType = new("application/json") { CharSet = "utf-8" };
+                var multipart = new MultipartContent("related") { metadata, data };
                 return new HttpRequestMessage(method, url + "multipart") { Content = multipart };
             }, ct).ConfigureAwait(false);
-            await CompleteAsync(empty).ConfigureAwait(false);
+            await CompleteAsync(response).ConfigureAwait(false);
             return;
         }
 
@@ -245,10 +263,7 @@ public sealed partial class GoogleDrive
                 }
                 if (offset + count == version.Length)
                 {
-                    if (LocalFileVersion.Of(file.SafeFileHandle) != version) throw new DriveException("FileBusy");
-                    await VerifyBeforeCommitAsync(path, current, ct).ConfigureAwait(false);
-                    if (!paths.TryGetValue(Parent(path), out var latest) || latest.Id != parent.Id)
-                        throw new DriveException("MovedElsewhere");
+                    await CheckTargetAsync().ConfigureAwait(false);
                 }
             }
             HttpResponseMessage reply;

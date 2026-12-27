@@ -88,6 +88,37 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
     }
 
     [Fact]
+    public void PressureUsesBothThroughputAndResponseTime()
+    {
+        Assert.False(BackgroundIo.Contended(5_000_000, 0.003));
+        Assert.True(BackgroundIo.Contended(700_000_000, 0.002));
+        Assert.True(BackgroundIo.Contended(2_000_000, 0.030));
+    }
+
+    [Fact]
+    public async Task OfflineSmallEditsAreDiscoveredOnRestart()
+    {
+        var directory = Path.Combine(Root, "测试 目录");
+        var remote = Path.Combine(Cloud, "测试 目录");
+        Directory.CreateDirectory(directory);
+        Directory.CreateDirectory(remote);
+        for (int i = 0; i < 32; i++)
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory, $"{i}.txt"), "base");
+            await File.WriteAllTextAsync(Path.Combine(remote, $"{i}.txt"), "base");
+        }
+        await StartAsync();
+        await session!.DisposeAsync();
+        session = null;
+        for (int i = 0; i < 32; i += 2)
+            await File.WriteAllTextAsync(Path.Combine(directory, $"{i}.txt"), "edit");
+        await StartAsync(true);
+        await Until(() => Enumerable.Range(0, 32).All(i =>
+            File.ReadAllText(Path.Combine(remote, $"{i}.txt")) == (i % 2 == 0 ? "edit" : "base")));
+        Assert.Empty(session!.Policy.Waiting);
+    }
+
+    [Fact]
     public async Task InvalidRenameDoesNotDeleteOrBlockAdjacentTransfers()
     {
         var normal = Path.Combine(Cloud, "original.txt");
@@ -493,6 +524,32 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
         await Until(() => !Directory.Exists(Path.Combine(Cloud, "outer")));
         Assert.Equal("test content", File.ReadAllText(Directory.EnumerateFiles(Path.Combine(Lab, "Trash"),
             "example.txt", SearchOption.AllDirectories).Single()));
+    }
+
+    [Fact]
+    public async Task LabReplacementRemainsVisibleToConcurrentReaders()
+    {
+        using var drive = new LabBackend(Lab, policy);
+        const string name = "live.log";
+        var source = Path.Combine(Root, name);
+        await File.WriteAllTextAsync(source, "new");
+        await File.WriteAllTextAsync(Path.Combine(Cloud, name), "old");
+        var writes = Task.Run(async () =>
+        {
+            for (int i = 0; i < 64; i++) await drive.UploadFileAsync("", "", source);
+        });
+        try
+        {
+            for (int i = 0; i < 128; i++)
+            {
+                var item = await drive.StatAsync("", name, new());
+                Assert.NotNull(item);
+                Assert.Equal(3, item.Size);
+            }
+        }
+        finally { await writes; }
+        Assert.Equal("new", File.ReadAllText(Path.Combine(Cloud, name)));
+        Assert.Equal(64, Directory.GetFiles(Path.Combine(Lab, "Trash")).Length);
     }
 
     [Fact]

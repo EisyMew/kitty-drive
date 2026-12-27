@@ -199,7 +199,12 @@ public static class Intake
                     continue;
                 }
 
-                var ver = LocalFileVersion.At(path) ?? throw new DriveException("FileBusy");
+                // Open a paired file only once for identity and content. Unpaired
+                // files need metadata only and must not be read just to plan.
+                await using var paired = peer?.Hash != null
+                    ? File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read) : null;
+                var ver = (paired == null ? LocalFileVersion.At(path) : LocalFileVersion.Of(paired.SafeFileHandle))
+                    ?? throw new DriveException("FileBusy");
                 // Wait until all exact names are paired. A track already
                 // present on both sides is not a candidate for a rename.
                 if (peer == null && ver.Length > 0 && cloud.Count > 0 && Music.Contains(Path.GetExtension(name)))
@@ -210,9 +215,8 @@ public static class Intake
                 var decision = peer == null ? IntakeKind.Upload : IntakeKind.Conflict;
                 if (peer != null && peer.Size == ver.Length && peer.Hash != null)
                 {
-                    await using var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                    var hash = await verified.HashAsync(file, ver, ct).ConfigureAwait(false);
-                    if (LocalFileVersion.Of(file.SafeFileHandle) != ver) throw new DriveException("FileBusy");
+                    var hash = await verified.HashAsync(paired!, ver, ct).ConfigureAwait(false);
+                    if (LocalFileVersion.Of(paired!.SafeFileHandle) != ver) throw new DriveException("FileBusy");
                     if (FileVersions.SameHash(hash, peer.Hash) == true) decision = IntakeKind.Match;
                 }
                 rows.Add(new(relative, decision, ver.Length, ver, peer));

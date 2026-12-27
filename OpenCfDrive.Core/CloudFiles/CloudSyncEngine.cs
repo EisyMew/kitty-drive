@@ -650,8 +650,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         }
     }
 
-    private IEnumerable<string> IncludedTree(string folder, bool directories,
-        Func<string, PlaceholderState?, bool>? fileFilter = null)
+    private IEnumerable<string> IncludedTree(string folder, bool directories)
     {
         if (_policy is null)
             return directories ? Directory.EnumerateDirectories(folder, "*", SearchOption.AllDirectories)
@@ -665,13 +664,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _stopping.Token.ThrowIfCancellationRequested();
             var path = e.ToFullPath();
             if (IsStateFile(path)) return false;
-            PlaceholderState? state = null;
-            if ((e.Attributes & FileAttributes.ReparsePoint) != 0)
-            {
-                state = _placeholders.QueryState(path, includeId: false);
-                if (!state.IsPlaceholder) return false;
-            }
-            return e.IsDirectory || fileFilter == null || fileFilter(path, state);
+            return (e.Attributes & FileAttributes.ReparsePoint) == 0 ||
+                _placeholders.QueryState(path, includeId: false).IsPlaceholder;
         }
 
         entries.ShouldRecursePredicate = Include;
@@ -5124,22 +5118,51 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // What failed and waits for its next try is left to that: found
         // again here, it would go at once, whatever its wait (a file the
         // server refuses as too big, once a day, would go every hour).
-        var allFolders = _policy is null ? Directory.EnumerateDirectories(_syncRootPath, "*", options).ToList()
-            : IncludedTree(_syncRootPath, directories: true).ToList();
+        var allFolders = new List<string>();
         var unsynced = new List<string>();
-        using var lookup = _policy is null ? null : _store.OpenLocalLookup();
-        bool NeedsUpload(string path, PlaceholderState? state) =>
-            !_retries.Has(path) && File.Exists(path) &&
-            (state is not { InSync: true } || !MatchesLastSync(path, lookup!.Find(path)));
-        foreach (var file in _policy is null ? Directory.EnumerateFiles(_syncRootPath, "*", options)
-                     : IncludedTree(_syncRootPath, directories: false, NeedsUpload))
+        void QueueFile(string path)
         {
-            _stopping.Token.ThrowIfCancellationRequested();
-            // Reuse the state already read to exclude links. Upload still revalidates the file.
-            if (_policy != null || !IsStateFile(file) && !_retries.Has(file) && HasUnsyncedLocalChanges(file))
+            _changes.Changed(path);
+            unsynced.Add(path);
+        }
+
+        if (_policy == null)
+        {
+            allFolders.AddRange(Directory.EnumerateDirectories(_syncRootPath, "*", options));
+            foreach (var file in Directory.EnumerateFiles(_syncRootPath, "*", options))
             {
-                _changes.Changed(file); // at once: a rename reported from here on takes it along
-                unsynced.Add(file);
+                _stopping.Token.ThrowIfCancellationRequested();
+                if (!IsStateFile(file) && !_retries.Has(file) && HasUnsyncedLocalChanges(file)) QueueFile(file);
+            }
+        }
+        else
+        {
+            using var lookup = _store.OpenLocalLookup();
+            var queue = new Queue<string>();
+            queue.Enqueue(_syncRootPath);
+            while (queue.TryDequeue(out var parent))
+            {
+                if (IsStateFile(parent) || CloudPlaceholderService.IsLink(parent)) continue;
+                foreach (var entry in Discovery.Read(parent, _stopping.Token))
+                {
+                    string path = entry.Path;
+                    if (_stateFiles.Contains(path) || _keptVersions.Holds(path) || _policy.Excluded(RelativeOf(path))) continue;
+                    if (entry.Directory)
+                    {
+                        if (IsStateFile(path)) continue;
+                        allFolders.Add(path);
+                        queue.Enqueue(path);
+                        continue;
+                    }
+                    if (_retries.Has(path)) continue;
+                    if (entry.Clean && lookup.Find(path) is { SyncedLocalState: { } synced } row &&
+                        row.LocalPath.Equals(path, StringComparison.Ordinal) && synced.Size == entry.Size &&
+                        synced.WriteUtc.ToFileTimeUtc() == entry.WriteTime) continue;
+
+                    // Revalidate all candidates, including the parent chain, before
+                    // accepting a change. An old listing cannot authorize an upload.
+                    if (!IsStateFile(path) && HasUnsyncedLocalChanges(path)) QueueFile(path);
+                }
             }
         }
 

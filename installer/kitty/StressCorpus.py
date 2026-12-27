@@ -20,6 +20,7 @@ parser.add_argument("destination", type=Path)
 parser.add_argument("--verify", action="store_true")
 parser.add_argument("--seed", type=int, default=331)
 parser.add_argument("--flat", type=int, default=10000, help="size of the large directory")
+parser.add_argument("--tiny", action="store_true", help="use 128 B to 4 KiB files for the main tree")
 args = parser.parse_args()
 if not 100 <= args.flat <= 100000:
     parser.error("choose 100 to 100000 files")
@@ -97,7 +98,7 @@ with (home / "manifest.txt").open("x", encoding="utf8") as manifest:
             print(i, total, flush=True)
         ext = ["log", "py", "dll", "cache"][i % 4]
         folder = "Kitty20GB-Flat" if i < args.flat else f"nested/group{i % 100:03}"
-        size = rng.randint(128, 32768)
+        size = rng.randint(128, 4096 if args.tiny else 32768)
         if ext in ("log", "py"):
             data = (("# " + rng.randbytes(48).hex() + "\n") * 340).encode()[:size]
         else:
