@@ -278,7 +278,7 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
     // disk counters have warmed up. Foreground hydration bypasses this gate.
     private static async Task CopyLargeAsync(Stream input, Stream output, Action<long> progress, CancellationToken ct)
     {
-        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(256 * 1024);
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(1024 * 1024);
         try
         {
             long total = 0;
@@ -310,7 +310,7 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
         {
             bool large = version.Length >= BackgroundIo.CopyBlock;
             await using (var target = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                4096, large ? FileOptions.Asynchronous | FileOptions.SequentialScan : FileOptions.None))
+                4096, large ? FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.WriteThrough : FileOptions.None))
             {
                 BackgroundIo.LowerPriority(target);
                 if (!large)

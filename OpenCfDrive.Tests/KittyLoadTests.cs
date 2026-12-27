@@ -35,6 +35,9 @@ public class KittyLoadTests
     public void StalledQueueBacksOffEvenWhenNoRequestsComplete()
     {
         Assert.True(BackgroundIo.QueueStalled(19, 0));
+        Assert.True(BackgroundIo.QueueStalled(2, 4096));
+        Assert.False(BackgroundIo.QueueStalled(1, 0));
+        Assert.False(BackgroundIo.QueueStalled(2, 16 * 1024 * 1024));
         Assert.True(BackgroundIo.QueueStalled(5, 39 * 1024 * 1024));
         Assert.False(BackgroundIo.QueueStalled(0, 0));
         Assert.False(BackgroundIo.QueueStalled(4, 512 * 1024 * 1024));

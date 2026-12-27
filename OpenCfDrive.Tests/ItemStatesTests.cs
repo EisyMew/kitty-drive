@@ -42,6 +42,19 @@ public class ItemStatesTests
     }
 
     [Fact]
+    public async Task FirstBurstCanCollapseBeforeExplorerGetsAWaitingHint()
+    {
+        var writer = new RecordingWriter();
+        using var states = new ItemStates(writer, workers: 2, paceHints: true);
+        states.FirstWait("new");
+        states.ConvertedNewFile("new");
+        states.WaitingToUpload("edit");
+        await states.WhenIdleAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(writer.ValuesFor("new"));
+        Assert.Single(writer.ValuesFor("edit"));
+    }
+
+    [Fact]
     public async Task RapidInitialConversionDefersOnlySpeculativeHints()
     {
         var writer = new RecordingWriter(block: true);

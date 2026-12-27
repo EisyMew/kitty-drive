@@ -172,6 +172,81 @@ public sealed class KittyGoogleTests : IDisposable
     }
 
     [Fact]
+    public async Task WindowsRetriesTheEditedVersionAfterAnInterruptedPut()
+    {
+        const string name = "work.bin";
+        const string id = "file1234";
+        var root = Directory.CreateDirectory(Path.Combine(temp, "Mount")).FullName;
+        var path = Path.Combine(root, name);
+        var options = new SessionOptions(root, "Kitty Drive live save", Path.Combine(temp, "Data"), [], 1);
+        byte[] data = new byte[GoogleDrive.ChunkSize + 100];
+        new Random(41).NextBytes(data);
+        await File.WriteAllBytesAsync(path, data);
+        int starts = 0, commits = 0;
+        string? time = null;
+        using var drive = Drive();
+        handler = async req =>
+        {
+            if (req.Method == HttpMethod.Get)
+            {
+                return req.RequestUri!.AbsolutePath switch
+                {
+                    "/drive/v3/files" => Json(new { files = entries.Values }),
+                    "/drive/v3/changes/startPageToken" => Json(new { startPageToken = "start" }),
+                    "/drive/v3/changes" => Json(new { changes = Array.Empty<object>(), newStartPageToken = "next" }),
+                    "/drive/v3/files/" + id => Json(entries[name]),
+                    _ => throw new InvalidOperationException()
+                };
+            }
+            if (req.Method == HttpMethod.Post)
+            {
+                var meta = await req.Content!.ReadFromJsonAsync<JsonElement>();
+                time = meta.GetProperty("modifiedTime").GetString();
+                return new(HttpStatusCode.OK) { Headers = { Location = new Uri(DriveTransport.Upload + "?upload_id=" + ++starts) } };
+            }
+            Assert.Equal(HttpMethod.Put, req.Method);
+            var offset = req.Content!.Headers.ContentRange!.From;
+            var body = await req.Content.ReadAsByteArrayAsync();
+            Assert.NotNull(offset);
+            Assert.True(data.AsSpan((int)offset.Value, body.Length).SequenceEqual(body));
+            if (offset == 0)
+            {
+                if (starts == 1)
+                {
+                    var original = File.GetLastWriteTimeUtc(path);
+                    data[10] ^= 1;
+                    data[^1] ^= 2;
+                    await File.WriteAllBytesAsync(path, data);
+                    File.SetLastWriteTimeUtc(path, original);
+                }
+                var ack = new HttpResponseMessage((HttpStatusCode)308);
+                ack.Headers.TryAddWithoutValidation("Range", $"bytes=0-{body.Length - 1}");
+                return ack;
+            }
+            Assert.Equal(2, starts);
+            Assert.Equal(GoogleDrive.ChunkSize, offset.Value);
+            Interlocked.Increment(ref commits);
+            var sum = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data));
+            return Json(entries[name] = FileRow(id, name, data.Length, digest: sum, time: time));
+        };
+        try
+        {
+            using var plan = await Intake.InspectAsync(root, drive, new DrivePolicy());
+            await using var session = await DriveSession.StartAsync(options, drive, plan);
+            var cf = new OpenCfDrive.Core.CloudFiles.CloudPlaceholderService();
+            await session.CheckNowAsync(default).WaitAsync(TimeSpan.FromSeconds(15));
+            for (int i = 0; i < 100 && (commits == 0 || !cf.QueryState(path).InSync); ++i)
+                await Task.Delay(250);
+            Assert.True(commits == 1 && starts == 2 && cf.QueryState(path).InSync,
+                $"sessions={starts} commits={commits} {session.Engine.Activity} {string.Join(" | ", session.RecentErrors)}");
+            Assert.Equal(data, await File.ReadAllBytesAsync(path));
+            Assert.Single(entries);
+            Assert.Single(Directory.EnumerateFiles(root));
+        }
+        finally { DrivePolicy.Unregister(root); }
+    }
+
+    [Fact]
     public async Task GoogleProtocolRoundTripUsesWindowsJournalHydrationAndTrashReview()
     {
         // The real Google adapter talks only to the in-memory HttpMessageHandler.
@@ -893,6 +968,35 @@ public sealed class KittyGoogleTests : IDisposable
         Assert.Equal(1, writes);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SaveDuringFinalRequestDoesNotMarkNewerBytesAsSent(bool replace)
+    {
+        using var drive = Drive();
+        var recovery = drive.Recovery = new RecoveryStore(Path.Combine(temp, "recovery"));
+        const string name = "notes.txt";
+        var path = Path.Combine(temp, name);
+        var original = "draft"u8.ToArray();
+        var checksum = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(original));
+        await File.WriteAllBytesAsync(path, original);
+        var when = File.GetLastWriteTimeUtc(path);
+        handler = async req =>
+        {
+            var parts = Assert.IsType<MultipartContent>(req.Content).ToArray();
+            await File.WriteAllTextAsync(replace ? path + ".new" : path, "saved");
+            if (replace) File.Move(path + ".new", path, true);
+            File.SetLastWriteTimeUtc(path, when);
+            Assert.Equal(original, await parts[1].ReadAsByteArrayAsync());
+            return Json(FileRow("item", name, original.Length, digest: checksum));
+        };
+        var error = await Assert.ThrowsAsync<DriveException>(() => drive.UploadFileAsync("", "", path));
+        Assert.Equal("FileBusy", error.Code);
+        Assert.Equal("saved", await File.ReadAllTextAsync(path));
+        Assert.Equal(checksum, Assert.Single(recovery.List(kind: CopyKind.Unsent)).Digest);
+        Assert.Equal(1, writes);
+    }
+
     [Fact]
     public async Task RejectsWrongUploadChecksumEvenAtSameLength()
     {
@@ -1052,6 +1156,7 @@ public sealed class KittyGoogleTests : IDisposable
     [InlineData("edit")]
     [InlineData("replace")]
     [InlineData("replace-before-final")]
+    [InlineData("live-edit")]
     public async Task InterruptedSourceOnlyResumesTheSameBytes(string scenario)
     {
         const string name = "offline.bin";
@@ -1090,8 +1195,13 @@ public sealed class KittyGoogleTests : IDisposable
             }
             else if (++chunks == 1)
             {
-                if (scenario != "replace-before-final") throw new HttpRequestException("connection dropped");
-                Edit(true);
+                if (scenario == "live-edit")
+                {
+                    using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+                    Edit(false);
+                }
+                else if (scenario == "replace-before-final") Edit(true);
+                else throw new HttpRequestException("connection dropped");
             }
             else
             {
@@ -1113,7 +1223,7 @@ public sealed class KittyGoogleTests : IDisposable
                 Assert.Equal("FileBusy", error.Code);
             }
             Assert.Equal(scenario == "unchanged" ? 2 : 1, chunks);
-            Assert.Equal(scenario == "replace-before-final" ? 0 : 2, probes);
+            Assert.Equal(scenario is "replace-before-final" or "live-edit" ? 0 : 2, probes);
             Assert.Equal(original, Assert.Single(recovery.List(kind: CopyKind.Unsent)).Digest);
             Assert.Equal(bytes, File.ReadAllBytes(path));
         }

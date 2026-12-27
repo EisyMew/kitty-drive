@@ -189,7 +189,22 @@ internal static class BackgroundIo
         (writes >= 160 * 1024 * 1024 && total - writes >= 192 * 1024 * 1024);
 
     internal static bool QueueStalled(double queued, double bytesPerSecond) =>
-        queued >= 4 && bytesPerSecond < 64 * 1024 * 1024;
+        (queued >= 2 && bytesPerSecond < 1024 * 1024) ||
+        (queued >= 4 && bytesPerSecond < 64 * 1024 * 1024);
+
+    // Give the foreground queue time to drain before issuing *more* I/O.
+    // Keep sampling even if our last request completed too long ago.
+    // Bound each pause in case the counter is stale or a different disk is busy.
+    private static async ValueTask DrainAsync(CancellationToken ct)
+    {
+        long stop = Environment.TickCount64 + 3000;
+        while (Environment.TickCount64 < Volatile.Read(ref stalledUntil) && Environment.TickCount64 < stop)
+        {
+            Busy();
+            Interlocked.Increment(ref waits);
+            await Task.Delay(150, ct).ConfigureAwait(false);
+        }
+    }
 
     internal static int CopyInterval(bool writing, bool pressure, bool stalled = false) =>
         stalled ? 320 : pressure ? 88 : writing ? 12 : 7;
@@ -212,6 +227,7 @@ internal static class BackgroundIo
             Busy();
             int delay = (int)Math.Clamp(nextCopy - Environment.TickCount64, 0, CopyInterval(true, true, true));
             if (delay > 0) await Task.Delay(delay, ct).ConfigureAwait(false);
+            await DrainAsync(ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             var now = Environment.TickCount64;
             var interval = CopyInterval(ProtectWrites, now < Volatile.Read(ref pressureUntil),
@@ -234,6 +250,7 @@ internal static class BackgroundIo
     internal static async ValueTask YieldAsync(long started, CancellationToken ct)
     {
         if (!Busy()) return;
+        await DrainAsync(ct).ConfigureAwait(false);
         // A lab transfer also sees its own buffered writes. Reserve the
         // long read pause for sustained pressure while that copy is active.
         var now = Environment.TickCount64;
@@ -253,6 +270,7 @@ internal static class BackgroundIo
         await singleWriter.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            await DrainAsync(ct).ConfigureAwait(false);
             // Even one writer can saturate metadata I/O. Space out starts
             // while busy, without adding a delay after a slow network write.
             int delay = (int)Math.Clamp(nextSmall - Environment.TickCount64, 0, 100);

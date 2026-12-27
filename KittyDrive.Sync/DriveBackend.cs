@@ -80,10 +80,10 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
         Task.FromResult<IReadOnlyDictionary<string, (long Bytes, double Speed)>>(transfers.ToDictionary());
     // Keep one bounded read in flight. Avoid a thread-pool round trip per
     // 4 KiB of large files while retaining cancellation between chunks.
-    internal static async Task<byte[]> HashStreamAsync(FileStream file, CancellationToken ct)
+    internal static async Task<byte[]> HashStreamAsync(FileStream file, CancellationToken ct, Stream? snapshot = null)
     {
         ct.ThrowIfCancellationRequested();
-        if (file.Length < 65536)
+        if (file.Length < 65536 && snapshot == null)
             return file.IsAsync ? await SHA256.HashDataAsync(file, ct).ConfigureAwait(false) : SHA256.HashData(file);
         BackgroundIo.LowerPriority(file);
         int sinceYield = 0;
@@ -99,6 +99,12 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
                     ? await file.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false)
                     : file.Read(buffer);
                 if (n == 0) return hash.GetHashAndReset();
+                if (snapshot != null)
+                {
+                    if (snapshot is FileStream && sinceYield % BackgroundIo.CopyBlock == 0)
+                        await BackgroundIo.ReserveCopyAsync(ct).ConfigureAwait(false);
+                    await snapshot.WriteAsync(buffer.AsMemory(0, n), ct).ConfigureAwait(false);
+                }
                 hash.AppendData(buffer, 0, n);
                 sinceYield += n;
                 if (sinceYield >= 8 * 1024 * 1024 && file.Position < file.Length)
@@ -186,8 +192,7 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
                 if (!string.IsNullOrEmpty(group)) transfers[group] = (bytes, bytes / Math.Max(0.05, clock.Elapsed.TotalSeconds));
             }, cancellationToken).ConfigureAwait(false);
         }
-        // A resumable Google upload may already have preserved and closed
-        // this handle to let an editor save while reconnecting.
+        // Google can hand off ownership of recovery to a frozen snapshot.
         catch (Exception failure) when (Recovery != null && file.CanRead)
         {
             // Keep the exact bytes opened for upload even if an editor has replaced the path.

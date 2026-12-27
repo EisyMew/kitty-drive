@@ -122,44 +122,63 @@ public sealed partial class GoogleDrive
         ContentStamp? Stamp = null, string? Sha256 = null);
     internal long ReusedHashBytes { get; private set; }
 
-    // The first handle belongs to DriveBackend. During a persistent outage
-    // release it only after preserving the exact opened version for recovery.
-    // Later handles are ours and may be closed again on another disconnect.
-    private sealed class InterruptedSource(string path, LocalFileVersion version) : IDisposable
+    // Keep uploads independent of an editor's handle. Freeze exactly the
+    // opened bytes before network I/O and check the live path on every PUT.
+    private sealed class UploadSnapshot(RecoveryStore store, string path, Stream data,
+        (LocalFileVersion Version, long ChangeTime) initial, string digest, ContentStamp? stamp)
     {
-        private FileStream? reopened;
+        public string Digest => digest;
+        public ContentStamp? Stamp => stamp;
         private bool saved;
 
-        public void Release(FileStream input, RecoveryStore recovery)
+        public void Check()
         {
-            if (!input.CanRead) return;
-            if (!saved)
-            {
-                recovery.Save(path, input, CopyKind.Unsent);
-                saved = true;
-            }
-            input.Dispose();
+            if (LocalFileVersion.ReviewStamp(path) != initial || new FileInfo(path).LinkTarget != null)
+                throw new DriveException("FileBusy");
         }
 
-        public async Task<FileStream> ReopenAsync(string expected, CancellationToken ct)
+        public void Preserve()
         {
-            ct.ThrowIfCancellationRequested();
-            if (LocalFileVersion.At(path) != version || new FileInfo(path).LinkTarget != null)
-                throw new DriveException("FileBusy");
-            reopened = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
-                65536, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            if (LocalFileVersion.Of(reopened.SafeFileHandle) != version ||
-                Convert.ToHexString(await HashStreamAsync(reopened, ct).ConfigureAwait(false)) != expected ||
-                LocalFileVersion.At(path) != version)
-                throw new DriveException("FileBusy");
-            return reopened;
+            if (saved) return;
+            store.SaveChecked(path, data, CopyKind.Unsent);
+            saved = true;
         }
-
-        public void Dispose() => reopened?.Dispose();
     }
 
     protected override async Task UploadAsync(string path, FileStream file, LocalFileVersion version,
         Action<long> progress, CancellationToken ct)
+    {
+        if (Recovery is not { } recovery)
+        {
+            await TransferAsync(path, file, version, progress, ct, null).ConfigureAwait(false);
+            return;
+        }
+        var source = file.Name;
+        if (LocalFileVersion.ReviewStamp(source) is not { } initial || initial.Version != version)
+            throw new DriveException("FileBusy");
+        var stamp = version.Length > ChunkSize ? ContentStamp.Read(file, version) : null;
+        await using var data = recovery.UploadBuffer(source, file);
+        var digest = Convert.ToHexString(await HashStreamAsync(file, ct, data).ConfigureAwait(false));
+        if (data.Length != version.Length || (stamp != null && ContentStamp.Read(file, version) != stamp))
+            throw new DriveException("FileBusy");
+        var snapshot = new UploadSnapshot(recovery, source, data, initial, digest, stamp);
+        snapshot.Check();
+        data.Position = 0;
+        await file.DisposeAsync().ConfigureAwait(false);
+        try
+        {
+            await TransferAsync(path, data, version, progress, ct, snapshot).ConfigureAwait(false);
+        }
+        catch (Exception failure)
+        {
+            try { snapshot.Preserve(); }
+            catch (Exception error) { throw new IOException("Recovery failed", new AggregateException(failure, error)); }
+            throw;
+        }
+    }
+
+    private async Task TransferAsync(string path, Stream file, LocalFileVersion version,
+        Action<long> progress, CancellationToken ct, UploadSnapshot? snapshot)
     {
         var current = await BeforeWriteAsync(path, ct).ConfigureAwait(false);
         if (current is { Folder: true } or { CanEdit: false }) throw new DriveException("Permission");
@@ -193,7 +212,7 @@ public sealed partial class GoogleDrive
                     current?.Sha256 == null || current.Size != version.Length ||
                     ticket.Target.Id != null && ticket.Target.Id != current.Id)
                     throw new DriveException("Changed");
-                var sum = Convert.ToHexString(await HashStreamAsync(file, ct).ConfigureAwait(false));
+                var sum = snapshot?.Digest ?? Convert.ToHexString(await HashStreamAsync((FileStream)file, ct).ConfigureAwait(false));
                 if (!sum.Equals(current.Sha256, StringComparison.OrdinalIgnoreCase) ||
                     ticket.Binding != JsonSerializer.Serialize(new { version, checksum = sum }))
                     throw new DriveException("Changed");
@@ -201,6 +220,7 @@ public sealed partial class GoogleDrive
                 index!.RememberObjects([(path, current.Id)]);
                 index.RemoveConfig(slot);
                 observed[path] = new(current.Id, current.Version);
+                snapshot?.Check();
                 progress(version.Length);
                 return;
             }
@@ -210,8 +230,9 @@ public sealed partial class GoogleDrive
         // after network waits, including the last remote metadata lookup.
         void CheckSource()
         {
-            if (LocalFileVersion.At(file.Name) != version ||
-                file.CanRead && LocalFileVersion.Of(file.SafeFileHandle) != version)
+            if (snapshot != null) { snapshot.Check(); return; }
+            var source = (FileStream)file;
+            if (LocalFileVersion.At(source.Name) != version || LocalFileVersion.Of(source.SafeFileHandle) != version)
                 throw new DriveException("FileBusy");
         }
 
@@ -254,16 +275,17 @@ public sealed partial class GoogleDrive
         Uri? location = null;
         if (index != null && version.Length > ChunkSize)
         {
-            stamp = ContentStamp.Read(file, version);
-            if (stamp != null && ticket?.Stamp == stamp && ticket.Sha256 is { Length: 64 } known)
+            stamp = snapshot == null ? ContentStamp.Read((FileStream)file, version) : snapshot.Stamp;
+            if (snapshot != null) checksum = snapshot.Digest;
+            else if (stamp != null && ticket?.Stamp == stamp && ticket.Sha256 is { Length: 64 } known)
             {
                 checksum = known;
                 ReusedHashBytes += version.Length;
             }
             else
             {
-                checksum = Convert.ToHexString(await HashStreamAsync(file, ct).ConfigureAwait(false));
-                if (stamp != null && ContentStamp.Read(file, version) != stamp) throw new DriveException("FileBusy");
+                checksum = Convert.ToHexString(await HashStreamAsync((FileStream)file, ct).ConfigureAwait(false));
+                if (stamp != null && ContentStamp.Read((FileStream)file, version) != stamp) throw new DriveException("FileBusy");
             }
             hashed = version.Length;
             binding = JsonSerializer.Serialize(new { version, checksum });
@@ -291,7 +313,6 @@ public sealed partial class GoogleDrive
             return endpoint!;
         }
 
-        using var interrupted = new InterruptedSource(file.Name, version);
         bool restored = location != null;
         location ??= await BeginAsync();
         byte[] chunk = new byte[Math.Min(version.Length, ChunkSize)];
@@ -302,7 +323,7 @@ public sealed partial class GoogleDrive
         while (offset < version.Length)
         {
             ct.ThrowIfCancellationRequested();
-            if (probe) CheckSource();
+            CheckSource();
             int count = probe ? 0 : (int)Math.Min(chunk.Length, version.Length - offset);
             if (!probe)
             {
@@ -343,7 +364,6 @@ public sealed partial class GoogleDrive
             }
             catch (DriveException ex) when (restored && probe && ex.Code is "RemoteMissing" or "Expired")
             {
-                if (!file.CanRead) file = await interrupted.ReopenAsync(checksum!, ct).ConfigureAwait(false);
                 await VerifyBeforeCommitAsync(path, current, ct).ConfigureAwait(false);
                 location = await BeginAsync().ConfigureAwait(false);
                 restored = probe = false;
@@ -353,16 +373,14 @@ public sealed partial class GoogleDrive
                                         && !ct.IsCancellationRequested && failures < 7)
             {
                 // One dropped response is common. Only a failed follow-up
-                // query warrants the cost of preserving and releasing a file.
-                if (probe && failures > 0 && checksum != null && Recovery is { } recovery)
-                    interrupted.Release(file, recovery);
+                // query warrants publishing a recovery copy.
+                if (probe && failures > 0 && checksum != null) snapshot?.Preserve();
                 await Task.Delay(ProbeDelay(failures++), ct).ConfigureAwait(false);
                 probe = true;
                 continue;
             }
             if (committed is { } receipt)
             {
-                if (!file.CanRead) file = await interrupted.ReopenAsync(checksum!, ct).ConfigureAwait(false);
                 Complete(receipt);
                 return;
             }
@@ -385,7 +403,6 @@ public sealed partial class GoogleDrive
                 progress(offset);
                 probe = false;
             }
-            if (!file.CanRead) file = await interrupted.ReopenAsync(checksum!, ct).ConfigureAwait(false);
         }
         throw new DriveException("Incomplete");
 
@@ -401,6 +418,7 @@ public sealed partial class GoogleDrive
             if (index != null && (checksum != null || ticket != null)) index.RemoveConfig(slot);
             Remember(path, sent);
             observed[path] = new(sent.Id, sent.Version);
+            snapshot?.Check();
             progress(sent.Size);
         }
     }

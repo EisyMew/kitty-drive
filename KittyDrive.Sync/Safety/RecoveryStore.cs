@@ -64,10 +64,10 @@ public sealed class RecoveryStore(string directory)
         return path;
     }
 
-    private static string Copy(FileStream input, string path, CancellationToken ct)
+    private static string Copy(Stream input, string path, CancellationToken ct)
     {
         using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        BackgroundIo.LowerPriority(input);
+        if (input is FileStream source) BackgroundIo.LowerPriority(source);
         BackgroundIo.LowerPriority(output);
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(256 * 1024);
@@ -87,11 +87,36 @@ public sealed class RecoveryStore(string directory)
         finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer, true); }
     }
 
-    internal void Save(string path, FileStream file, CopyKind kind)
+    private void CheckInput(string path, FileStream file)
     {
         if (Intake.Under(path, root) ||
             OpenCfDrive.Core.Models.LocalFileVersion.ReadBasic(file.SafeFileHandle, out var info) &&
             ((FileAttributes)info.Attributes).HasFlag(FileAttributes.Encrypted)) throw new DriveException("Protected");
+    }
+
+    internal Stream UploadBuffer(string path, FileStream source)
+    {
+        CheckInput(path, source);
+        if (source.Length <= 4 * 1024 * 1024) return new MemoryStream((int)source.Length);
+        Directory.CreateDirectory(root);
+        CheckDirectory(root);
+        if (new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace - source.Length < 256L * 1024 * 1024)
+            throw new DriveException("RecoveryFull");
+        var buffer = new FileStream(Path.Combine(root, Guid.NewGuid().ToString("N") + ".part"),
+            FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536,
+            FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.DeleteOnClose | FileOptions.WriteThrough);
+        BackgroundIo.LowerPriority(buffer);
+        return buffer;
+    }
+
+    internal void Save(string path, FileStream file, CopyKind kind)
+    {
+        CheckInput(path, file);
+        SaveChecked(path, file, kind);
+    }
+
+    internal void SaveChecked(string path, Stream file, CopyKind kind)
+    {
         string temp = Path.Combine(root, Guid.NewGuid().ToString("N") + ".part");
         try
         {

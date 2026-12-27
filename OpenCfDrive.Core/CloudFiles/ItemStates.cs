@@ -204,16 +204,21 @@ public sealed class ItemStates : IDisposable
             if ((converted || firstWait) && _paceHints)
             {
                 long now = Environment.TickCount64;
-                if (_ready.Count > 256 || now < _deferFirstUntil)
+                // Coalesce the very first burst too, before workers can
+                // flood a newly opened Explorer view with individual hints.
+                // A lone file gets at most 120 ms of extra delay.
+                if (_ready.Count > 256 || (_ready.Count > 0 && _deferFirstUntil - now > 120))
                     _deferFirstUntil = now + 1500;
+                else if (firstWait && _ready.Count == 0 && now >= _deferFirstUntil)
+                    _deferFirstUntil = now + 120;
             }
             // The ordinary file has just become a new, in-sync placeholder.
-            // Cancel an unpublished first hint and its clear as a pair. Consume
-            // a permit only if a worker has not already claimed the last one.
+            // Cancel an unpublished first hint and its clear as a pair. A
+            // worker may have claimed a permit without dequeuing a path yet.
             if (converted && state == null && _pending.TryGetValue(localPath, out var waiting) &&
-                waiting.FirstWait && waiting.Node != null && waiting.State == ItemState.WaitingToUpload &&
-                _signal.Wait(0))
+                waiting.FirstWait && waiting.Node != null && waiting.State == ItemState.WaitingToUpload)
             {
+                _signal.Wait(0);
                 _ready.Remove(waiting.Node);
                 _pending.Remove(localPath);
                 RememberClear(localPath);
@@ -294,6 +299,8 @@ public sealed class ItemStates : IDisposable
                 lock (_gate)
                 {
                     var queue = _urgent.Count != 0 ? _urgent : _edits.Count != 0 ? _edits : _ready;
+                    // The last hint can be retired between WaitAsync and this lock.
+                    if (queue.Count == 0) continue;
                     if (queue == _ready && Environment.TickCount64 < _deferFirstUntil)
                         _signal.Release();
                     else
