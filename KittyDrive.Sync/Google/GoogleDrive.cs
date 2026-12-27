@@ -23,6 +23,16 @@ public sealed partial class GoogleDrive : DriveBackend
     private readonly ConcurrentDictionary<string, byte> knownIds = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Snapshot> observed = new(StringComparer.Ordinal);
     private string? position;
+    private OpenCfDrive.Core.Storage.SqliteMetadataStore? index;
+    internal string? Cursor => position;
+    internal void RestoreCursor(string value) => position = value;
+    internal void Bind(OpenCfDrive.Core.Storage.SqliteMetadataStore store)
+    {
+        store.InitializeObjectIndex();
+        index = store;
+        knownIds[folder] = 0;
+    }
+    private bool Known(string id) => knownIds.ContainsKey(id) || index?.KnowsObject(id) == true;
     private sealed record Node(string Id, string Name, string? ParentId, string Mime, long Size, DateTimeOffset? Modified,
         string? Sha256, string? Revision, string Version, bool CanAdd, bool CanEdit, bool CanDownload, bool CanTrash,
         bool CanRename, bool CanList)
@@ -30,7 +40,7 @@ public sealed partial class GoogleDrive : DriveBackend
         public bool Folder => Mime == FolderMime;
         public CloudItem Item(string path) => new()
         {
-            Path = path, Name = Name, Size = Size, IsDirectory = Folder,
+            Path = path, Name = Name, ObjectId = Id, Size = Size, IsDirectory = Folder,
             Hash = Sha256 == null ? null : "sha256:" + Sha256,
             MimeType = Mime, ModifiedTime = Modified
         };
@@ -225,6 +235,7 @@ public sealed partial class GoogleDrive : DriveBackend
             Supported(node);
             result.Add(node.Item(path));
         }
+        if (names.Count > 0) index?.RememberObjects(nodes.Where(n => names.Contains(n.Name)).Select(n => (Join(folder, n.Name), n.Id)));
         foreach (var node in nodes.Where(n => names.Contains(n.Name))) Remember(Join(folder, node.Name), node);
         return result;
     }
@@ -248,9 +259,9 @@ public sealed partial class GoogleDrive : DriveBackend
                     "&fields=changes(fileId,removed,file(parents)),nextPageToken,newStartPageToken&pageToken=" + Uri.EscapeDataString(next), ct).ConfigureAwait(false);
                 foreach (var change in reply.GetProperty("changes").EnumerateArray())
                 {
-                    if (knownIds.ContainsKey(change.Optional("fileId") ?? "") ||
+                    if (!changed && (Known(change.Optional("fileId") ?? "") ||
                         change.TryGetProperty("file", out var file) && file.TryGetProperty("parents", out var parents) &&
-                        parents.EnumerateArray().Any(p => knownIds.ContainsKey(p.GetString() ?? ""))) changed = true;
+                        parents.EnumerateArray().Any(p => Known(p.GetString() ?? "")))) changed = true;
                 }
                 if (reply.Optional("nextPageToken") is not { } more)
                 {

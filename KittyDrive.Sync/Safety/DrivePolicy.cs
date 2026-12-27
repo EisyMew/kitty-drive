@@ -6,7 +6,7 @@ using Windows.Storage.Provider;
 
 namespace KittyDrive.Sync.Safety;
 
-public sealed record PendingDeletion(string Key, bool OnServer, IReadOnlyList<string> Paths, string Scope, bool Protected = false);
+public sealed record PendingDeletion(string Key, bool OnServer, IReadOnlyList<string> Paths, string Scope, bool Protected = false, bool Renames = false);
 
 /// <summary>Never authorize a future delete with a blanket "yes". Approval is for one exact plan.</summary>
 public sealed class DrivePolicy : ISyncPolicy
@@ -124,6 +124,7 @@ public sealed class DrivePolicy : ISyncPolicy
             if (batch.Protected) throw new DriveException("Protected");
         }
 
+        if (batch.Renames) return new RemovalReview(batch, new());
         var trees = new Dictionary<string, RemovalEntry[]>(StringComparer.Ordinal);
         foreach (var name in batch.Paths.Where(n => n.EndsWith('/')))
         {
@@ -148,6 +149,46 @@ public sealed class DrivePolicy : ISyncPolicy
     {
         lock (gate) return pending.TryGetValue(key, out var batch) && !batch.Paths.Any(n => n.EndsWith('/')) &&
             Approve(new RemovalReview(batch, new()));
+    }
+
+    private readonly Queue<(DateTime At, bool Folder, bool Extension)> recentMoves = new();
+    public bool CanSendChanges(IReadOnlyList<string> deletes, IReadOnlyList<(string From, string To)> moves)
+    {
+        const string scope = "moves";
+        var now = clock.GetUtcNow().UtcDateTime;
+        static bool Extension((string From, string To) m) => !m.From.EndsWith('/') &&
+            !Names.Equals(Path.GetExtension(m.From), Path.GetExtension(m.To));
+        lock (gate)
+        {
+            while (recentMoves.TryPeek(out var item) && now - item.At > TimeSpan.FromMinutes(1)) recentMoves.Dequeue();
+            bool held = pending.Values.Any(x => x.Renames);
+            string? key = null;
+            if (moves.Count > 0 && (held || moves.Count + recentMoves.Count >= 32 ||
+                moves.Count(x => x.From.EndsWith('/')) + recentMoves.Count(x => x.Folder) >= 5 ||
+                moves.Count(Extension) + recentMoves.Count(x => x.Extension) >= 8))
+            {
+                // The exact order matters for move chains. Never approve a changed destination.
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                foreach (var (from, to) in moves) hash.AppendData(Encoding.UTF8.GetBytes(from + "\0" + to + "\0"));
+                key = "moves-" + Convert.ToHexString(hash.GetHashAndReset());
+                RemoveStale(true, scope, key);
+                if (!approved.ContainsKey(key))
+                {
+                    if (!pending.ContainsKey(key))
+                        pending[key] = new(key, true, moves.Select(m => m.From + " → " + m.To).ToArray(), scope, Renames: true);
+                    return false;
+                }
+            }
+            else RemoveStale(true, scope, null);
+            if (!CanApplyDeletes(true, deletes)) return false;
+            if (key != null)
+            {
+                pending.Remove(key);
+                approved.Remove(key);
+            }
+            else foreach (var move in moves) recentMoves.Enqueue((now, move.From.EndsWith('/'), Extension(move)));
+            return true;
+        }
     }
 
     public bool CanApplyDeletes(bool onServer, IReadOnlyList<string> paths, string scope = "")

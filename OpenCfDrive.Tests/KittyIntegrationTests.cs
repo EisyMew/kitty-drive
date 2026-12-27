@@ -203,6 +203,10 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
             $"try {{ $s.Position={at + 4}; $s.WriteByte(50) }} finally {{ $s.Dispose() }}");
         await StartAsync();
         await Until(() => File.Exists(Path.Combine(Cloud, old)) && new CloudPlaceholderService().QueryState(Path.Combine(Root, old)).InSync);
+        // Populate the folder before disconnecting. Windows can otherwise need
+        // the stopped provider just to check whether the target name exists.
+        await UserAction("Get-ChildItem -Force | Out-Null");
+        await Sync();
         await session!.DisposeAsync();
         session = null;
         if (edit == "beforeRename") await EditTitle(old);
@@ -237,8 +241,41 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
         Assert.Equal(song, File.ReadAllBytes(local));
         await Sync();
         Assert.Equal(remote, Assert.Single(Directory.GetFiles(Cloud, "*.mp3")));
-        Assert.Equal(local, Assert.Single(Directory.GetFiles(Root, "*.mp3")));
+        var localTracks = Directory.GetFiles(Root, "*.mp3");
+        if (localTracks.Length != 1)
+        {
+            output.WriteLine("Tracks: " + string.Join(" | ", localTracks.Select(Path.GetFileName)));
+            lock (log) foreach (var line in log.TakeLast(40)) output.WriteLine(line);
+        }
+        Assert.Equal(local, Assert.Single(localTracks));
         Assert.Empty(session!.Policy.Waiting);
+    }
+
+    [Fact]
+    public async Task OfflineBulkMovesWaitForReviewAndSurviveRestart()
+    {
+        var files = Enumerable.Range(0, 35).Select(i => $"track-{i}.txt").ToArray();
+        foreach (var name in files) File.WriteAllText(Path.Combine(Root, name), name);
+        await StartAsync();
+        await Until(() => files.All(n => File.Exists(Path.Combine(Cloud, n)) &&
+            new CloudPlaceholderService().QueryState(Path.Combine(Root, n)).InSync));
+        await session!.DisposeAsync();
+        session = null;
+        foreach (var name in files) File.Move(Path.Combine(Root, name), Path.Combine(Root, "new-" + name));
+        await StartAsync(reopen: true);
+        await Until(() => session!.Policy.Waiting.Any(x => x.Renames));
+        Assert.All(files, n => Assert.True(File.Exists(Path.Combine(Cloud, n))));
+        await session!.DisposeAsync();
+        session = null;
+        await StartAsync(reopen: true);
+        await Until(() => session!.Policy.Waiting.Any(x => x.Renames));
+        var review = await session!.Policy.ReviewAsync(Assert.Single(session.Policy.Waiting, x => x.Renames));
+        Assert.Equal(files.Length, review.Paths.Count);
+        Assert.True(session.Policy.Approve(review));
+        await Sync();
+        await Until(() => files.All(n => File.Exists(Path.Combine(Cloud, "new-" + n))));
+        Assert.Equal(files.Length, Directory.GetFiles(Cloud).Length);
+        Assert.All(files, n => Assert.Equal(n, File.ReadAllText(Path.Combine(Cloud, "new-" + n))));
     }
 
     [Fact]

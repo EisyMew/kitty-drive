@@ -63,10 +63,10 @@
   <data name="PendingItem" xml:space="preserve"><value>等待重试</value></data>
   <data name="History" xml:space="preserve"><value>本次运行的传输记录</value></data>
   <data name="SafetyIntro" xml:space="preserve"><value>确认前请查看文件名与删除方向。Google Drive 端的删除会移入回收站。</value></data>
-  <data name="Waiting" xml:space="preserve"><value>待确认的删除</value></data>
+  <data name="Waiting" xml:space="preserve"><value>待确认的更改</value></data>
   <data name="Attention" xml:space="preserve"><value>冲突与错误</value></data>
   <data name="Ignored" xml:space="preserve"><value>排除路径</value></data>
-  <data name="NothingPending" xml:space="preserve"><value>没有待确认的删除</value></data>
+  <data name="NothingPending" xml:space="preserve"><value>没有待确认的更改</value></data>
   <data name="NoIssues" xml:space="preserve"><value>暂未发现同步问题</value></data>
   <data name="Conflict" xml:space="preserve"><value>已保留冲突副本</value></data>
   <data name="LocalDelete" xml:space="preserve"><value>从本机移除 {0:N0} 项</value></data>
@@ -293,4 +293,9 @@
   <data name="InvalidProxy" xml:space="preserve"><value>代理地址无效。请检查协议、主机和端口，不要包含路径或账号信息。</value></data>
   <data name="FoldOpen" xml:space="preserve"><value>展开</value></data>
   <data name="FoldClose" xml:space="preserve"><value>收起</value></data>
+  <data name="BulkMoves" xml:space="preserve"><value>批量改名或移动 · {0:N0} 项</value></data>
+  <data name="MoveWarning" xml:space="preserve"><value>已暂停这一批本地更改。请核对原路径和新路径。如果文件名或扩展名异常，请取消并检查本机。确认只对本次清单有效。</value></data>
+  <data name="MovedElsewhere" xml:space="preserve"><value>此文件已在其他位置出现。为避免重复或覆盖，请核对云端路径。</value></data>
+  <data name="SimilarAudio" xml:space="preserve"><value>音频片段相同，标签或封面可能不同。请核对本机「{0}」和云端「{1}」</value></data>
+  <data name="AudioLimit" xml:space="preserve"><value>本次最多抽查 64 首云端音频，尚有曲目未比对音频片段。请核对预检清单。</value></data>
 </root>

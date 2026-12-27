@@ -43,12 +43,14 @@ public sealed class DriveSession : IAsyncDisposable
         singleton = lease;
         Engine = new CloudSyncEngine(options.Folder, backend.RemoteKey, null, options.StateFile, log, driveName: options.Label,
             windows: new ExplorerWindows(log), reads: new FolderReads(log), backend: backend, policy: policy);
+        var journal = new SqliteMetadataStore(options.StateFile);
+        if (backend is Google.GoogleDrive drive) drive.Bind(journal);
         monitor = new ChangeMonitor(backend, async () =>
         {
             await Engine.SyncNowAsync().ConfigureAwait(false);
             // A scheduler pass can return normally after the server went offline.
             if (!Engine.IsOnline) throw new DriveException("Offline");
-        });
+        }, journal);
         Engine.ProblemReported += message =>
         {
             monitor.ReportSyncIssue();

@@ -8,11 +8,12 @@ using OpenCfDrive.Core.Storage;
 namespace KittyDrive.Sync.Safety;
 
 public enum IntakeKind { Match, Folder, Upload, Online, Skip, Conflict, Blocked }
-public sealed record IntakeRow(string Relative, IntakeKind Kind, long Size, LocalFileVersion? Local = null, CloudItem? Cloud = null, string? RelatedPath = null);
+public sealed record IntakeRow(string Relative, IntakeKind Kind, long Size, LocalFileVersion? Local = null, CloudItem? Cloud = null, string? RelatedPath = null, bool SimilarAudio = false);
 public sealed record IntakePlan(string Root, string Remote, IReadOnlyList<IntakeRow> Items) : IDisposable
 {
     public void Dispose() => (Items as IntakeRows)?.Dispose();
     public int Count(IntakeKind kind) => Items is IntakeRows rows ? rows.Total(kind) : Items.Count(i => i.Kind == kind);
+    public bool AudioLimitReached => Items is IntakeRows { AudioLimitReached: true };
     public bool ReadOnly { get; init; }
     public bool CanAttach => !ReadOnly && Count(IntakeKind.Blocked) == 0 && Count(IntakeKind.Conflict) == 0;
     public bool Existing => Items.Any(i => i.Kind is not IntakeKind.Online);
@@ -24,7 +25,7 @@ public sealed record IntakePlan(string Root, string Remote, IReadOnlyList<Intake
         if (Root != next.Root || Remote != next.Remote || ReadOnly != next.ReadOnly || Items.Count != next.Items.Count)
             return false;
         static bool SameVersion(IntakeRow a, IntakeRow b) =>
-            a.RelatedPath == b.RelatedPath && a.Kind == b.Kind && a.Size == b.Size && a.Local == b.Local && a.Cloud?.Hash == b.Cloud?.Hash &&
+            a.Cloud?.ObjectId == b.Cloud?.ObjectId && a.SimilarAudio == b.SimilarAudio && a.RelatedPath == b.RelatedPath && a.Kind == b.Kind && a.Size == b.Size && a.Local == b.Local && a.Cloud?.Hash == b.Cloud?.Hash &&
             a.Cloud?.ModifiedTime == b.Cloud?.ModifiedTime && a.Cloud?.IsDirectory == b.Cloud?.IsDirectory;
         if (Items is IntakeRows { OnDisk: true } a && next.Items is IntakeRows { OnDisk: true } b)
         {
@@ -129,6 +130,7 @@ public static class Intake
         IProgress<int>? progress, CancellationToken ct)
     {
         long reportAt = 0;
+        int audioBudget = 64;
         void Report()
         {
             if (progress == null || Environment.TickCount64 < reportAt) return;
@@ -223,21 +225,63 @@ public static class Intake
                     sizes.Add(item.Size);
                     candidates.TryAdd(item.Hash, item.Path);
                 }
+                Dictionary<string, string>? sounds = null;
                 foreach (var row in music)
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (sizes.Contains(row.Size))
+                    if (audioBudget == 0 && sounds == null && AudioFingerprint.Supports(row.Relative))
+                        rows.AudioLimitReached = true;
+                    bool compareSound = AudioFingerprint.Supports(row.Relative) && (sounds?.Count > 0 ||
+                        sounds == null && audioBudget > 0 && cloud.Values.Any(n => !n.IsDirectory && AudioFingerprint.Supports(n.Name)));
+                    if (sizes.Contains(row.Size) || compareSound)
                     {
                         var path = Path.Combine(root, row.Relative);
                         if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Offline)) != 0)
                             throw new DriveException("FileBusy");
                         await using var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                        var hash = "sha256:" + Convert.ToHexString(await DriveBackend.HashStreamAsync(file, ct).ConfigureAwait(false));
-                        if (LocalFileVersion.Of(file.SafeFileHandle) != row.Local) throw new DriveException("FileBusy");
-                        if (candidates.TryGetValue(hash, out var other))
+                        if (sizes.Contains(row.Size))
                         {
-                            rows.Add(row with { Kind = IntakeKind.Conflict, RelatedPath = other });
-                            continue;
+                            var hash = "sha256:" + Convert.ToHexString(await DriveBackend.HashStreamAsync(file, ct).ConfigureAwait(false));
+                            if (LocalFileVersion.Of(file.SafeFileHandle) != row.Local) throw new DriveException("FileBusy");
+                            if (candidates.TryGetValue(hash, out var other))
+                            {
+                                rows.Add(row with { Kind = IntakeKind.Conflict, RelatedPath = other });
+                                continue;
+                            }
+                        }
+                        if (compareSound)
+                        {
+                            if (sounds == null)
+                            {
+                                sounds = new();
+                                foreach (var item in cloud.Values)
+                                {
+                                    if (audioBudget <= 0) { rows.AudioLimitReached = true; break; }
+                                    if (item.IsDirectory || !AudioFingerprint.Supports(item.Name)) continue;
+                                    audioBudget--;
+                                    var signature = await AudioFingerprint.ReadAsync(item.Path, item.Size, async (at, length) =>
+                                    {
+                                        await using var source = await backend.OpenRangeAsync(item.Path, at, length, ct).ConfigureAwait(false);
+                                        var bytes = new byte[length];
+                                        await source.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
+                                        return bytes;
+                                    }).ConfigureAwait(false);
+                                    if (signature != null) sounds.TryAdd(signature, item.Path);
+                                }
+                            }
+                            var localSignature = await AudioFingerprint.ReadAsync(path, row.Size, async (at, length) =>
+                            {
+                                file.Position = at;
+                                var bytes = new byte[length];
+                                await file.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
+                                return bytes;
+                            }).ConfigureAwait(false);
+                            if (LocalFileVersion.Of(file.SafeFileHandle) != row.Local) throw new DriveException("FileBusy");
+                            if (localSignature != null && sounds.TryGetValue(localSignature, out var match))
+                            {
+                                rows.Add(row with { Kind = IntakeKind.Conflict, RelatedPath = match, SimilarAudio = true });
+                                continue;
+                            }
                         }
                     }
                     rows.Add(row);
@@ -257,9 +301,11 @@ public static class Intake
             throw new DriveException("ReviewAgain");
         var cf = new CloudPlaceholderService();
         var seeded = new List<FileRow>();
+        var ids = new List<(string, string)>();
         void Flush()
         {
             store.UpsertFiles(seeded);
+            if (ids.Count > 0) { store.RememberObjects(ids); ids.Clear(); }
             foreach (var dir in seeded.Where(x => x.IsDirectory)) store.MarkListed(dir.RemotePath.TrimEnd('/'));
             seeded.Clear();
         }
@@ -268,6 +314,7 @@ public static class Intake
             plan.Items.Where(x => x.Kind is IntakeKind.Match or IntakeKind.Folder).OrderByDescending(x => x.Relative.Length);
         foreach (var row in matches)
         {
+            if (row.Cloud?.ObjectId is { } id) ids.Add((row.Relative, id));
             var path = Path.Combine(plan.Root, row.Relative.Replace('/', '\\'));
             bool dir = row.Kind == IntakeKind.Folder;
             var key = dir ? row.Relative + "/" : row.Relative;

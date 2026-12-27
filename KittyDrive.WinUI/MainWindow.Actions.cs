@@ -279,7 +279,7 @@ public sealed partial class MainWindow
         if (review != data || closing) return;
         var detail = PreviewStats.Text + (items.Count > limit ? "\n" + T("PreviewLimit", limit, items.Count) : "");
         await ConfirmAsync(PreviewTitle.Text, detail, items: list.Select(i =>
-            i.RelatedPath != null ? T("PossibleRename", i.Relative, i.RelatedPath) :
+            i.RelatedPath != null ? T(i.SimilarAudio ? "SimilarAudio" : "PossibleRename", i.Relative, i.RelatedPath) :
             T(i.Kind == IntakeKind.Conflict ? "ConflictPlan" : i.Kind.ToString()) + "    " + i.Relative));
     }
 

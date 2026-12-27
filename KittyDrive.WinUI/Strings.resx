@@ -63,10 +63,10 @@
   <data name="PendingItem" xml:space="preserve"><value>Waiting to retry</value></data>
   <data name="History" xml:space="preserve"><value>Recent transfers in this session</value></data>
   <data name="SafetyIntro" xml:space="preserve"><value>Check exactly what will be removed before allowing a deletion. Google Drive deletions go to Trash.</value></data>
-  <data name="Waiting" xml:space="preserve"><value>Pending deletions</value></data>
+  <data name="Waiting" xml:space="preserve"><value>Pending changes</value></data>
   <data name="Attention" xml:space="preserve"><value>Conflicts and errors</value></data>
   <data name="Ignored" xml:space="preserve"><value>Excluded paths</value></data>
-  <data name="NothingPending" xml:space="preserve"><value>No deletions to review</value></data>
+  <data name="NothingPending" xml:space="preserve"><value>No changes to review</value></data>
   <data name="NoIssues" xml:space="preserve"><value>No sync issues reported</value></data>
   <data name="Conflict" xml:space="preserve"><value>Conflict copy saved</value></data>
   <data name="LocalDelete" xml:space="preserve"><value>Remove {0:N0} items from this PC</value></data>
@@ -293,4 +293,9 @@
   <data name="InvalidProxy" xml:space="preserve"><value>Check the protocol, host and port. Remove any path or credentials.</value></data>
   <data name="FoldOpen" xml:space="preserve"><value>Expand</value></data>
   <data name="FoldClose" xml:space="preserve"><value>Collapse</value></data>
+  <data name="BulkMoves" xml:space="preserve"><value>Bulk renames or moves · {0:N0} items</value></data>
+  <data name="MoveWarning" xml:space="preserve"><value>Local changes are on hold. Check the original and new paths. If names or extensions are unexpected, cancel and inspect this PC. Approval covers this list only.</value></data>
+  <data name="MovedElsewhere" xml:space="preserve"><value>This item moved. Check the cloud path before syncing to avoid duplicates or overwrites.</value></data>
+  <data name="SimilarAudio" xml:space="preserve"><value>Matching audio sample. Tags or artwork may differ. Compare local “{0}” with cloud “{1}”.</value></data>
+  <data name="AudioLimit" xml:space="preserve"><value>Preview samples up to 64 cloud tracks. Some audio was not compared. Review the list.</value></data>
 </root>

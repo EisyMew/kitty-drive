@@ -635,6 +635,148 @@ public sealed class KittyGoogleTests : IDisposable
     }
 
     [Fact]
+    public void DirectoryBindingTracksOnlyTheMovedSubtree()
+    {
+        var db = Path.Combine(temp, "folders.db");
+        try
+        {
+            var store = new OpenCfDrive.Core.Storage.SqliteMetadataStore(db);
+            store.InitializeObjectIndex();
+            store.RememberObjects([("音乐", "dir"), ("音乐/a/b", "child"), ("音乐0", "other")]);
+            store.RememberObjects([("🪕", "dir")], "音乐", "🪕");
+            Assert.Equal("child", store.ObjectAt("🪕/a/b"));
+            Assert.Null(store.ObjectAt("音乐/a/b"));
+            store.RememberObjects([], "🪕", "");
+            Assert.False(store.KnowsObject("child"));
+            Assert.Equal("other", store.ObjectAt("音乐0"));
+        }
+        finally { OpenCfDrive.Core.Storage.SqliteMetadataStore.ReleasePool(db); }
+    }
+
+    [Fact]
+    public async Task RestartReplaysUnfinishedCursorAndRecognizesObjectMovedByOtherDevice()
+    {
+        string db = Path.Combine(temp, "reopen.db");
+        try
+        {
+            var store = new OpenCfDrive.Core.Storage.SqliteMetadataStore(db);
+            store.Initialize();
+            using var first = Drive();
+            first.Bind(store);
+            entries["song.mp3"] = FileRow("same-id", "song.mp3");
+            handler = req => Task.FromResult(req.RequestUri!.AbsolutePath switch
+            {
+                "/drive/v3/files" => Json(new { files = entries.Values }),
+                "/drive/v3/changes/startPageToken" => Json(new { startPageToken = "before" }),
+                _ => Json(new { changes = new[] { new { fileId = "same-id" } }, newStartPageToken = "after" })
+            });
+            await first.ListDirectoryAsync("", "", new("sha256"));
+            var poll = new ChangeMonitor(first, () => throw new HttpRequestException("interrupted"), store);
+            await poll.CheckAsync(false, default);
+            await poll.CheckAsync(false, default);
+            Assert.Equal("Offline", poll.State.Error);
+            Assert.Equal("1after", store.GetConfig("KittyFeedV1"));
+            using var second = Drive();
+            var reopened = new OpenCfDrive.Core.Storage.SqliteMetadataStore(db);
+            second.Bind(reopened);
+            int runs = 0;
+            var retry = new ChangeMonitor(second, () => { runs++; return Task.CompletedTask; }, reopened);
+            entries.Clear();
+            handler = req =>
+            {
+                if (req.RequestUri!.AbsolutePath == "/drive/v3/files/same-id")
+                    return Task.FromResult(Json(FileRow("same-id", "moved.mp3", parent: "other-folder")));
+                Assert.Equal("after", HttpUtility.ParseQueryString(req.RequestUri.Query)["pageToken"]);
+                return Task.FromResult(Json(new { changes = Array.Empty<object>(), newStartPageToken = "after" }));
+            };
+            await retry.CheckAsync(false, default);
+            await retry.CheckAsync(false, default);
+            Assert.Equal(1, runs);
+            Assert.Equal("0after", reopened.GetConfig("KittyFeedV1"));
+            var song = Path.Combine(temp, "song.mp3");
+            File.WriteAllText(song, "local");
+            var moved = await Assert.ThrowsAsync<DriveException>(() => second.UploadFileAsync("", "", song));
+            Assert.Equal("MovedElsewhere", moved.Code);
+            entries["song.mp3"] = FileRow("replacement", "song.mp3");
+            await second.StatAsync("", "song.mp3", new());
+            await Assert.ThrowsAsync<DriveException>(() => second.TryDeleteFileAsync("", "song.mp3"));
+            Assert.Equal(0, writes);
+        }
+        finally { OpenCfDrive.Core.Storage.SqliteMetadataStore.ReleasePool(db); }
+    }
+
+    [Theory]
+    [InlineData("mp3")]
+    [InlineData("flac")]
+    public async Task TagOnlyEditChangesBytesButNotAudioSignature(string format)
+    {
+        var bytes = new byte[88000];
+        new Random(29).NextBytes(bytes);
+        byte[] Track(int tag) => format == "flac"
+            ? [102, 76, 97, 67, 132, 0, 0, (byte)tag, ..new byte[tag], 255, 248, ..bytes]
+            : [73, 68, 51, 3, 0, 0, 0, 0, 0, (byte)tag, ..new byte[tag], 255, 251, ..bytes];
+        var before = Track(24);
+        var after = Track(56);
+        if (Environment.GetEnvironmentVariable("KITTY_AUDIO_FIXTURES") is { } dir)
+        {
+            before = File.ReadAllBytes(Path.Combine(dir, "before." + format));
+            after = File.ReadAllBytes(Path.Combine(dir, "after." + format));
+        }
+        Task<string?> Sample(byte[] data) => AudioFingerprint.ReadAsync("track." + format, data.Length,
+            (offset, n) => Task.FromResult(data.AsSpan((int)offset, n).ToArray()));
+        Assert.False(before.SequenceEqual(after));
+        var original = await Sample(before);
+        Assert.NotNull(original);
+        Assert.Equal(original, await Sample(after));
+    }
+
+    [Fact]
+    public async Task MusicTagsAndArtworkDoNotAuthorizeAutomaticMerge()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(temp, "Music")).FullName;
+        var cloud = Directory.CreateDirectory(Path.Combine(temp, "Simulator", "Cloud")).FullName;
+        using var backend = new LabBackend(Path.Combine(temp, "Simulator"), new DrivePolicy());
+        var audio = new byte[12000];
+        new Random(50).NextBytes(audio);
+        audio[0] = 255;
+        audio[1] = 251;
+        static byte[] Tagged(byte[] frames, int size) => [73, 68, 51, 3, 0, 0, 0, 0, 0, (byte)size, ..new byte[size], ..frames];
+        File.WriteAllBytes(Path.Combine(cloud, "old.mp3"), Tagged(audio, 35));
+        File.WriteAllBytes(Path.Combine(root, "中文.mp3"), Tagged(audio, 90));
+        using var plan = await Intake.InspectAsync(root, backend, new DrivePolicy());
+        Assert.False(plan.CanAttach);
+        var conflict = Assert.Single(plan.Items, x => x.SimilarAudio);
+        Assert.Equal("old.mp3", conflict.RelatedPath);
+        audio[800] ^= 1;
+        File.WriteAllBytes(Path.Combine(root, "中文.mp3"), Tagged(audio, 90));
+        using var different = await Intake.InspectAsync(root, backend, new DrivePolicy());
+        Assert.True(different.CanAttach);
+    }
+
+    [Fact]
+    public async Task MassMovesRequireFreshConsentAndDoNotAuthorizeDeletion()
+    {
+        var policy = new DrivePolicy(threshold: 1);
+        var moves = Enumerable.Range(0, 32).Select(i => ($"a{i}.mp3", $"b{i}.mp3")).ToArray();
+        Assert.False(policy.CanSendChanges(["remove"], moves));
+        var batch = Assert.Single(policy.Waiting);
+        Assert.True(batch.Renames);
+        Assert.True(policy.Approve(await policy.ReviewAsync(batch)));
+        moves[0] = ("a0.mp3", "other.mp3");
+        Assert.False(policy.CanSendChanges(["remove"], moves));
+        Assert.True(policy.Approve(await policy.ReviewAsync(Assert.Single(policy.Waiting))));
+        Assert.False(policy.CanSendChanges(["remove"], moves));
+        Assert.True(policy.Approve(await policy.ReviewAsync(Assert.Single(policy.Waiting, p => !p.Renames))));
+        Assert.True(policy.CanSendChanges(["remove"], moves));
+        Assert.Empty(policy.Waiting);
+        Assert.False(policy.CanSendChanges([], moves));
+        Assert.True(policy.CanSendChanges([], []));
+        Assert.Empty(policy.Waiting);
+        for (var i = 0; i < 7; i++) Assert.True(policy.CanSendChanges([], [($"a{i}.mp3", $"a{i}.locked")]));
+        Assert.False(policy.CanSendChanges([], [("a8.mp3", "a8.locked")]));
+    }
+
+    [Fact]
     public async Task PollRetriesUnfinishedPassEvenAfterFeedAdvanced()
     {
         using var drive = Drive();

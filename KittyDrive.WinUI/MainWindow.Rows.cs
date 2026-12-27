@@ -60,7 +60,7 @@ public sealed partial class MainWindow
             var reviewButton = new Button { Content = T("Review"), Style = (Style)Application.Current.Resources["Touch"] };
             reviewButton.IsEnabled = !item.Protected;
             reviewButton.Click += async (_, _) => await ApproveAsync(item, owner);
-            Row(PendingRows, "\uE74D", T(item.OnServer ? "RemoteDelete" : "LocalDelete", item.Paths.Count),
+            Row(PendingRows, item.Renames ? "\uE8AC" : "\uE74D", T(item.Renames ? "BulkMoves" : item.OnServer ? "RemoteDelete" : "LocalDelete", item.Paths.Count),
                 (model.Companions.Count == 0 ? "" : owner.Options.Folder + " · ") +
                 (item.Protected ? T("Protected") + " " : "") + string.Join("  ·  ", item.Paths.Take(2)), reviewButton, "StatusAmber");
         }
@@ -207,6 +207,7 @@ public sealed partial class MainWindow
         int issues = plan.Count(IntakeKind.Blocked) + plan.Count(IntakeKind.Conflict);
         var remaining = data.Capacity?.Remaining;
         var warnings = new List<string>();
+        if (plan.AudioLimitReached) warnings.Add(T("AudioLimit"));
         if (issues > 0) warnings.Add(T("PlanProblem", issues));
         if (remaining < plan.UploadBytes) warnings.Add(T("QuotaTooSmall"));
         if (plan.ReadOnly || model.Google.Account?.Writable != true) warnings.Add(T("NeedWrite"));
@@ -255,7 +256,7 @@ public sealed partial class MainWindow
             removal = await Task.Run(() => live.Policy.ReviewAsync(item, ct), ct);
         }, cancelable: true);
         if (removal == null || !Active() || closing) return;
-        if (!await ConfirmAsync(T(item.OnServer ? "RemoteDelete" : "LocalDelete", removal.Paths.Count), live.Options.Folder + "\n" + T("DeletionWarning"),
+        if (!await ConfirmAsync(T(item.Renames ? "BulkMoves" : item.OnServer ? "RemoteDelete" : "LocalDelete", removal.Paths.Count), live.Options.Folder + "\n" + T(item.Renames ? "MoveWarning" : "DeletionWarning"),
                 T("Approve"), removal.Paths)) return;
         if (!Active() || !live.Policy.Approve(removal)) { Report(new DriveException("ReviewExpired")); return; }
         await SyncAsync();

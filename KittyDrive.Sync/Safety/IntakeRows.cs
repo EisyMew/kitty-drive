@@ -15,6 +15,7 @@ internal sealed class IntakeRows : IReadOnlyList<IntakeRow>, IDisposable
     private SqliteCommand? insert;
     public int Count { get; private set; }
     public int Total(IntakeKind kind) => counts[(int)kind];
+    public bool AudioLimitReached { get; set; }
     public long Bytes { get; private set; }
     internal bool OnDisk => db != null;
 

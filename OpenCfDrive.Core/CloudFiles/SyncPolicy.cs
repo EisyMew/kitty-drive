@@ -8,5 +8,7 @@ public interface ISyncPolicy
     bool LocalProtected(string relative);
     bool ProtectedTree(string relative);
     bool CanApplyDeletes(bool onServer, IReadOnlyList<string> paths, string scope = "");
+    bool CanSendChanges(IReadOnlyList<string> deletes, IReadOnlyList<(string From, string To)> moves)
+        => CanApplyDeletes(true, deletes);
     SyncRootRegistrar.RegistrationResult Register(string path, Guid rootId, Guid providerId, string? label);
 }

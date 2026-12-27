@@ -879,6 +879,70 @@ public sealed class SqliteMetadataStore
         return results;
     }
 
+    // Remote object IDs survive changes to names, timestamps and file contents.
+    // Keep the index scoped to this drive's database and batch directory writes.
+    public void InitializeObjectIndex()
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS RemoteObjects(Path TEXT PRIMARY KEY, ObjectId TEXT NOT NULL) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS RemoteIds ON RemoteObjects(ObjectId);
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    public void RememberObjects(IEnumerable<(string Path, string Id)> rows, string? movedFrom = null, string? treeTarget = null)
+    {
+        using var db = Open();
+        using var tx = db.BeginTransaction();
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        if (movedFrom != null)
+        {
+            cmd.CommandText = "DELETE FROM RemoteObjects WHERE Path=$old";
+            cmd.Parameters.AddWithValue("$old", movedFrom);
+            if (treeTarget != null)
+            {
+                // Binary comparison: every path under old/ precedes old0.
+                cmd.CommandText += treeTarget.Length == 0
+                    ? "; DELETE FROM RemoteObjects WHERE Path >= $old || '/' AND Path < $old || '0'"
+                    : "; UPDATE RemoteObjects SET Path=$dest || substr(Path,length($old)+1) WHERE Path >= $old || '/' AND Path < $old || '0'";
+                if (treeTarget.Length > 0) cmd.Parameters.AddWithValue("$dest", treeTarget);
+            }
+            cmd.ExecuteNonQuery();
+            cmd.Parameters.Clear();
+        }
+        cmd.CommandText = "INSERT OR IGNORE INTO RemoteObjects(Path,ObjectId) VALUES($path,$id)";
+        var path = cmd.Parameters.Add("$path", SqliteType.Text);
+        var id = cmd.Parameters.Add("$id", SqliteType.Text);
+        foreach (var row in rows)
+        {
+            path.Value = row.Path;
+            id.Value = row.Id;
+            cmd.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
+    public string? ObjectAt(string path)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT ObjectId FROM RemoteObjects WHERE Path=$path";
+        cmd.Parameters.AddWithValue("$path", path);
+        return cmd.ExecuteScalar() as string;
+    }
+
+    public bool KnowsObject(string id)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM RemoteObjects WHERE ObjectId=$id LIMIT 1";
+        cmd.Parameters.AddWithValue("$id", id);
+        return cmd.ExecuteScalar() != null;
+    }
+
     public void SetConfig(string key, string value)
     {
         using var connection = Open();

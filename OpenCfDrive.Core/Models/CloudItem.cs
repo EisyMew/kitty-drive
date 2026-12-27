@@ -7,6 +7,7 @@ public sealed class CloudItem
     public bool IsDirectory { get; init; }
     public long Size { get; init; }
     public DateTimeOffset? ModifiedTime { get; init; }
+    public string? ObjectId { get; init; }
     public string? MimeType { get; init; }
     public string? Hash { get; init; }
 

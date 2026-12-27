@@ -74,6 +74,29 @@ public sealed partial class GoogleDrive
         if (!observed.TryGetValue(path, out var expected) && paths.TryGetValue(path, out var listed))
             expected = new(listed.Id, listed.Version);
         var node = await ResolveAsync(path, ct, true).ConfigureAwait(false);
+        if (index != null)
+        {
+            for (var parent = Parent(path); parent.Length > 0; parent = Parent(parent))
+                if (index.ObjectAt(parent) is { } parentId &&
+                    (!paths.TryGetValue(parent, out var folderNode) || folderNode.Id != parentId))
+                    throw new DriveException("MovedElsewhere");
+        }
+        if (index?.ObjectAt(path) is { } bound && node?.Id != bound)
+        {
+            // A second device can move the original away and reuse its name.
+            // Never write to a replacement, or recreate the old path on a miss.
+            if (node != null) throw new DriveException("MovedElsewhere");
+            try
+            {
+                await ByIdAsync(bound, ct).ConfigureAwait(false);
+                throw new DriveException("MovedElsewhere");
+            }
+            catch (DriveException ex) when (ex.Code == "RemoteMissing")
+            {
+                // A 404 can also mean revoked access. Keep the binding for review.
+                throw new DriveException("Changed");
+            }
+        }
         if (expected != null && (expected.Id != node?.Id || expected.Version != node?.Version))
             throw new DriveException("Changed");
         return node;
@@ -204,6 +227,7 @@ public sealed partial class GoogleDrive
             if (hashed != version.Length || sent.Sha256 != null &&
                 !string.Equals(sent.Sha256, Convert.ToHexString(digest.GetHashAndReset()), StringComparison.OrdinalIgnoreCase))
                 throw new DriveException("Changed");
+            index?.RememberObjects([(path, sent.Id)]);
             Remember(path, sent);
             observed[path] = new(sent.Id, sent.Version);
             progress(sent.Size);

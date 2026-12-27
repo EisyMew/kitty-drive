@@ -10,6 +10,46 @@ namespace OpenCfDrive.Tests;
 public sealed class MetadataScaleTests(ITestOutputHelper output)
 {
     [SkippableFact]
+    public void FiveMillionObjectIds()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("KITTY_SCALE_TEST") == "1", "Opt-in scale test");
+        var path = Path.Combine(Environment.GetEnvironmentVariable("KITTY_TEST_HOME") ?? Path.GetTempPath(),
+            $"kitty-objects-{Guid.NewGuid():N}.db");
+        using var process = Process.GetCurrentProcess();
+        var priority = process.PriorityClass;
+        try
+        {
+            process.PriorityClass = ProcessPriorityClass.Idle;
+            var store = new SqliteMetadataStore(path);
+            store.Initialize();
+            store.InitializeObjectIndex();
+            Measure("Object mappings", 5000000, () =>
+            {
+                for (int i = 0; i < 5000; ++i)
+                    store.RememberObjects(Enumerable.Range(i * 1000, 1000)
+                        .Select(n => ($"music/{i:D4}/track{n:D7}.mp3", $"id-{n:D7}")));
+                return 5000000;
+            });
+            var next = new SqliteMetadataStore(path);
+            Measure("Reopen and find by path", 1, () => next.ObjectAt("music/4999/track4999999.mp3") == "id-4999999" ? 1 : 0, 100);
+            Measure("Find by object ID", 1, () => next.KnowsObject("id-2000001") ? 1 : 0, 100);
+            Measure("Move 1000 identities", 1, () =>
+            {
+                next.RememberObjects([("renamed", "parent")], "music/4999", "renamed");
+                return next.ObjectAt("renamed/track4999999.mp3") == "id-4999999" ? 1 : 0;
+            });
+            Assert.Null(next.ObjectAt("music/4999/track4999999.mp3"));
+            output.WriteLine($"Database {new FileInfo(path).Length / 1048576.0:F1} MiB, peak working set {process.PeakWorkingSet64 / 1048576.0:F1} MiB");
+        }
+        finally
+        {
+            process.PriorityClass = priority;
+            SqliteMetadataStore.ReleasePool(path);
+            SqliteMetadataStore.Delete(path);
+        }
+    }
+
+    [SkippableFact]
     public void FiveMillionFiles()
     {
         Skip.IfNot(Environment.GetEnvironmentVariable("KITTY_SCALE_TEST") == "1", "Opt-in scale test");

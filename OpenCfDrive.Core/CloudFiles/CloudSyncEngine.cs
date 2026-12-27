@@ -253,6 +253,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// sees the other half done.
     /// </summary>
     private readonly SemaphoreSlim _moveGate = new(1, 1);
+    private long _completedMoves;
 
     /// <summary>
     /// How long such a listing waits for a move under way, within the
@@ -1020,6 +1021,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         string? landingDirectory = null)
     {
         if (_policy?.Excluded(relativeDirectory) == true) return [];
+        var moveEpoch = Interlocked.Read(ref _completedMoves);
         var listedAt = DateTimeOffset.UtcNow;
         var known = _store.ReadChildren(relativeDirectory, cancellationToken)
             .Where(row => _policy?.Excluded(row.RemotePath) != true)
@@ -1147,6 +1149,17 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     continue;
                 }
 
+                // An Explorer callback can finish after a move has already
+                // left the journal. Never re-create the old name from that list.
+                if (Interlocked.Read(ref _completedMoves) != moveEpoch &&
+                    _store.GetByRemotePath(remotePath)?.Id != record!.Id)
+                    continue;
+                // Explorer can also list while startup is still discovering
+                // offline moves. A missing name may still exist under a new path.
+                if (!_lookedAtStart.Task.IsCompleted && record!.FileId != 0 &&
+                    LocalFileVersion.FindIn(_syncRootPath, record.FileId) is { } elsewhere &&
+                    !LocalChanges.Same(elsewhere, localPath))
+                    continue;
                 // Known, but its placeholder is gone: handed out again below.
             }
 
@@ -1457,7 +1470,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         if (_changes.IsEmpty)
         {
-            _policy?.CanApplyDeletes(true, []);
+            _policy?.CanSendChanges([], []);
             SetWaiting(0);
             ChangesCounted();
             return;
@@ -1506,7 +1519,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         if (_policy is not null)
         {
             var deletions = plan.Deletes.Select(d => ServerName(d.LocalPath, d.IsDirectory)).ToArray();
-            if (!_policy.CanApplyDeletes(onServer: true, deletions))
+            var moves = plan.Moves.Select(m => (ServerName(m.OldLocalPath, m.IsDirectory),
+                ServerName(m.NewLocalPath, m.IsDirectory))).ToArray();
+            if (!_policy.CanSendChanges(deletions, moves))
             {
                 SetWaiting(plan.Steps.Count + plan.Folders.Count + changedUploads.Count);
                 ChangesCounted();
@@ -4621,6 +4636,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             if (!IsTakenOnServer(result, newRelative))
             {
                 RecordMove(oldRelative, newRelative, newLocalPath, isDirectory);
+                Interlocked.Increment(ref _completedMoves);
             }
         }
         finally

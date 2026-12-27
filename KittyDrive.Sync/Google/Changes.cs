@@ -16,6 +16,7 @@ public sealed partial class GoogleDrive
         var created = Decode(data);
         if (!created.Folder || created.ParentId != parent.Id || created.Name != Path.GetFileName(path))
             throw new DriveException("Changed");
+        index?.RememberObjects([(path, created.Id)]);
         Remember(path, created);
         observed[path] = new(created.Id, created.Version);
     }
@@ -60,6 +61,7 @@ public sealed partial class GoogleDrive
             result.Folder != directory || !directory && (source.Size != result.Size ||
                 source.Sha256 != null && !string.Equals(source.Sha256, result.Sha256, StringComparison.OrdinalIgnoreCase)))
             throw new DriveException("Changed");
+        index?.RememberObjects([(to, result.Id)], from, directory ? to : null);
         Forget(from);
         Remember(to, result);
         observed[to] = new(result.Id, result.Version);
@@ -117,6 +119,7 @@ public sealed partial class GoogleDrive
         var result = await api.WriteAsync(HttpMethod.Patch, "files/" + node.Id + "?supportsAllDrives=true&fields=id,trashed",
             new { trashed = true }, ct).ConfigureAwait(false);
         if (result.Required("id") != node.Id || !result.Flag("trashed")) throw new DriveException("Incomplete");
+        index?.RememberObjects([], path, directory ? "" : null);
         Forget(path);
     }
 }
