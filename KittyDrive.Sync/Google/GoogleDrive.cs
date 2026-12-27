@@ -9,7 +9,7 @@ using OpenCfDrive.Core.Models;
 namespace KittyDrive.Sync.Google;
 
 public sealed record GoogleFolder(string Id, string Name, bool CanAdd, bool IsDriveRoot);
-public sealed partial class GoogleDrive : DriveBackend
+public sealed partial class GoogleDrive : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemoteHints
 {
     private const string FolderMime = "application/vnd.google-apps.folder";
     private const string Fields = "id,name,parents,mimeType,trashed,size,modifiedTime,sha256Checksum,headRevisionId,version," +
@@ -22,6 +22,17 @@ public sealed partial class GoogleDrive : DriveBackend
     private readonly ConcurrentDictionary<string, Node> paths = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> knownIds = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Snapshot> observed = new(StringComparer.Ordinal);
+    private readonly HashSet<string> priority = new(StringComparer.Ordinal);
+    public string[] TakeChangedFiles() => [];
+    public string[] TakeChangedFolders()
+    {
+        lock (priority)
+        {
+            var folders = priority.ToArray();
+            priority.Clear();
+            return folders;
+        }
+    }
     private string? position;
     private OpenCfDrive.Core.Storage.SqliteMetadataStore? index;
     internal string? Cursor => position;
@@ -250,6 +261,7 @@ public sealed partial class GoogleDrive : DriveBackend
         }
         string next = position;
         bool changed = false;
+        int budget = 64;
         HashSet<string> pages = [];
         try
         {
@@ -259,6 +271,12 @@ public sealed partial class GoogleDrive : DriveBackend
                     "&fields=changes(fileId,removed,file(parents)),nextPageToken,newStartPageToken&pageToken=" + Uri.EscapeDataString(next), ct).ConfigureAwait(false);
                 foreach (var change in reply.GetProperty("changes").EnumerateArray())
                 {
+                    if (index != null && budget-- > 0 && change.Optional("fileId") is { } id &&
+                        index.PathForObject(id) is { } path)
+                    {
+                        lock (priority)
+                            if (priority.Count < 64) priority.Add(Parent(path));
+                    }
                     if (!changed && (Known(change.Optional("fileId") ?? "") ||
                         change.TryGetProperty("file", out var file) && file.TryGetProperty("parents", out var parents) &&
                         parents.EnumerateArray().Any(p => Known(p.GetString() ?? "")))) changed = true;

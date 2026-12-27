@@ -2201,10 +2201,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         // The run sent the local changes before this, so no listing takes
         // what they change for the server's current state.
+        var hints = _backend as IRemoteHints;
+        if (hints != null)
+            await RefreshHintsAsync(hints.TakeChangedFiles(), cancellationToken).ConfigureAwait(false);
         var local = LocalDirectories(out var keptNotHere, cancellationToken);
         var listed = ListedDirectories().ToList();
         var keptCurrent = listed.Where(directory => local.Contains(directory) || IsPinnedFolder(directory)).ToList();
         var onlineOnly = listed.Except(keptCurrent, StringComparer.Ordinal).ToList();
+        if (hints?.TakeChangedFolders() is { Length: > 0 } folders)
+        {
+            var priority = folders.ToHashSet(StringComparer.Ordinal);
+            keptCurrent = keptCurrent.OrderByDescending(priority.Contains).ToList();
+            onlineOnly = onlineOnly.OrderByDescending(priority.Contains).ToList();
+        }
         _keptCurrent = new(keptCurrent, onlineOnly);
         _keptVersions.DropUnless(path => _store.GetByRemotePath(path) is { } row && IsKept(row.LocalPath));
         foreach (var path in _keptFailures.Keys.Concat(_editsAside.Keys).Where(path => !IsKept(path)))
@@ -2430,6 +2439,33 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         relative.Length == 0
             ? _syncRootPath
             : Path.Combine(_syncRootPath, relative.TrimEnd('/').Replace('/', Path.DirectorySeparatorChar));
+
+    // Only update existing, clean files. Creates, removals and conflicts always
+    // go through the regular listing. Serialize with listing and hydration.
+    private async Task RefreshHintsAsync(string[] files, CancellationToken ct)
+    {
+        if (files.Length == 0) return;
+        using var listing = await HoldAsync(_listingGate, ct).ConfigureAwait(false);
+        using var applying = await HoldAsync(_applyGate, ct).ConfigureAwait(false);
+        foreach (var path in files)
+        {
+            ct.ThrowIfCancellationRequested();
+            var at = DateTimeOffset.UtcNow;
+            if (_policy?.Excluded(path) == true || _store.GetByRemotePath(path) is not { IsDirectory: false } row ||
+                !LocalChanges.Same(row.LocalPath, LocalPathOf(path)) || IsLocalChangePending(row.LocalPath) ||
+                IsOwnChangeInFlight(row.LocalPath, path, at) || !File.Exists(row.LocalPath) ||
+                HasUnsyncedLocalChanges(row.LocalPath)) continue;
+            try
+            {
+                var item = await Rc.StatAsync(_remote, path, Listing(), ct).ConfigureAwait(false);
+                if (item is { IsDirectory: false, Hash: not null } && DiffersFromServer(row, item) &&
+                    !IsLocalChangePending(row.LocalPath) && !IsOwnChangeInFlight(row.LocalPath, path, at) &&
+                    !HasUnsyncedLocalChanges(row.LocalPath))
+                    await ApplyServerVersionAsync(row.LocalPath, path, item.Size, item.ModifiedTime, item.Hash).ConfigureAwait(false);
+            }
+            catch (IOException) { /* Busy or gone. Reconcile in the normal pass below. */ }
+        }
+    }
 
     private async Task<FolderCheck> RefreshInTurnAsync(string directory, CancellationToken cancellationToken)
     {

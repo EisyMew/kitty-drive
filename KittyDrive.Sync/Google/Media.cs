@@ -1,3 +1,4 @@
+using OpenCfDrive.Core.Configuration;
 using System.Net;
 using System.Security.Cryptography;
 using System.Net.Http.Headers;
@@ -108,6 +109,9 @@ public sealed partial class GoogleDrive
         if (now?.Id != original?.Id || now?.Version != original?.Version) throw new DriveException("Changed");
     }
 
+    private sealed record UploadTarget(string Slot, string Parent, string? Id, string? Revision);
+    private sealed record UploadTicket(UploadTarget Target, string Binding, string Url);
+
     protected override async Task UploadAsync(string path, FileStream file, LocalFileVersion version,
         Action<long> progress, CancellationToken ct)
     {
@@ -125,6 +129,36 @@ public sealed partial class GoogleDrive
         var url = DriveTransport.Upload + (current == null ? "" : "/" + current.Id) + "?" + Query + "&uploadType=";
         using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         long hashed = 0;
+        var slot = "KittyUpload:" + Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(RemoteKey + path)));
+        string? checksum = null;
+        var target = new UploadTarget(slot, parent.Id, current?.Id, current?.Version);
+        var saved = index?.GetConfig(slot);
+        UploadTicket? ticket = null;
+        if (!string.IsNullOrEmpty(saved))
+        {
+            if (UserSecret.Unprotect(saved) is not { } data ||
+                (ticket = JsonSerializer.Deserialize<UploadTicket>(data)) == null)
+                throw new DriveException("Changed");
+            if (ticket.Target != target)
+            {
+                // The last PUT may have committed immediately before a crash.
+                // Never retry the write against a replacement or a newer edit.
+                if (ticket.Target.Slot != slot || ticket.Target.Parent != parent.Id ||
+                    current?.Sha256 == null || current.Size != version.Length ||
+                    ticket.Target.Id != null && ticket.Target.Id != current.Id)
+                    throw new DriveException("Changed");
+                var sum = Convert.ToHexString(await HashStreamAsync(file, ct).ConfigureAwait(false));
+                if (!sum.Equals(current.Sha256, StringComparison.OrdinalIgnoreCase) ||
+                    ticket.Binding != JsonSerializer.Serialize(new { version, checksum = sum }))
+                    throw new DriveException("Changed");
+                await VerifyBeforeCommitAsync(path, current, ct).ConfigureAwait(false);
+                index!.RememberObjects([(path, current.Id)]);
+                index.RemoveConfig(slot);
+                observed[path] = new(current.Id, current.Version);
+                progress(version.Length);
+                return;
+            }
+        }
         if (version.Length == 0)
         {
             using var empty = await api.SendAsync(() =>
@@ -138,19 +172,44 @@ public sealed partial class GoogleDrive
             return;
         }
 
-        using var init = await api.SendAsync(() =>
+        // A session URL is a credential. Bind it to both endpoints and the
+        // actual bytes (timestamps and sizes can be restored by a tag editor).
+        string? binding = null;
+        Uri? location = null;
+        if (index != null && version.Length > ChunkSize)
         {
-            var r = new HttpRequestMessage(method, url + "resumable") { Content = JsonContent.Create(meta) };
-            r.Headers.Add("X-Upload-Content-Type", "application/octet-stream");
-            r.Headers.Add("X-Upload-Content-Length", version.Length.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            return r;
-        }, ct).ConfigureAwait(false);
-        var location = init.Headers.Location;
-        if (!DriveTransport.IsUpload(location)) throw new DriveException("Endpoint");
+            checksum = Convert.ToHexString(await HashStreamAsync(file, ct).ConfigureAwait(false));
+            hashed = version.Length;
+            binding = JsonSerializer.Serialize(new { version, checksum });
+            if (ticket?.Binding == binding)
+            {
+                if (!Uri.TryCreate(ticket.Url, UriKind.Absolute, out location) || !DriveTransport.IsUpload(location))
+                    throw new DriveException("Endpoint");
+            }
+        }
 
+        async Task<Uri> BeginAsync()
+        {
+            using var init = await api.SendAsync(() =>
+            {
+                var r = new HttpRequestMessage(method, url + "resumable") { Content = JsonContent.Create(meta) };
+                r.Headers.Add("X-Upload-Content-Type", "application/octet-stream");
+                r.Headers.Add("X-Upload-Content-Length", version.Length.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                return r;
+            }, ct).ConfigureAwait(false);
+            var endpoint = init.Headers.Location;
+            if (!DriveTransport.IsUpload(endpoint)) throw new DriveException("Endpoint");
+            if (binding != null)
+                index!.SetConfig(slot, UserSecret.Protect(JsonSerializer.Serialize(new UploadTicket(target, binding, endpoint!.AbsoluteUri))));
+            return endpoint!;
+        }
+
+        bool restored = location != null;
+        location ??= await BeginAsync();
         byte[] chunk = new byte[Math.Min(version.Length, ChunkSize)];
         long offset = 0;
-        bool probe = false;
+        bool probe = restored;
+        long sentThrough = 0;
         int failures = 0;
         while (offset < version.Length)
         {
@@ -158,6 +217,7 @@ public sealed partial class GoogleDrive
             int count = probe ? 0 : (int)Math.Min(chunk.Length, version.Length - offset);
             if (!probe)
             {
+                sentThrough = Math.Max(sentThrough, offset + count);
                 file.Position = offset;
                 await file.ReadExactlyAsync(chunk.AsMemory(0, count), ct).ConfigureAwait(false);
                 // A partial acknowledgement may rewind the next chunk. Hash
@@ -173,6 +233,8 @@ public sealed partial class GoogleDrive
                 {
                     if (LocalFileVersion.Of(file.SafeFileHandle) != version) throw new DriveException("FileBusy");
                     await VerifyBeforeCommitAsync(path, current, ct).ConfigureAwait(false);
+                    if (!paths.TryGetValue(Parent(path), out var latest) || latest.Id != parent.Id)
+                        throw new DriveException("MovedElsewhere");
                 }
             }
             HttpResponseMessage reply;
@@ -185,6 +247,13 @@ public sealed partial class GoogleDrive
                     body.Headers.ContentRange = probe ? new(version.Length) : new(offset, offset + count - 1, version.Length);
                     return new HttpRequestMessage(HttpMethod.Put, location) { Content = body };
                 }, ct, resume: true).ConfigureAwait(false);
+            }
+            catch (DriveException ex) when (restored && probe && ex.Code is "RemoteMissing" or "Expired")
+            {
+                await VerifyBeforeCommitAsync(path, current, ct).ConfigureAwait(false);
+                location = await BeginAsync().ConfigureAwait(false);
+                restored = probe = false;
+                continue;
             }
             catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or DriveException { Code: "RateLimit" }
                                         && !ct.IsCancellationRequested && failures < 4)
@@ -209,7 +278,9 @@ public sealed partial class GoogleDrive
                         throw new DriveException("Range");
                     next = last + 1;
                 }
-                if (next > hashed) throw new DriveException("Range");
+                if (restored) sentThrough = next;
+                restored = false;
+                if (next > hashed || next > sentThrough) throw new DriveException("Range");
                 if (!probe && (next > offset + count || next <= offset && ++failures > 3)) throw new DriveException("Range");
                 if (next > offset) failures = 0;
                 offset = next;
@@ -225,9 +296,10 @@ public sealed partial class GoogleDrive
             if (sent.Name != Path.GetFileName(path) || sent.ParentId != parent.Id || sent.Size != version.Length ||
                 current != null && current.Id != sent.Id) throw new DriveException("Changed");
             if (hashed != version.Length || sent.Sha256 != null &&
-                !string.Equals(sent.Sha256, Convert.ToHexString(digest.GetHashAndReset()), StringComparison.OrdinalIgnoreCase))
+                !string.Equals(sent.Sha256, checksum ?? Convert.ToHexString(digest.GetHashAndReset()), StringComparison.OrdinalIgnoreCase))
                 throw new DriveException("Changed");
             index?.RememberObjects([(path, sent.Id)]);
+            if (index != null && (checksum != null || ticket != null)) index.RemoveConfig(slot);
             Remember(path, sent);
             observed[path] = new(sent.Id, sent.Version);
             progress(sent.Size);

@@ -611,6 +611,50 @@ public sealed class KittyGoogleTests : IDisposable
     }
 
     [Fact]
+    public async Task TwoDevicesRenamingAfterLostResponseKeepOneObject()
+    {
+        using var first = Drive();
+        using var second = Drive();
+        var db = Path.Combine(temp, "device-b.db");
+        var store = new OpenCfDrive.Core.Storage.SqliteMetadataStore(db);
+        store.Initialize();
+        second.Bind(store);
+        try
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                var original = $"歌曲 {i}.mp3";
+                var winner = $"音乐 # {i}.mp3";
+                var lost = $"copy {i}.mp3";
+                var id = $"song{i}";
+                entries.Clear();
+                entries[original] = FileRow(id, original);
+                handler = req =>
+                {
+                    if (req.Method == HttpMethod.Patch)
+                    {
+                        Assert.Equal("/drive/v3/files/" + id, req.RequestUri!.AbsolutePath);
+                        Assert.True(entries.TryRemove(original, out _));
+                        entries[winner] = FileRow(id, winner, version: "3");
+                        throw new HttpRequestException("proxy changed after commit");
+                    }
+                    if (req.RequestUri!.AbsolutePath.EndsWith("/" + id))
+                        return Task.FromResult(Json(entries[winner]));
+                    return Task.FromResult(Json(new { files = entries.Values }));
+                };
+                await first.ListDirectoryAsync("", "", new());
+                await second.ListDirectoryAsync("", "", new());
+                await first.MoveFileAsync("", original, winner);
+                var error = await Assert.ThrowsAsync<DriveException>(() => second.MoveFileAsync("", original, lost));
+                Assert.Equal("MovedElsewhere", error.Code);
+                Assert.Equal(winner, Assert.Single(entries).Key);
+                Assert.Equal(i + 1, writes);
+            }
+        }
+        finally { OpenCfDrive.Core.Storage.SqliteMetadataStore.Delete(db); }
+    }
+
+    [Fact]
     public async Task RenameRejectsReplacedSourceAfterListing()
     {
         using var drive = Drive();
@@ -834,6 +878,119 @@ public sealed class KittyGoogleTests : IDisposable
             : Json(FileRow("song", "song.mp3", 5)));
         var error = await Assert.ThrowsAsync<DriveException>(() => drive.UploadFileAsync("", "", path));
         Assert.Equal("Changed", error.Code);
+    }
+
+    [Theory]
+    [InlineData("CON")]
+    [InlineData("LPT².dat")]
+    [InlineData("..")]
+    [InlineData("尾部 ")]
+    [InlineData("尾部.")]
+    [InlineData("bad:ads")]
+    [InlineData("x/y")]
+    [InlineData("a\\b")]
+    [InlineData("a\u0001b")]
+    [InlineData("a?b*")]
+    public async Task InvalidRemoteDirectoryStopsListingBeforeWrites(string name)
+    {
+        using var drive = Drive();
+        handler = _ => Task.FromResult(Json(new { files = new[] { FileRow("bad", name, folder: true) } }));
+        await Assert.ThrowsAsync<DriveException>(() => drive.ListDirectoryAsync("", "", new()));
+        Assert.Equal(0, writes);
+    }
+
+    [Theory]
+    [InlineData("resume")]
+    [InlineData("expired")]
+    [InlineData("local-edit")]
+    [InlineData("other-device")]
+    [InlineData("during-transfer")]
+    [InlineData("lost-final-ack")]
+    public async Task ReopenAfterProxyInterruption(string scenario)
+    {
+        var db = Path.Combine(temp, "ticket.db");
+        var store = new OpenCfDrive.Core.Storage.SqliteMetadataStore(db);
+        store.Initialize();
+        var bytes = new byte[GoogleDrive.ChunkSize + 555];
+        new Random(331).NextBytes(bytes);
+        const string name = "现场 01.bin";
+        string file = Path.Combine(temp, name);
+        await File.WriteAllBytesAsync(file, bytes);
+        int sessions = 0, probes = 0, tails = 0;
+        bool restarted = false;
+        using var stop = new CancellationTokenSource();
+        handler = async req =>
+        {
+            if (req.Method == HttpMethod.Post)
+                return new(HttpStatusCode.OK) { Headers = { Location = new Uri(DriveTransport.Upload + "?upload_id=private" + ++sessions) } };
+            var body = await req.Content!.ReadAsByteArrayAsync();
+            var range = req.Content.Headers.ContentRange!;
+            if (range.From == null)
+            {
+                Assert.Empty(body);
+                Assert.True(restarted);
+                probes++;
+                if (scenario == "expired") return new(HttpStatusCode.NotFound);
+                if (scenario == "during-transfer") entries[name] = FileRow("other", name);
+            }
+            else if (range.From == 0)
+            {
+                Assert.True(bytes.AsSpan(0, GoogleDrive.ChunkSize).SequenceEqual(body));
+                if (!restarted) stop.Cancel();
+                else Assert.Equal(2, sessions);
+            }
+            else
+            {
+                tails++;
+                Assert.Equal(GoogleDrive.ChunkSize, range.From);
+                Assert.True(bytes.AsSpan(GoogleDrive.ChunkSize).SequenceEqual(body));
+                return Json(FileRow("new", name, bytes.Length, digest: Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))));
+            }
+            var ack = new HttpResponseMessage((HttpStatusCode)308);
+            ack.Headers.TryAddWithoutValidation("Range", $"bytes=0-{GoogleDrive.ChunkSize - 1}");
+            return ack;
+        };
+        try
+        {
+            using (var first = Drive())
+            {
+                first.Bind(store);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.UploadFileAsync("", "", file, stop.Token));
+            }
+            restarted = true;
+            using var second = Drive();
+            second.Bind(new OpenCfDrive.Core.Storage.SqliteMetadataStore(db));
+            if (scenario == "local-edit")
+            {
+                var time = File.GetLastWriteTimeUtc(file);
+                bytes[12] ^= 1;
+                await File.WriteAllBytesAsync(file, bytes);
+                File.SetLastWriteTimeUtc(file, time);
+            }
+            if (scenario == "lost-final-ack")
+            {
+                entries[name] = FileRow("committed", name, bytes.Length,
+                    digest: Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)));
+                await second.UploadFileAsync("", "", file);
+                Assert.Equal("committed", store.ObjectAt(name));
+                Assert.Equal(2, writes);
+                return;
+            }
+            if (scenario == "other-device") entries[name] = FileRow("other", name);
+            if (scenario is "other-device" or "during-transfer")
+            {
+                var ex = await Assert.ThrowsAsync<DriveException>(() => second.UploadFileAsync("", "", file));
+                Assert.Equal("Changed", ex.Code);
+                Assert.Equal(0, tails);
+                Assert.Equal(1, sessions);
+                return;
+            }
+            await second.UploadFileAsync("", "", file);
+            Assert.Equal(scenario == "local-edit" ? 0 : 1, probes);
+            Assert.Equal(scenario == "resume" ? 1 : 2, sessions);
+            Assert.Equal(1, tails);
+        }
+        finally { OpenCfDrive.Core.Storage.SqliteMetadataStore.Delete(db); }
     }
 
     [Fact]

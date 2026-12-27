@@ -1,5 +1,12 @@
 namespace OpenCfDrive.Core.CloudFiles;
 
+// Hints only affect latency. Lost events never suppress normal reconciliation.
+public interface IRemoteHints
+{
+    string[] TakeChangedFiles();
+    string[] TakeChangedFolders() => [];
+}
+
 /// <summary>Opt-in safeguards for a single drive. Legacy clients keep their own policies.</summary>
 public interface ISyncPolicy
 {

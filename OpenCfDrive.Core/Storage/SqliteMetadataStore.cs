@@ -934,6 +934,15 @@ public sealed class SqliteMetadataStore
         return cmd.ExecuteScalar() as string;
     }
 
+    public string? PathForObject(string id)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT Path FROM RemoteObjects WHERE ObjectId=$id LIMIT 1";
+        cmd.Parameters.AddWithValue("$id", id);
+        return cmd.ExecuteScalar() as string;
+    }
+
     public bool KnowsObject(string id)
     {
         using var db = Open();
@@ -941,6 +950,15 @@ public sealed class SqliteMetadataStore
         cmd.CommandText = "SELECT 1 FROM RemoteObjects WHERE ObjectId=$id LIMIT 1";
         cmd.Parameters.AddWithValue("$id", id);
         return cmd.ExecuteScalar() != null;
+    }
+
+    public void RemoveConfig(string key)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "DELETE FROM Config WHERE Key=$key";
+        command.Parameters.AddWithValue("$key", key);
+        command.ExecuteNonQuery();
     }
 
     public void SetConfig(string key, string value)

@@ -41,6 +41,13 @@ public sealed partial class GoogleDrive
             if (!parent.CanAdd || source.ParentId == null) throw new DriveException("Permission");
             options += "&addParents=" + parent.Id + "&removeParents=" + source.ParentId;
         }
+        if (!directory)
+        {
+            await VerifyBeforeCommitAsync(from, source, ct).ConfigureAwait(false);
+            await VerifyBeforeCommitAsync(to, null, ct).ConfigureAwait(false);
+            if (!paths.TryGetValue(Parent(to), out var latest) || latest.Id != parent.Id)
+                throw new DriveException("MovedElsewhere");
+        }
         Node result;
         try
         {

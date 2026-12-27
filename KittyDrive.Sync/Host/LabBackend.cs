@@ -8,8 +8,22 @@ using OpenCfDrive.Core.Services;
 namespace KittyDrive.Sync.Host;
 
 /// <summary>A private local disk acting as the server for an explicitly marked, network-free playground.</summary>
-public sealed class LabBackend : DriveBackend
+public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemoteHints
 {
+    private readonly FileSystemWatcher? changes;
+    private readonly HashSet<string> hints = new(StringComparer.Ordinal);
+    public string[] TakeChangedFiles()
+    {
+        lock (hints)
+        {
+            var paths = hints.ToArray();
+            hints.Clear();
+            return paths;
+        }
+    }
+
+    public override void Dispose() => changes?.Dispose();
+
     private readonly string server;
     private readonly string trash;
     private readonly string staging;
@@ -27,6 +41,22 @@ public sealed class LabBackend : DriveBackend
         {
             Directory.CreateDirectory(path);
             if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) throw new DriveException("BadPath");
+        }
+        try
+        {
+            changes = new FileSystemWatcher(server) { IncludeSubdirectories = true,
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size };
+            changes.Changed += (_, e) =>
+            {
+                if (e.Name is not { } name) return;
+                lock (hints)
+                    if (hints.Count < 64) hints.Add(name.Replace('\\', '/'));
+            };
+            changes.EnableRaisingEvents = true;
+        }
+        catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception)
+        {
+            changes?.Dispose();
         }
         RemoteKey = "lab-" + Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(server)))[..20] + ":";
     }
