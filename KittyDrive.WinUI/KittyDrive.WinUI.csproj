@@ -8,7 +8,7 @@
     <AssemblyName>KittyDrive.WinUI</AssemblyName>
     <Product>Kitty Drive</Product>
     <Description>Kitty Drive for Windows</Description>
-    <Version>0.2.1</Version>
+    <Version>0.2.2</Version>
     <UseWinUI>true</UseWinUI>
     <WindowsPackageType>None</WindowsPackageType>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>

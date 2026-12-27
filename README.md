@@ -2,7 +2,7 @@
 
 Windows 11 x64 的 Google Drive 按需同步客户端。基于 [OpenCfDrive](https://github.com/dkgs2000/OpenCfDrive/tree/7bfb12a960725190b4a903ed2abc67ff77218549) 独立开发，保留上游 Git 历史，沿用 [MIT 许可证](LICENSE)。
 
-**0.2.1 预览版** 已在 Windows 上验证本机体验盘、系统右键菜单和双向同步流程。真实 Google Drive 接口以只读方式验证过，真实账号的上传、移动和删除仍待专项测试。请先用独立测试目录，不要直接连接重要文件。
+**0.2.2 预览版** 已在 Windows 上验证本机体验盘、系统右键菜单和双向同步流程。真实 Google Drive 接口以只读方式验证过，真实账号的上传、移动和删除仍待专项测试。请先用独立测试目录，不要直接连接重要文件。
 
 ## 先体验
 
@@ -22,7 +22,7 @@ Windows 11 x64 的 Google Drive 按需同步客户端。基于 [OpenCfDrive](htt
 | 活动 | 查看上传、下载、速度和最近的传输 |
 | 同步保护 | 查看冲突副本和错误，逐批确认删除。默认每批确认，文件夹始终需要确认 |
 | 连接 | 创建本机体验盘，配置 Google 账号、目录和排除项，查看旧客户端的网盘状态 |
-| 设置 | 跟随系统或切换简体中文和英语、浅色和深色，设置动效、托盘和登录后启动 |
+| 设置 | 跟随系统或切换简体中文和英语、浅色和深色，选择亚克力、云母或云母 Alt，设置动效、托盘和登录后启动 |
 | 文件资源管理器 | 原路径注册同步根，显示侧栏入口、联机和固定状态，支持 Windows 原生释放与离线保留 |
 
 窗口采用 C#、WinUI 3、XAML 和 Mica。页面切换、猫咪、状态标记、同步图标和容量条使用 WinUI Storyboard，遵循 Windows 动画设置。界面不依赖 Electron。系统托盘无响应时应用会重试，可先最小化窗口。便携版在应用内显示配额。[资源管理器状态弹窗](https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-cloudfiles2-storageproviderstatusuisourcefactory)的 COM 实现和包清单已提供，仍需部署包并在资源管理器中目测验收。

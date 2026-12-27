@@ -6,6 +6,8 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Composition.SystemBackdrops;
 using OpenCfDrive.Core.Control;
 using Windows.Graphics;
 using static KittyDrive.WinUI.Words;
@@ -76,6 +78,7 @@ public sealed partial class MainWindow : Window
         var options = model.Settings;
         Navigation.SelectedItem = HomeTab;
         Languages.SelectedIndex = options.Language switch { "zh-Hans" => 1, "en" => 2, _ => 0 };
+        Backdrops.SelectedIndex = options.Backdrop switch { "acrylic" => 0, "mica" => 1, _ => 2 };
         Themes.SelectedIndex = options.Theme switch { "light" => 1, "dark" => 2, _ => 0 };
         Animations.IsOn = options.Motion;
         TrayToggle.IsOn = options.ToTray;
@@ -125,6 +128,15 @@ public sealed partial class MainWindow : Window
             Languages.SelectedIndex = 2;
             Navigation.SelectedItem = SettingsTab;
             valid &= TitleText.Text == "Settings" && (string)HomeTab.Content == "Overview";
+            valid &= SystemBackdrop is MicaBackdrop { Kind: MicaKind.BaseAlt };
+            Backdrops.SelectedIndex = 0;
+            valid &= SystemBackdrop is DesktopAcrylicBackdrop;
+            await using (var saved = new Workspace(model.Home))
+                valid &= saved.Settings.Backdrop == "acrylic";
+            Backdrops.SelectedIndex = 1;
+            valid &= SystemBackdrop is MicaBackdrop { Kind: MicaKind.Base };
+            Backdrops.SelectedIndex = 2;
+            valid &= SystemBackdrop is MicaBackdrop { Kind: MicaKind.BaseAlt };
             valid &= File.Exists(Path.Combine(AppContext.BaseDirectory, "Assets", "Cloud.svg"));
             await Task.Run(async () => await model.DisposeAsync());
             Environment.ExitCode = valid ? 0 : 2;
@@ -271,15 +283,26 @@ public sealed partial class MainWindow : Window
         Change(language);
         Shell.Language = Chinese ? "zh-CN" : "en-US";
         Shell.RequestedTheme = theme switch { "light" => ElementTheme.Light, "dark" => ElementTheme.Dark, _ => ElementTheme.Default };
+        var backdrop = Backdrops.SelectedIndex switch { 0 => "acrylic", 1 => "mica", _ => "mica-alt" };
+        if (backdrop == "acrylic")
+        {
+            if (SystemBackdrop is not DesktopAcrylicBackdrop) SystemBackdrop = new DesktopAcrylicBackdrop();
+        }
+        else
+        {
+            var kind = backdrop == "mica" ? MicaKind.Base : MicaKind.BaseAlt;
+            if (SystemBackdrop is not MicaBackdrop mica || mica.Kind != kind)
+                SystemBackdrop = new MicaBackdrop { Kind = kind };
+        }
         motion.Enabled = Animations.IsOn;
         if (!motion.Runs) motion.Reset();
         if (persist)
         {
-            try { model.SetPreferences(language, theme, Animations.IsOn, TrayToggle.IsOn); }
+            try { model.SetPreferences(language, theme, Animations.IsOn, TrayToggle.IsOn, backdrop); }
             catch (Exception ex) { Report(ex); }
         }
         foreach (var (control, key) in new (DependencyObject, string)[] {
-            (ReloadSpace, "ReloadSpace"), (Languages, "Language"), (Themes, "Theme"), (Animations, "Motion"),
+            (ReloadSpace, "ReloadSpace"), (Languages, "Language"), (Themes, "Theme"), (Backdrops, "Backdrop"), (Animations, "Motion"),
             (StartupToggle, "Startup"), (TrayToggle, "Tray"), (SyncButton, "SyncNow"), (ExcludeBox, "Ignored") })
         {
             AutomationProperties.SetName(control, T(key));

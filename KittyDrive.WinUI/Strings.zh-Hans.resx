@@ -214,4 +214,8 @@
   <data name="OpenProtection" xml:space="preserve"><value>请在“同步保护”中查看待确认的更改和需要处理的文件。</value></data>
   <data name="ReviewingRemoval" xml:space="preserve"><value>正在核对文件夹内容…</value></data>
   <data name="ReviewExpired" xml:space="preserve"><value>待处理的更改已变化，请在“同步保护”中重新核对清单。</value></data>
+  <data name="Backdrop" xml:space="preserve"><value>窗口背景</value></data>
+  <data name="Acrylic" xml:space="preserve"><value>亚克力</value></data>
+  <data name="Mica" xml:space="preserve"><value>云母</value></data>
+  <data name="MicaAlt" xml:space="preserve"><value>云母 Alt</value></data>
 </root>

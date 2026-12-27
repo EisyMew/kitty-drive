@@ -2,7 +2,6 @@
  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
  xmlns:k="using:KittyDrive.WinUI">
- <Window.SystemBackdrop><MicaBackdrop Kind="BaseAlt"/></Window.SystemBackdrop>
  <Grid x:Name="Shell" RowDefinitions="44,*">
   <Grid x:Name="TitleBar" Background="Transparent">
    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="10" Margin="16,0">
@@ -225,6 +224,14 @@
          </Grid>
          <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
          <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="15" MinHeight="66">
+          <FontIcon Style="{StaticResource Lead}" Glyph="&#xE91B;"/>
+          <TextBlock Grid.Column="1" k:Words.Key="Backdrop" VerticalAlignment="Center"/>
+          <ComboBox Grid.Column="2" x:Name="Backdrops" MinWidth="174" VerticalAlignment="Center" SelectionChanged="PreferenceChanged">
+           <ComboBoxItem k:Words.Key="Acrylic"/><ComboBoxItem k:Words.Key="Mica"/><ComboBoxItem k:Words.Key="MicaAlt"/>
+          </ComboBox>
+         </Grid>
+         <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+         <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="15" MinHeight="66">
           <FontIcon Style="{StaticResource Lead}" Glyph="&#xE790;"/>
           <TextBlock Grid.Column="1" k:Words.Key="Theme" VerticalAlignment="Center"/>
           <ComboBox Grid.Column="2" x:Name="Themes" MinWidth="174" VerticalAlignment="Center" SelectionChanged="PreferenceChanged">
@@ -266,7 +273,7 @@
         <Grid ColumnDefinitions="Auto,*" ColumnSpacing="15">
          <Image Source="ms-appx:///Assets/Kitty.png" Width="44" Height="44"/>
          <StackPanel Grid.Column="1" Spacing="5">
-          <TextBlock Text="Kitty Drive  ·  0.2.1" FontWeight="SemiBold"/>
+          <TextBlock Text="Kitty Drive  ·  0.2.2" FontWeight="SemiBold"/>
           <TextBlock k:Words.Key="Credits" Style="{StaticResource Muted}"/>
          </StackPanel>
         </Grid>
