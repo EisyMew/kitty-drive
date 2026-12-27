@@ -70,7 +70,7 @@ public sealed partial class MainWindow
                 if (selected == null || ct.IsCancellationRequested) return;
                 try { review = await Task.Run(() => model.PreviewFolderAsync(selected.Path, ct, kind), ct); }
                 catch (FolderOverlapException ex) { conflict = T(ex.Code, ex.Existing); }
-                catch (KittyDrive.Sync.DriveException ex) when (ex.Code is "BadRoot" or "ForeignRoot" or "NeedNtfs" or "EmptyDriveRequired")
+                catch (KittyDrive.Sync.DriveException ex) when (ex.Code is "BadRoot" or "ForeignRoot" or "ProviderMarker" or "RootCheckFailed" or "NeedNtfs" or "EmptyDriveRequired")
                 { conflict = T(ex.Code); }
             }, cancelable: true);
             if (closing) return;

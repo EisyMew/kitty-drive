@@ -102,9 +102,10 @@ public static class Intake
         {
             if (!string.IsNullOrEmpty(protectedPath) && Under(protectedPath, root)) throw new DriveException("BadRoot");
         }
+        OtherProviders.Check(root, false);
         for (var d = new DirectoryInfo(root); d != null; d = d.Parent)
         {
-            if (d.LinkTarget != null || d.Exists && (d.Attributes & FileAttributes.ReparsePoint) != 0)
+            if (d.LinkTarget != null || d.Exists && (d.Attributes & (FileAttributes.ReparsePoint | OtherProviders.Recall)) != 0)
                 throw new DriveException("BadRoot");
             if (d.Exists && SyncRootRegistrar.IsSyncRoot(d.FullName)) throw new DriveException("ForeignRoot");
         }
@@ -153,7 +154,7 @@ public static class Intake
             string folder = Path.Combine(root, current.Relative);
             bool exists = Directory.Exists(folder);
             if (!exists && current.Relative.Length > 0) throw new DriveException("FileBusy");
-            if (exists && (File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0)
+            if (exists && (File.GetAttributes(folder) & (FileAttributes.ReparsePoint | OtherProviders.Recall)) != 0)
                 throw new DriveException("BadRoot");
             IEnumerable<FileSystemInfo> local = exists ? new DirectoryInfo(folder).EnumerateFileSystemInfos() : [];
             if (exists && Directory.EnumerateFileSystemEntries(folder, "*.cryptomator").Any())
@@ -181,7 +182,7 @@ public static class Intake
                     using var handle = LocalFileVersion.OpenForIntake(Path.Combine(root, relative.Replace('/', '\\')),
                         peer?.Hash != null, out var version);
                     var ver = version ?? throw new DriveException("FileBusy");
-                    if (!LocalFileVersion.ReadBasic(handle, out var basic)) throw new DriveException("FileBusy");
+                    if (!LocalFileVersion.ReadBasic(handle, out var basic) || ((FileAttributes)basic.Attributes & OtherProviders.Recall) != 0) throw new DriveException("FileBusy");
                     var decision = peer == null ? IntakeKind.Upload : IntakeKind.Conflict;
                     if (peer != null && peer.Size == ver.Length && peer.Hash != null)
                     {
@@ -223,7 +224,7 @@ public static class Intake
                     continue;
                 }
                 var attributes = entry.Attributes;
-                if (!seen.Add(name) || (attributes & (FileAttributes.ReparsePoint | FileAttributes.Offline | FileAttributes.Encrypted)) != 0 ||
+                if (!seen.Add(name) || (attributes & (FileAttributes.ReparsePoint | OtherProviders.Recall | FileAttributes.Encrypted)) != 0 ||
                     Encoding.UTF8.GetByteCount(relative) >= 4096)
                 {
                     rows.Add(new(relative, IntakeKind.Blocked, 0));
@@ -269,7 +270,7 @@ public static class Intake
                     if (sizes.Contains(row.Size) || compareSound)
                     {
                         var path = Path.Combine(root, row.Relative);
-                        if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Offline)) != 0)
+                        if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | OtherProviders.Recall)) != 0)
                             throw new DriveException("FileBusy");
                         await using var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
                         if (sizes.Contains(row.Size))
@@ -354,7 +355,18 @@ public static class Intake
             var identity = CloudPlaceholderService.BuildFileIdentity(key);
             PlaceholderState? state;
             if (!dir && row.Local is { } expected && row.LocalChangeTime is { } changed)
-                state = cf.AdoptFile(path, identity, expected, changed);
+            {
+                // Synchronous CFAPI attach callback. Retry sharing/lock errors
+                // only before conversion, reopening and validating each time.
+                for (int attempt = 0; ; attempt++)
+                {
+                    state = cf.AdoptFile(path, identity, expected, changed, out int error);
+                    if (state != null) break;
+                    if (attempt >= 3 || (uint)error is not (32 or 33 or 0x80070020 or 0x80070021))
+                        throw new DriveException("FileBusy", new IOException($"Adoption failed: 0x{error:X8}"));
+                    if (ct.WaitHandle.WaitOne(30 << attempt)) ct.ThrowIfCancellationRequested();
+                }
+            }
             else
             {
                 if (!dir || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0 ||

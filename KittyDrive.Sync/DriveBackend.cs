@@ -85,6 +85,7 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
             return file.IsAsync ? await SHA256.HashDataAsync(file, ct).ConfigureAwait(false) : SHA256.HashData(file);
         BackgroundIo.LowerPriority(file);
         int sinceYield = 0;
+        long started = Environment.TickCount64;
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(256 * 1024);
         try
@@ -98,10 +99,11 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
                 if (n == 0) return hash.GetHashAndReset();
                 hash.AppendData(buffer, 0, n);
                 sinceYield += n;
-                if (sinceYield >= 2 * 1024 * 1024)
+                if (sinceYield >= 8 * 1024 * 1024 && file.Position < file.Length)
                 {
                     sinceYield = 0;
-                    await BackgroundIo.YieldAsync(ct).ConfigureAwait(false);
+                    await BackgroundIo.YieldAsync(started, ct).ConfigureAwait(false);
+                    started = Environment.TickCount64;
                 }
             }
         }

@@ -24,15 +24,36 @@ public sealed class DriveSession : IAsyncDisposable
     private readonly ChangeMonitor monitor;
     private Task? changeReader;
     private bool disposed;
+    private volatile string? protectionError;
+    private readonly Lazy<Task> shutdown;
     public SessionOptions Options { get; }
     public IKittyBackend Backend { get; }
     public CloudSyncEngine Engine { get; }
     public DrivePolicy Policy { get; }
     public string[] RecentErrors => errors.ToArray();
     public DateTimeOffset? LastCheck => monitor.State.LastSuccess;
-    public string? CheckError => monitor.State.Error;
+    public string? CheckError => protectionError ?? monitor.State.Error;
     public bool HasSyncErrors => monitor.HasSyncErrors;
-    public Task CheckNowAsync(CancellationToken ct) => monitor.CheckAsync(true, ct);
+    public Task CheckNowAsync(CancellationToken ct) => CheckProtectedAsync(true, ct);
+
+    private async Task CheckProtectedAsync(bool manual, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (protectionError != null) return;
+        try
+        {
+            OtherProviders.Check(Options.Folder, true);
+            if (!DrivePolicy.Registered(Options.Folder) || !SyncRootRegistrar.IsSyncRoot(Options.Folder))
+                throw new DriveException("ForeignRoot");
+        }
+        catch (DriveException ex)
+        {
+            protectionError = ex.Code;
+            await shutdown.Value.ConfigureAwait(false);
+            return;
+        }
+        await monitor.CheckAsync(manual, ct).ConfigureAwait(false);
+    }
     public int Tracked => Engine.TrackedCount();
 
     private DriveSession(SessionOptions options, IKittyBackend backend, FileStream lease, DrivePolicy policy, Action<string>? log)
@@ -43,6 +64,7 @@ public sealed class DriveSession : IAsyncDisposable
         singleton = lease;
         Engine = new CloudSyncEngine(options.Folder, backend.RemoteKey, null, options.StateFile, log, driveName: options.Label,
             windows: new ExplorerWindows(log), reads: new FolderReads(log), backend: backend, policy: policy);
+        shutdown = new(() => Engine.DisposeAsync().AsTask());
         var journal = new SqliteMetadataStore(options.StateFile);
         if (backend is Google.GoogleDrive drive) drive.Bind(journal);
         monitor = new ChangeMonitor(backend, async () =>
@@ -70,6 +92,7 @@ public sealed class DriveSession : IAsyncDisposable
             throw new DriveException("BadRoot");
         var existing = DrivePolicy.Registered(root);
         if (existing != (approved == null)) throw new DriveException("ReviewAgain");
+        if (existing) OtherProviders.Check(root, true);
         if (existing && (!Directory.Exists(root) || !SyncRootRegistrar.IsSyncRoot(root)))
             throw new DriveException("ForeignRoot");
 
@@ -109,7 +132,7 @@ public sealed class DriveSession : IAsyncDisposable
             if (!initialized.Connected || !initialized.Registered) throw new DriveException("RegistrationFailed");
             running.Engine.StartWatcher();
             running.Engine.StartBackgroundSync();
-            running.changeReader = running.WatchChangesAsync();
+            running.changeReader = Task.Run(running.WatchChangesAsync);
             return running;
         }
         catch
@@ -133,7 +156,8 @@ public sealed class DriveSession : IAsyncDisposable
         {
             do
             {
-                await monitor.CheckAsync(false, stop.Token).ConfigureAwait(false);
+                await CheckProtectedAsync(false, stop.Token).ConfigureAwait(false);
+                if (protectionError != null) return;
             } while (await timer.WaitForNextTickAsync(stop.Token).ConfigureAwait(false));
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
@@ -149,7 +173,7 @@ public sealed class DriveSession : IAsyncDisposable
             if (changeReader != null)
                 try { await changeReader.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
                 catch (Exception) { /* A failed poll must not leave a Cloud Files connection behind. */ }
-            await Engine.DisposeAsync().ConfigureAwait(false);
+            await shutdown.Value.ConfigureAwait(false);
         }
         finally
         {

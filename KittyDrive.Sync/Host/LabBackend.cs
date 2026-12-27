@@ -221,6 +221,10 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
         while (resultOffset < entries.Length)
         {
             int n = Math.Min(chunk.Length, entries.Length - resultOffset);
+            // Once listing has warmed the cache, a wide directory still
+            // needs handle validation. Give foreground I/O a turn per batch.
+            if (resultOffset != 0 && BackgroundIo.Busy())
+                await Task.Delay(BackgroundIo.ProtectWrites ? 25 : 5, ct).ConfigureAwait(false);
             await BackgroundIo.ForBatchAsync(n, Load, ct).ConfigureAwait(false);
             for (int i = 0; i < n; i++)
                 if (chunk[i] is { } item) result.Add(item);

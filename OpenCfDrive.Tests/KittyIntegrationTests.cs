@@ -36,6 +36,46 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
             Directory.Delete(home, true);
     }
 
+    [Fact]
+    public void ProviderBoundariesAndReadBudgets()
+    {
+        var other = Path.Combine(home, "OneDrive");
+        Assert.True(OtherProviders.Overlaps(other, other.ToUpperInvariant()));
+        Assert.True(OtherProviders.Overlaps(Path.Combine(other, "Music"), other));
+        Assert.True(OtherProviders.Overlaps(home, other));
+        Assert.False(OtherProviders.Overlaps(other + "2", other));
+        Assert.True(policy.Excluded("abc/.Dropbox.Cache/a"));
+        Assert.True(policy.Excluded(".stfolder/marker"));
+        Assert.False(policy.Excluded("OneDrive Music/album.flac"));
+        Assert.Equal(0, BackgroundIo.ReadDelay(35));
+        Assert.Equal(3, BackgroundIo.ReadDelay(5));
+        Assert.Equal(8, BackgroundIo.ReadDelay(0));
+        Assert.Equal(68, BackgroundIo.ReadDelay(12, true));
+        Assert.Equal(0, BackgroundIo.ReadDelay(140, true));
+    }
+
+    [Fact]
+    public async Task DoesNotAdoptParentOrChildOfAnotherRoot()
+    {
+        await StartAsync();
+        Assert.Equal("ForeignRoot", Assert.Throws<DriveException>(() => Intake.RootPath(home)).Code);
+        Assert.Equal("ForeignRoot", Assert.Throws<DriveException>(() => Intake.RootPath(Path.Combine(Root, "Music"))).Code);
+        Assert.True(DrivePolicy.Registered(Root));
+    }
+
+    [Fact]
+    public async Task MarkerStopsOnlyTheAffectedSessionWithoutDeletingFiles()
+    {
+        await StartAsync();
+        var marker = Directory.CreateDirectory(Path.Combine(Root, ".dropbox.cache"));
+        await session!.CheckNowAsync(default);
+        Assert.Equal("ProviderMarker", session.CheckError);
+        Assert.True(DrivePolicy.Registered(Root));
+        Assert.True(marker.Exists);
+        Assert.False(Directory.Exists(Path.Combine(Cloud, marker.Name)));
+        Assert.Equal("ProviderMarker", Assert.Throws<DriveException>(() => OtherProviders.Check(Root, true)).Code);
+    }
+
     private async Task StartAsync(bool reopen = false)
     {
         var backend = new LabBackend(Lab, policy);
@@ -254,7 +294,8 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
         {
             // No version or timestamp changed yet. A write through this
             // existing handle may leave the converted file marked in sync.
-            Assert.Null(cf.AdoptFile(path, identity, match.Local!.Value, match.LocalChangeTime!.Value));
+            Assert.Null(cf.AdoptFile(path, identity, match.Local!.Value, match.LocalChangeTime!.Value, out var error));
+            Assert.Equal(32, error);
             writer.Write("modified"u8);
         }
         Assert.False(cf.QueryState(path).IsPlaceholder);
@@ -263,6 +304,45 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
         DrivePolicy.Unregister(Root);
         using var reviewed = await Intake.InspectAsync(Root, backend, policy);
         Assert.Equal(1, reviewed.Count(IntakeKind.Conflict));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TransientLockCannotBypassAdoptionChecks(bool replace)
+    {
+        const string name = "held.txt";
+        var path = Path.Combine(Root, name);
+        File.WriteAllText(path, "original");
+        File.WriteAllText(Path.Combine(Cloud, name), "original");
+        using var backend = new LabBackend(Lab, policy);
+        using var plan = await Intake.InspectAsync(Root, backend, policy);
+        var item = Assert.Single(plan.Items);
+        Directory.CreateDirectory(Path.GetDirectoryName(Options.StateFile)!);
+        var store = SqliteMetadataStore.Open(Options.StateFile, false, backend.RemoteKey);
+        policy.Register(Root, Guid.NewGuid(), Guid.NewGuid(), Options.Label);
+        using var held = File.Open(path, FileMode.Open, replace ? FileAccess.Write : FileAccess.Read, FileShare.None);
+        var cf = new CloudPlaceholderService();
+        Assert.Null(cf.AdoptFile(path, CloudPlaceholderService.BuildFileIdentity(name), item.Local!.Value,
+            item.LocalChangeTime!.Value, out var error));
+        Assert.Equal(32, error);
+        var release = new Thread(() =>
+        {
+            Thread.Sleep(50);
+            if (replace) held.Write("modified"u8);
+            held.Dispose();
+        });
+        release.Start();
+        try
+        {
+            if (replace)
+                Assert.Equal("FileBusy", Assert.Throws<DriveException>(() => Intake.Attach(plan, store)).Code);
+            else Intake.Attach(plan, store);
+        }
+        finally { release.Join(); }
+        Assert.Equal(!replace, cf.QueryState(path).IsPlaceholder);
+        Assert.Equal(replace ? "modified" : "original", File.ReadAllText(path));
+        Assert.Equal("original", File.ReadAllText(Path.Combine(Cloud, name)));
     }
 
     [Fact]

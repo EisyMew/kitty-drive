@@ -707,25 +707,38 @@ public sealed class CloudPlaceholderService
     // following a substituted reparse point or actually reading the data.
     // Normal post-upload conversion still uses WithMetadataHandle.
     internal PlaceholderState? AdoptFile(string path, byte[] identity, LocalFileVersion expected, long changed)
+        => AdoptFile(path, identity, expected, changed, out _);
+
+    internal PlaceholderState? AdoptFile(string path, byte[] identity, LocalFileVersion expected, long changed, out int error)
     {
+        error = 0;
         if (!CloudFilesCapability.Current.IsSupported || expected.FileId == 0) return null;
         const uint FILE_READ_DATA = 0x0001;
         var handle = CreateFileW(path, WRITE_DAC | FILE_READ_ATTRIBUTES | FILE_READ_DATA,
             FILE_SHARE_READ, IntPtr.Zero, OPEN_EXISTING,
             FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
-        if (handle == INVALID_HANDLE_VALUE) return null;
+        if (handle == INVALID_HANDLE_VALUE)
+        {
+            error = Marshal.GetLastWin32Error();
+            return null;
+        }
         using (var file = new Microsoft.Win32.SafeHandles.SafeFileHandle(handle, ownsHandle: true))
         {
             if (!LocalFileVersion.ReadBasic(file, out var before) ||
                 (before.Attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY |
-                    (uint)(FileAttributes.Encrypted | FileAttributes.Offline))) != 0 ||
+                    (uint)(FileAttributes.Encrypted | FileAttributes.Offline) | 0x40000u | 0x400000u)) != 0 ||
                 before.Changed != changed || LocalFileVersion.Of(file) != expected) return null;
 
             var pin = GCHandle.Alloc(identity, GCHandleType.Pinned);
             try
             {
-                if (!CfApi.Succeeded(CfApi.CfConvertToPlaceholder(handle, pin.AddrOfPinnedObject(), (uint)identity.Length,
-                    CF_CONVERT_FLAGS.CF_CONVERT_FLAG_MARK_IN_SYNC, out _, IntPtr.Zero))) return null;
+                var hr = CfApi.CfConvertToPlaceholder(handle, pin.AddrOfPinnedObject(), (uint)identity.Length,
+                    CF_CONVERT_FLAGS.CF_CONVERT_FLAG_MARK_IN_SYNC, out _, IntPtr.Zero);
+                if (!CfApi.Succeeded(hr))
+                {
+                    error = hr;
+                    return null;
+                }
             }
             finally { pin.Free(); }
             var result = ReadState(handle);

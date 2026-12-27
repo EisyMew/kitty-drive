@@ -71,7 +71,9 @@ public sealed class DrivePolicy : ISyncPolicy
     public static bool IsTemporary(string part) => IsTemporary(part.AsSpan());
     private static bool IsTemporary(ReadOnlySpan<char> part) =>
         part.Equals(".tmp.driveupload", StringComparison.OrdinalIgnoreCase) ||
-        part.Equals(".tmp.drivedownload", StringComparison.OrdinalIgnoreCase);
+        part.Equals(".tmp.drivedownload", StringComparison.OrdinalIgnoreCase) ||
+        part.Equals(".dropbox.cache", StringComparison.OrdinalIgnoreCase) ||
+        part.Equals(".stfolder", StringComparison.OrdinalIgnoreCase);
 
     public bool Excluded(string relative)
     {
@@ -279,6 +281,7 @@ public sealed class DrivePolicy : ISyncPolicy
 
     public SyncRootRegistrar.RegistrationResult Register(string path, Guid rootId, Guid providerId, string? label)
     {
+        OtherProviders.Check(path, Registered(path));
         if (SyncRootRegistrar.IsSyncRoot(path) && !Registered(path))
             throw new InvalidOperationException("Foreign sync root");
         mounted = Path.GetFullPath(path);

@@ -226,7 +226,9 @@ public sealed partial class MainWindow
                     : work.Busy || work.Unsent || work.Looking ? (StorageProviderState.Syncing, "Syncing")
                     : (StorageProviderState.InSync, "Ready");
                 snapshots.Add(main with { RootId = DrivePolicy.ShellId(root), State = state, Label = T(label) });
-                titles.Add(root + "  ·  " + T(label));
+                var reason = extra?.CheckError is "ForeignRoot" or "ProviderMarker" or "RootCheckFailed"
+                    ? T(extra.CheckError) : T(label);
+                titles.Add(root + "  ·  " + reason);
                 pending |= reviewPending || error;
             }
             explorer.Update(snapshots.ToArray());

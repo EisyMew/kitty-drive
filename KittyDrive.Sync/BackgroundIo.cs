@@ -9,8 +9,8 @@ internal static class BackgroundIo
 {
     private static int sampling;
     private static readonly SemaphoreSlim singleWriter = new(1);
-    private static long next, until, nextSmall;
-    private static nint query, throughput, latency;
+    private static long next, until, nextSmall, writesUntil;
+    private static nint query, throughput, latency, writes;
     private static long throttled, waits;
     internal static long Throttled => Interlocked.Read(ref throttled);
     internal static long Delays => Interlocked.Read(ref waits);
@@ -75,9 +75,19 @@ internal static class BackgroundIo
                     retry = 60000;
                     return;
                 }
+                // Optional counter. Keep basic pressure sampling even on systems
+                // where the separate write counter is unavailable.
+                if (PdhAddEnglishCounterW(query, @"\PhysicalDisk(_Total)\Disk Write Bytes/sec", 0, out writes) != 0)
+                    writes = 0;
             }
-            if (PdhCollectQueryData(query) == 0 && Contended(Read(throughput), Read(latency)))
-                Volatile.Write(ref until, Environment.TickCount64 + 750);
+            if (PdhCollectQueryData(query) == 0)
+            {
+                var slow = Read(latency);
+                var protectWrites = slow > 0.015 || (writes != 0 && Read(writes) >= 128 * 1024 * 1024);
+                var expiry = Environment.TickCount64 + 750;
+                if (protectWrites) Volatile.Write(ref writesUntil, expiry);
+                if (protectWrites || Contended(Read(throughput), slow)) Volatile.Write(ref until, expiry);
+            }
         }
         catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
         {
@@ -151,11 +161,25 @@ internal static class BackgroundIo
         }
     }
 
-    internal static async ValueTask YieldAsync(CancellationToken ct)
+    // Charge only the unused portion of an 8 MiB read budget. A slow
+    // disk or a slow hash already yielded that time to other work.
+    internal static bool ProtectWrites => Environment.TickCount64 < Volatile.Read(ref writesUntil);
+
+    internal static int ReadDelay(long elapsedMs, bool protectWrites = false)
+    {
+        // Fast, read-only throughput can be our own hash pass. Do not
+        // penalize it like a competing write or a high-latency device.
+        int budget = protectWrites ? 80 : 8;
+        return (int)Math.Clamp(budget - elapsedMs, 0, budget);
+    }
+
+    internal static async ValueTask YieldAsync(long started, CancellationToken ct)
     {
         if (!Busy()) return;
+        int delay = ReadDelay(Environment.TickCount64 - started, ProtectWrites);
+        if (delay == 0) return;
         Interlocked.Increment(ref waits);
-        await Task.Delay(5, ct).ConfigureAwait(false);
+        await Task.Delay(delay, ct).ConfigureAwait(false);
     }
 
     internal static async ValueTask<IDisposable?> LimitSmallAsync(CancellationToken ct)

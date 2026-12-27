@@ -1,6 +1,5 @@
 using KittyDrive.Sync.Safety;
 using OpenCfDrive.Core.CloudFiles;
-using Windows.Storage.Provider;
 
 namespace KittyDrive.Sync.Host;
 
@@ -78,13 +77,9 @@ public sealed partial class Workspace
         if (Profile is not { Demo: true } p || Session == null) throw new DriveException("ResumeFolders");
         CheckOverlap(root, Companions.Where(f => f != reopening).Select(f => f.Root).Prepend(p.Root));
         if (Intake.Under(Home, root) || Intake.Under(root, Home)) throw new DriveException("BadRoot");
-        foreach (var registered in StorageProviderSyncRootManager.GetCurrentSyncRoots())
-        {
-            if (reopening != null && registered.Id == DrivePolicy.ShellId(root)) continue;
-            if (registered.Path?.Path is { Length: > 0 } path) CheckOverlap(root, [path]);
-        }
         if (!Directory.Exists(root)) throw new DriveException("BadRoot");
         if (reopening == null) Intake.RootPath(root);
+        else OtherProviders.Check(root, true);
     }
 
     public async Task<FolderReview> PreviewFolderAsync(string path, CancellationToken ct, ConnectionKind kind = ConnectionKind.OriginalFolder)
