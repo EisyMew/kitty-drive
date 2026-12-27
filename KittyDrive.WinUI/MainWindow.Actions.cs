@@ -236,7 +236,9 @@ public sealed partial class MainWindow
         if (!await ConfirmAsync(T("LogoutTitle"), account.Address + "\n\n" + T(detail) + "\n\n" + T("LogoutKeys"), T("Logout"))) return;
         await RunAsync("Working", async _ =>
         {
-            await Task.Run(model.SignOutAsync);
+            DriveException? warning = null;
+            try { await Task.Run(model.SignOutAsync); }
+            catch (DriveException ex) when (ex.Code == "LogoutRecoveryError") { warning = ex; }
             quotaRequest++;
             accountRequest++;
             accountSpace = quota = null;
@@ -249,6 +251,7 @@ public sealed partial class MainWindow
             }
             InvalidatePreview();
             Fold(ClientGuide, true);
+            if (warning != null) Report(warning);
             if (model.Session is { } live) await ReadCapacityAsync(live, false);
         });
     }

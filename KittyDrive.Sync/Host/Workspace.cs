@@ -29,13 +29,20 @@ public sealed partial class Workspace : IAsyncDisposable
         await changes.WaitAsync().ConfigureAwait(false);
         try
         {
+            Exception? copyError = null;
             // Keep registrations and the account binding for a safe resume.
             if (Profile is { Demo: false } profile)
             {
+                if (Session is { } live)
+                {
+                    try { await Task.Run(() => ProtectQueue(live, default)).ConfigureAwait(false); }
+                    catch (Exception ex) { copyError = ex; }
+                }
                 SetProfile(profile with { Paused = true });
                 await StopAsync().ConfigureAwait(false);
             }
             await Google.SignOutAsync().ConfigureAwait(false);
+            if (copyError != null) throw new DriveException("LogoutRecoveryError", copyError);
         }
         finally { changes.Release(); }
     }
@@ -217,7 +224,7 @@ public sealed partial class Workspace : IAsyncDisposable
         try
         {
             Session = await DriveSession.StartAsync(new(profile.Root, "Kitty Drive · " + profile.Label,
-                State(profile.Key), profile.Exclusions, profile.DeleteThreshold) { Translate = Translate }, backend, plan, ct: ct).ConfigureAwait(false);
+                State(profile.Key), profile.Exclusions, profile.DeleteThreshold) { Translate = Translate, RecoveryHome = Path.Combine(Home, "Recovery") }, backend, plan, ct: ct).ConfigureAwait(false);
             SetProfile(profile with { Paused = false });
         }
         catch

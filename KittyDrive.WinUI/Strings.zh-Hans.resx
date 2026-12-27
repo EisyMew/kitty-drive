@@ -223,7 +223,7 @@
   <data name="RenewGrant" xml:space="preserve"><value>请先暂停同步，在“连接”中重新授权同一 Google 账号，再继续同步。</value></data>
   <data name="SyncWarning" xml:space="preserve"><value>有同步操作失败，请检查网络和目录权限，再点击“立即同步”。</value></data>
   <data name="OpenProtection" xml:space="preserve"><value>请在“同步保护”中查看待确认的更改和需要处理的文件。</value></data>
-  <data name="ReviewingRemoval" xml:space="preserve"><value>正在核对文件夹内容…</value></data>
+  <data name="ReviewingRemoval" xml:space="preserve"><value>正在核对待确认的更改…</value></data>
   <data name="ReviewExpired" xml:space="preserve"><value>待处理的更改已变化，请在“同步保护”中重新核对清单。</value></data>
   <data name="Backdrop" xml:space="preserve"><value>窗口背景</value></data>
   <data name="Acrylic" xml:space="preserve"><value>亚克力</value></data>
@@ -304,4 +304,38 @@
   <data name="MenuCompat" xml:space="preserve"><value>停用 Google Drive 右键扩展</value></data>
   <data name="MenuScope" xml:space="preserve"><value>仅在右键菜单卡顿时开启。当前 Windows 用户所有文件夹中的 Google 菜单可能消失，同步服务不受影响。关闭即可恢复，可能需重新登录 Windows。卸载前请先关闭。</value></data>
   <data name="TransferWork" xml:space="preserve"><value>剩余发送操作 {0:N0} 项 · 等待处理 {1:N0} 项</value></data>
+  <data name="RecoveryTitle" xml:space="preserve"><value>本机恢复与核验</value></data>
+  <data name="RecoveryIntro" xml:space="preserve"><value>云端删除或替换文件前，保留本机已有的完整内容。仅云端文件不会下载。副本保存在本机，占用磁盘空间，退出登录后仍保留。</value></data>
+  <data name="AuditFiles" xml:space="preserve"><value>核验文件</value></data>
+  <data name="RecoveryBrowse" xml:space="preserve"><value>回收与历史版本</value></data>
+  <data name="SaveUnsent" xml:space="preserve"><value>保留待上传文件</value></data>
+  <data name="AuditTitle" xml:space="preserve"><value>同步数据安全报告</value></data>
+  <data name="AuditInfo" xml:space="preserve"><value>逐个核对运行中各同步目录已跟踪文件的本地内容与云端 SHA-256。会读取本机文件并查询云端，数量较多时可能耗时较长。可随时取消，不会修改文件。</value></data>
+  <data name="AuditRunning" xml:space="preserve"><value>正在核对已跟踪文件…</value></data>
+  <data name="AuditResult" xml:space="preserve"><value>已检查 {0:N0} 个同步目录，共 {1:N0} 项&#10;&#10;内容一致 {2:N0}　内容不同 {3:N0}&#10;本地缺失 {4:N0}　云端未找到 {5:N0}&#10;仅云端或部分下载 {6:N0}　无法核实 {7:N0}&#10;&#10;仅统计已跟踪文件。文件正在变化、无校验值或读取失败时无法核实。最多列出 50 条需复查的路径。</value></data>
+  <data name="QueueInfo" xml:space="preserve"><value>复制当前队列中可读取的本地文件到恢复区。队列会继续同步。尚未检测到的修改不在本次范围内。</value></data>
+  <data name="QueueResult" xml:space="preserve"><value>已保护 {0:N0} 项。内容相同的副本会复用。</value></data>
+  <data name="RestoredFile" xml:space="preserve"><value>已另存副本</value></data>
+  <data name="CopiesAll" xml:space="preserve"><value>全部版本</value></data>
+  <data name="CopyDeleted" xml:space="preserve"><value>删除前</value></data>
+  <data name="CopyReplaced" xml:space="preserve"><value>替换前</value></data>
+  <data name="CopyUnsent" xml:space="preserve"><value>未上传</value></data>
+  <data name="CopyRevision" xml:space="preserve"><value>本地修改</value></data>
+  <data name="VersionFilter" xml:space="preserve"><value>文件名或路径</value></data>
+  <data name="VersionFind" xml:space="preserve"><value>查找</value></data>
+  <data name="CopiesPrev" xml:space="preserve"><value>上一页</value></data>
+  <data name="CopiesNext" xml:space="preserve"><value>下一页</value></data>
+  <data name="CopiesEmpty" xml:space="preserve"><value>暂无副本</value></data>
+  <data name="CopiesPage" xml:space="preserve"><value>第 {0} 页</value></data>
+  <data name="RestoreInfo" xml:space="preserve"><value>选择一个版本，另存到同步目录外的普通文件夹。恢复时会校验内容，不覆盖同名文件。</value></data>
+  <data name="RestoreCopy" xml:space="preserve"><value>选择另存位置</value></data>
+  <data name="RecoveryFull" xml:space="preserve"><value>恢复区所在磁盘空间不足。请释放空间后重试。</value></data>
+  <data name="RecoveryCorrupt" xml:space="preserve"><value>副本校验未通过，未恢复文件。</value></data>
+  <data name="BulkWrites" xml:space="preserve"><value>批量覆盖云端内容 · {0:N0} 项</value></data>
+  <data name="WriteWarning" xml:space="preserve"><value>一分钟内有至少 32 个已有文件被修改。请先确认是自己发起的操作。如果文件可能被异常程序改写，请取消并暂停同步。确认只对本批次有效。</value></data>
+  <data name="LogoutRecoveryError" xml:space="preserve"><value>已退出登录，但未能保留全部待上传副本。请检查原文件和磁盘空间。</value></data>
+  <data name="AuditLocal" xml:space="preserve"><value>本地缺失</value></data>
+  <data name="AuditRemote" xml:space="preserve"><value>云端未找到</value></data>
+  <data name="AuditUnknown" xml:space="preserve"><value>无法核实</value></data>
+  <data name="AuditDifferent" xml:space="preserve"><value>内容不同</value></data>
 </root>

@@ -153,7 +153,7 @@ public sealed partial class Workspace
         CheckFolder(root, plan == null ? folder : null);
         if (!Directory.Exists(folder.Cloud)) throw new DriveException("RemoteMissing");
         var options = new SessionOptions(root, "Kitty Drive · " + Path.GetFileName(root),
-            Path.Combine(folder.Home, "Data"), [], 1) { Translate = Translate };
+            Path.Combine(folder.Home, "Data"), [], 1) { Translate = Translate, RecoveryHome = Path.Combine(Home, "Recovery") };
         var backend = new LabBackend(folder.Simulator, new DrivePolicy([], 1));
         try { folder.Session = await DriveSession.StartAsync(options, backend, plan, ct: ct).ConfigureAwait(false); }
         catch { backend.Dispose(); throw; }

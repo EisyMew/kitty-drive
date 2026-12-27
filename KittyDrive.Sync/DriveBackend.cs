@@ -10,6 +10,7 @@ namespace KittyDrive.Sync;
 /// <summary>One remote bound to one folder. The same implementation serves CfAPI and the sync planner.</summary>
 public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBackend, OpenCfDrive.Core.CloudFiles.IFilteredListing
 {
+    internal RecoveryStore? Recovery { get; set; }
     private readonly ConcurrentDictionary<string, int> omissions = new(StringComparer.OrdinalIgnoreCase);
     public int OmittedCount => omissions.Values.Sum();
     public bool HasOmissions(string folder) => omissions.ContainsKey(folder);
@@ -183,6 +184,13 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
             {
                 if (!string.IsNullOrEmpty(group)) transfers[group] = (bytes, bytes / Math.Max(0.05, clock.Elapsed.TotalSeconds));
             }, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception failure) when (Recovery != null)
+        {
+            // Keep the exact bytes opened for upload even if an editor has replaced the path.
+            try { Recovery.Save(localFilePath, file, CopyKind.Unsent); }
+            catch (Exception error) { throw new IOException("Recovery failed", new AggregateException(failure, error)); }
+            throw;
         }
         finally { if (group != null) transfers.TryRemove(group, out _); }
     }

@@ -6,10 +6,10 @@ using Windows.Storage.Provider;
 
 namespace KittyDrive.Sync.Safety;
 
-public sealed record PendingDeletion(string Key, bool OnServer, IReadOnlyList<string> Paths, string Scope, bool Protected = false, bool Renames = false);
+public sealed record PendingDeletion(string Key, bool OnServer, IReadOnlyList<string> Paths, string Scope, bool Protected = false, bool Renames = false, bool Overwrites = false);
 
 /// <summary>Never authorize a future delete with a blanket "yes". Approval is for one exact plan.</summary>
-public sealed class DrivePolicy : ISyncPolicy
+public sealed partial class DrivePolicy : ISyncPolicy
 {
     public const string Provider = "KittyDrive";
     private readonly string[] exclusions;
@@ -148,7 +148,7 @@ public sealed class DrivePolicy : ISyncPolicy
             if (batch.Protected) throw new DriveException("Protected");
         }
 
-        if (batch.Renames) return new RemovalReview(batch, new());
+        if (batch.Renames || batch.Overwrites) return new RemovalReview(batch, new());
         var trees = new Dictionary<string, RemovalEntry[]>(StringComparer.Ordinal);
         foreach (var name in batch.Paths.Where(n => n.EndsWith('/')))
         {

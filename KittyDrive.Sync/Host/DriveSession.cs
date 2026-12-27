@@ -11,6 +11,7 @@ namespace KittyDrive.Sync.Host;
 public sealed record SessionOptions(string Folder, string Label, string DataDirectory, string[] Exclusions, int DeleteThreshold = 5)
 {
     public Func<string, string>? Translate { get; init; }
+    public string? RecoveryHome { get; init; }
     public string StateFile => Path.Combine(DataDirectory, "state", SyncStatePaths.NameOf(Folder) + ".db");
     internal string RuleKey => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
         string.Join('\0', Exclusions.Select(DrivePolicy.Normalize).Order(StringComparer.OrdinalIgnoreCase)))));
@@ -88,7 +89,8 @@ public sealed class DriveSession : IAsyncDisposable
         if (!backend.Writable) throw new DriveException("ReadOnly");
         Intake.ExposePlaceholders();
         string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.Folder));
-        if (Intake.Under(options.DataDirectory, root) || Intake.Under(root, options.DataDirectory))
+        if (options.RecoveryHome is { } recovery && OtherProviders.Overlaps(root, recovery) ||
+            Intake.Under(options.DataDirectory, root) || Intake.Under(root, options.DataDirectory))
             throw new DriveException("BadRoot");
         var existing = DrivePolicy.Registered(root);
         if (existing != (approved == null)) throw new DriveException("ReviewAgain");
@@ -126,7 +128,9 @@ public sealed class DriveSession : IAsyncDisposable
                 store.SetConfig("KittyRules", options.RuleKey);
                 store.SetConfig("KittyReady", "yes");
                 attached = true;
-            }) { Translate = options.Translate, Server = backend as DriveBackend };
+            }) { Translate = options.Translate, Server = backend as DriveBackend,
+                Recovery = new RecoveryStore(options.RecoveryHome ?? Path.Combine(options.DataDirectory, "Recovery")) };
+            if (backend is DriveBackend storage) storage.Recovery = policy.Recovery;
             running = new DriveSession(options, backend, lease, policy, log);
             var initialized = await running.Engine.InitializeAsync(ct).ConfigureAwait(false);
             if (!initialized.Connected || !initialized.Registered) throw new DriveException("RegistrationFailed");

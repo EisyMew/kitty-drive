@@ -223,7 +223,7 @@
   <data name="RenewGrant" xml:space="preserve"><value>Pause sync, open Connection and reauthorize the same Google account. Then resume sync.</value></data>
   <data name="SyncWarning" xml:space="preserve"><value>A sync operation failed. Check your connection and folder permissions, then select Sync now.</value></data>
   <data name="OpenProtection" xml:space="preserve"><value>Open Sync protection to review changes and files that need attention.</value></data>
-  <data name="ReviewingRemoval" xml:space="preserve"><value>Checking folder contents…</value></data>
+  <data name="ReviewingRemoval" xml:space="preserve"><value>Reviewing pending changes…</value></data>
   <data name="ReviewExpired" xml:space="preserve"><value>This change is no longer current. Open Sync protection and review it again.</value></data>
   <data name="Backdrop" xml:space="preserve"><value>Window backdrop</value></data>
   <data name="Acrylic" xml:space="preserve"><value>Acrylic</value></data>
@@ -304,4 +304,38 @@
   <data name="MenuCompat" xml:space="preserve"><value>Disable the Google Drive context menu extension</value></data>
   <data name="MenuScope" xml:space="preserve"><value>Use only for slow menus. Google commands may disappear in all folders for this Windows user. Sync services are unchanged. Turn off to restore before uninstalling. You may need to sign back in to Windows.</value></data>
   <data name="TransferWork" xml:space="preserve"><value>Send operations left {0:N0} · Waiting {1:N0}</value></data>
+  <data name="RecoveryTitle" xml:space="preserve"><value>Recovery and verification</value></data>
+  <data name="RecoveryIntro" xml:space="preserve"><value>Complete local files are saved before remote deletions or replacements. Online-only files stay online. Copies use local disk space and remain after sign-out.</value></data>
+  <data name="AuditFiles" xml:space="preserve"><value>Check files</value></data>
+  <data name="RecoveryBrowse" xml:space="preserve"><value>File history</value></data>
+  <data name="SaveUnsent" xml:space="preserve"><value>Save queued files</value></data>
+  <data name="AuditTitle" xml:space="preserve"><value>File integrity report</value></data>
+  <data name="AuditInfo" xml:space="preserve"><value>Compare local content with cloud SHA-256 for tracked files in active roots. This reads files and queries the remote. Large checks take time. Cancel anytime. Files stay unchanged.</value></data>
+  <data name="AuditRunning" xml:space="preserve"><value>Checking tracked files…</value></data>
+  <data name="AuditResult" xml:space="preserve"><value>{0:N0} active roots · {1:N0} items&#10;&#10;Matching {2:N0} · Different {3:N0}&#10;Missing locally {4:N0} · Not found remotely {5:N0}&#10;Online or partial {6:N0} · Unverified {7:N0}&#10;&#10;Tracked files only. Changing files, unavailable hashes and read errors cannot be verified. Up to 50 paths are shown.</value></data>
+  <data name="QueueInfo" xml:space="preserve"><value>Save readable files from the current queue to local recovery. Sync continues. Changes not yet detected are excluded.</value></data>
+  <data name="QueueResult" xml:space="preserve"><value>Protected {0:N0} items. Identical data is reused.</value></data>
+  <data name="RestoredFile" xml:space="preserve"><value>Copy saved</value></data>
+  <data name="CopiesAll" xml:space="preserve"><value>All copies</value></data>
+  <data name="CopyDeleted" xml:space="preserve"><value>Before deletion</value></data>
+  <data name="CopyReplaced" xml:space="preserve"><value>Before replacement</value></data>
+  <data name="CopyUnsent" xml:space="preserve"><value>Unsent</value></data>
+  <data name="CopyRevision" xml:space="preserve"><value>Local edits</value></data>
+  <data name="VersionFilter" xml:space="preserve"><value>Name or path</value></data>
+  <data name="VersionFind" xml:space="preserve"><value>Find</value></data>
+  <data name="CopiesPrev" xml:space="preserve"><value>Previous</value></data>
+  <data name="CopiesNext" xml:space="preserve"><value>Next</value></data>
+  <data name="CopiesEmpty" xml:space="preserve"><value>No copies</value></data>
+  <data name="CopiesPage" xml:space="preserve"><value>Page {0}</value></data>
+  <data name="RestoreInfo" xml:space="preserve"><value>Choose a version and a folder outside synced locations. Restored data is verified. Existing files are never replaced.</value></data>
+  <data name="RestoreCopy" xml:space="preserve"><value>Save a copy</value></data>
+  <data name="RecoveryFull" xml:space="preserve"><value>Free space on the recovery drive and retry.</value></data>
+  <data name="RecoveryCorrupt" xml:space="preserve"><value>Copy verification failed. No file was restored.</value></data>
+  <data name="BulkWrites" xml:space="preserve"><value>Bulk cloud replacement · {0:N0} files</value></data>
+  <data name="WriteWarning" xml:space="preserve"><value>At least 32 existing files changed within one minute. Check that you made these edits. If unexpected, cancel and pause sync. Approval applies only to this batch.</value></data>
+  <data name="LogoutRecoveryError" xml:space="preserve"><value>Signed out. Some queued files could not be copied. Check the originals and available disk space.</value></data>
+  <data name="AuditLocal" xml:space="preserve"><value>Missing locally</value></data>
+  <data name="AuditRemote" xml:space="preserve"><value>Not found remotely</value></data>
+  <data name="AuditUnknown" xml:space="preserve"><value>Unverified</value></data>
+  <data name="AuditDifferent" xml:space="preserve"><value>Different content</value></data>
 </root>

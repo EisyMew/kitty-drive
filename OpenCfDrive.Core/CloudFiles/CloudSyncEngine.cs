@@ -439,6 +439,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <see cref="Activity"/> counts as failing), newest first, at most
     /// <paramref name="most"/>: what went wrong, and when one is sent again.
     /// </summary>
+    internal IEnumerable<string> QueuedFiles() => _changes.Pending()
+        .Where(c => c.Kind == LocalChangeKind.Changed && File.Exists(c.LocalPath))
+        .Select(c => c.LocalPath).Distinct(StringComparer.OrdinalIgnoreCase);
+
     public IReadOnlyList<NotSyncedItem> NotSynced(int most = NotSyncedItem.Most) =>
         _itemStates.NotSynced(most)
             .Select(item => new NotSyncedItem(RelativeOf(item.LocalPath), item.Problem, item.Time, _retries.NextTry(item.LocalPath) ?? _stepRetries.NextTry(item.LocalPath)))
@@ -1489,7 +1493,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         if (_changes.IsEmpty)
         {
-            _policy?.CanSendChanges([], []);
+            _policy?.CanSendBatch([], [], []);
             SetWaiting(0);
             ChangesCounted();
             return;
@@ -1540,7 +1544,9 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             var deletions = plan.Deletes.Select(d => ServerName(d.LocalPath, d.IsDirectory)).ToArray();
             var moves = plan.Moves.Select(m => (ServerName(m.OldLocalPath, m.IsDirectory),
                 ServerName(m.NewLocalPath, m.IsDirectory))).ToArray();
-            if (!_policy.CanSendChanges(deletions, moves))
+            using var lookup = _store.OpenLocalLookup();
+            if (!_policy.CanSendBatch(deletions, moves, changedUploads.Select(u => u.LocalPath)
+                .Where(p => lookup.Find(p) is { IsDirectory: false })))
             {
                 SetWaiting(plan.Steps.Count + plan.Folders.Count + changedUploads.Count);
                 ChangesCounted();
@@ -2869,6 +2875,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             if (File.Exists(record.LocalPath))
             {
+                PreserveForRemoval(record.LocalPath);
                 LocalDelete.File(record.LocalPath);
             }
 
@@ -2989,7 +2996,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             if (Directory.Exists(record.LocalPath))
             {
                 if (_policy?.ProtectedTree(record.RemotePath) == true) return;
-                LocalDelete.Folder(record.LocalPath);
+                if (_policy == null) LocalDelete.Folder(record.LocalPath);
+                else
+                {
+                    // An addition during recovery must never disappear in a recursive delete.
+                    foreach (var file in IncludedTree(record.LocalPath, directories: false))
+                    {
+                        PreserveForRemoval(file);
+                        LocalDelete.File(file);
+                    }
+                    foreach (var child in IncludedTree(record.LocalPath, directories: true).OrderByDescending(p => p.Length))
+                        LocalDelete.EmptyFolder(child);
+                    LocalDelete.EmptyFolder(record.LocalPath);
+                }
             }
 
             _store.DeleteTree(prefix);
@@ -3000,6 +3019,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _serverDeletes.TryRemove(prefix, out _);
             ReportProblem($"Server deleted folder '{prefix}', but the local folder could not be removed: {ex.Message}");
         }
+    }
+
+    private void PreserveForRemoval(string file)
+    {
+        if (_policy == null) return;
+        var before = LocalFileVersion.ReviewStamp(file);
+        if (before == null || HasUnsyncedLocalChanges(file)) throw new IOException("Local version changed.");
+        _policy.Preserve(file, true);
+        if (before != LocalFileVersion.ReviewStamp(file)) throw new IOException("File changed during recovery.");
     }
 
     /// <summary>
@@ -3022,6 +3050,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _serverDeletes[remotePath] = DateTimeOffset.UtcNow;
             try
             {
+                PreserveForRemoval(file);
                 LocalDelete.File(file);
                 _store.DeleteByRemotePath(remotePath);
             }
@@ -3194,6 +3223,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return false;
         }
 
+        _policy?.Preserve(localPath, false);
         _providerWrites[localPath] = DateTimeOffset.UtcNow;
         if (!_placeholders.QueryState(localPath).IsPlaceholder &&
             !_placeholders.ConvertToPlaceholder(localPath, CloudPlaceholderService.BuildFileIdentity(remotePath), markInSync: false))
@@ -5389,6 +5419,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var remoteDirectory = remoteFile.Contains('/')
             ? remoteFile[..remoteFile.LastIndexOf('/')]
             : string.Empty;
+        if (record is { IsDirectory: false }) _policy?.SaveRevision(localPath);
         var transfer = _transfers.Begin(TransferKind.Upload, relative, info.Length);
 
         // The version this is about: the one whose last upload ended in doubt,

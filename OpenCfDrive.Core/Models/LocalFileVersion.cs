@@ -80,6 +80,13 @@ public readonly record struct LocalFileVersion(long FileId, long Length, DateTim
         return handle;
     }
 
+    internal static (LocalFileVersion Version, long ChangeTime)? ReviewStamp(string path)
+    {
+        using var handle = Look(path);
+        return !handle.IsInvalid && Of(handle) is { } version && ReadBasic(handle, out var basic)
+            ? (version, basic.Changed) : null;
+    }
+
     private static SafeFileHandle Look(string path) =>
         CreateFileW(
             path,

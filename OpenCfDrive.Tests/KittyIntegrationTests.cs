@@ -37,6 +37,173 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
     }
 
     [Fact]
+    public async Task SafetyBatchRequiresUnchangedVersionsAndSingleUseConsent()
+    {
+        var paths = Enumerable.Range(0, 32).Select(i => Path.Combine(Root, $"音乐 {i}.txt")).ToArray();
+        foreach (var path in paths) File.WriteAllText(path, "original");
+        Assert.True(policy.CanSendBatch([], [], paths.Take(31)));
+        Assert.True(policy.CanSendBatch([], [], paths.Take(31)));
+        Assert.False(policy.CanSendBatch([], [], paths.TakeLast(1)));
+        var batch = Assert.Single(policy.Waiting);
+        Assert.True(batch.Overwrites);
+        Assert.True(policy.Approve(await policy.ReviewAsync(batch)));
+        var time = File.GetLastWriteTimeUtc(paths[^1]);
+        await Task.Delay(20);
+        File.WriteAllText(paths[^1], "modified");
+        File.SetLastWriteTimeUtc(paths[^1], time);
+        Assert.False(policy.CanSendBatch([], [], paths.TakeLast(1)));
+        Assert.False(policy.Approve(batch.Key));
+        Assert.True(policy.Approve(Assert.Single(policy.Waiting).Key));
+        Assert.True(policy.CanSendBatch([], [], paths.TakeLast(1)));
+        Assert.False(policy.CanSendBatch([], [], paths));
+    }
+
+    [Fact]
+    public void SafetyRestoreVerifiesDataAndNeverReplacesFiles()
+    {
+        var dir = Path.Combine(home, "History");
+        var store = new RecoveryStore(dir);
+        string source = Path.Combine(Root, "曲目 01.mp3");
+        File.WriteAllText(source, "first");
+        store.SaveFile(source, CopyKind.Replaced);
+        store.SaveFile(source, CopyKind.Replaced);
+        var item = Assert.Single(store.List(filter: "曲目"));
+        File.WriteAllText(source, "second");
+        store.SaveFile(source, CopyKind.Revision);
+        Assert.Equal(2, store.List().Count);
+        Assert.Equal("first", File.ReadAllText(store.Restore(item, Root)));
+        Assert.Equal("second", File.ReadAllText(source));
+        Assert.ThrowsAny<IOException>(() => store.Restore(item, Root));
+        File.WriteAllText(Path.Combine(dir, item.Digest + ".bin"), "wrong");
+        Assert.Equal("RecoveryCorrupt", Assert.Throws<DriveException>(() => store.Restore(item, Root)).Code);
+        Assert.Empty(Directory.GetFiles(Root, "*.part"));
+        Assert.Empty(store.List(kind: CopyKind.Unsent));
+    }
+
+    [Fact]
+    public async Task SafetyFailedUploadPreservesExactBytes()
+    {
+        var store = new RecoveryStore(Path.Combine(home, "History"));
+        using var backend = new LabBackend(Lab, policy) { Recovery = store };
+        var path = Path.Combine(Root, "busy.txt");
+        File.WriteAllText(path, "unsent");
+        Directory.CreateDirectory(Path.Combine(Cloud, "busy.txt"));
+        await Assert.ThrowsAnyAsync<IOException>(() => backend.UploadFileAsync("", "", path));
+        File.WriteAllText(path, "replacement");
+        Assert.Equal("unsent", File.ReadAllText(store.Restore(Assert.Single(store.List(kind: CopyKind.Unsent)), Root)));
+    }
+
+    [Fact]
+    public async Task SafetyChecksRealBytesWithoutHydratingAndRecoversServerDeletes()
+    {
+        var file = Path.Combine(Root, "music.txt");
+        File.WriteAllText(Path.Combine(Cloud, "music.txt"), "original");
+        File.WriteAllText(Path.Combine(Cloud, "online.txt"), "remote");
+        await StartAsync();
+        await UserAction("[void][IO.File]::ReadAllBytes('music.txt')");
+        await Until(() => !new CloudPlaceholderService().QueryState(file).Partial);
+        using var remote = new LabBackend(Lab, policy);
+        var report = new SafetyReport();
+        await Workspace.InspectRootAsync(session!, remote, report, default);
+        Assert.Equal(1, report.Match);
+        Assert.Equal(1, report.Online);
+        Assert.True(new CloudPlaceholderService().QueryState(Path.Combine(Root, "online.txt")).Partial);
+        var recovery = session!.Policy.Recovery!;
+        File.Delete(Path.Combine(Cloud, "music.txt"));
+        File.Delete(Path.Combine(Cloud, "online.txt"));
+        await Until(() => session.Policy.Waiting.Length > 0);
+        Assert.True(session.Policy.Approve(Assert.Single(session.Policy.Waiting).Key));
+        await Until(() => !File.Exists(file));
+        Assert.Equal("original", File.ReadAllText(recovery.Restore(Assert.Single(recovery.List(kind: CopyKind.Deleted)), Directory.CreateDirectory(Path.Combine(home, "Export")).FullName)));
+    }
+
+    [Fact]
+    public async Task SafetySavesBeforeRemoteReplacement()
+    {
+        string remote = Path.Combine(Cloud, "sample.txt");
+        File.WriteAllText(remote, "before");
+        await StartAsync();
+        await UserAction("[void][IO.File]::ReadAllBytes('sample.txt')");
+        File.WriteAllText(remote, "after a change");
+        var store = session!.Policy.Recovery!;
+        await Until(() => store.List(kind: CopyKind.Replaced).Count != 0);
+        var target = Directory.CreateDirectory(Path.Combine(home, "Restore")).FullName;
+        Assert.Equal("before", File.ReadAllText(store.Restore(Assert.Single(store.List()), target)));
+        await UserAction("[void][IO.File]::ReadAllBytes('sample.txt')");
+        Assert.Equal("after a change", File.ReadAllText(Path.Combine(Root, "sample.txt")));
+    }
+
+    [Fact]
+    public async Task SafetyBulkEditsHeldAcrossRestartAndExportableWhileWaiting()
+    {
+        var names = Enumerable.Range(0, 33).Select(i => $"song {i}.txt").ToArray();
+        foreach (var name in names) File.WriteAllText(Path.Combine(Root, name), name);
+        await StartAsync();
+        await Until(() => names.All(n => File.Exists(Path.Combine(Cloud, n)) &&
+            new CloudPlaceholderService().QueryState(Path.Combine(Root, n)).InSync));
+        Assert.Empty(session!.Policy.Waiting);
+        await session.DisposeAsync();
+        session = null;
+        foreach (var name in names) File.WriteAllText(Path.Combine(Root, name), "new " + name);
+        await StartAsync(reopen: true);
+        await Until(() => session!.Policy.Waiting.Any(x => x.Overwrites));
+        Assert.All(names, n => Assert.Equal(n, File.ReadAllText(Path.Combine(Cloud, n))));
+        Assert.Equal(names.Length, Workspace.ProtectQueue(session!, default));
+        var store = session!.Policy.Recovery!;
+        Assert.Equal(names.Length, store.List(kind: CopyKind.Unsent).Count);
+        var report = new SafetyReport();
+        using var reader = new LabBackend(Lab, policy);
+        await Workspace.InspectRootAsync(session, reader, report, default);
+        Assert.Equal(names.Length, report.Different);
+        await session.DisposeAsync();
+        session = null;
+        await StartAsync(reopen: true);
+        await Until(() => session!.Policy.Waiting.Any(x => x.Overwrites));
+        var held = Assert.Single(session!.Policy.Waiting);
+        Assert.True(session.Policy.Approve(await session.Policy.ReviewAsync(held)));
+        await Sync();
+        await Until(() => names.All(n => File.ReadAllText(Path.Combine(Cloud, n)) == "new " + n));
+        Assert.Equal(names.Length, store.List(kind: CopyKind.Revision).Count);
+        Assert.Equal(names.Length, Directory.GetFiles(Path.Combine(home, "Data", "Recovery"), "*.bin").Length);
+        var page = store.List();
+        Assert.Equal(51, page.Count);
+        Assert.Equal(16, store.List(page[49].Id).Count);
+    }
+
+    [Fact]
+    public async Task SafetyFolderRemovalKeepsLocalBytesAndSkipsPlaceholders()
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(Cloud, "album")).FullName;
+        File.WriteAllText(Path.Combine(dir, "heard.txt"), "heard");
+        File.WriteAllText(Path.Combine(dir, "online.txt"), "online");
+        await StartAsync();
+        await UserAction(@"Get-ChildItem -LiteralPath album | Out-Null; [void][IO.File]::ReadAllBytes('album\heard.txt')");
+        Directory.Move(dir, Path.Combine(Lab, "Removed"));
+        await Until(() => session!.Policy.Waiting.Any(x => x.Paths.Contains("album/")));
+        var rules = session!.Policy;
+        Assert.True(rules.Approve(await rules.ReviewAsync(Assert.Single(rules.Waiting))));
+        await Until(() => !Directory.Exists(Path.Combine(Root, "album")));
+        var copy = Assert.Single(rules.Recovery!.List());
+        Assert.Equal("heard.txt", Path.GetFileName(copy.Original));
+        Assert.Equal(CopyKind.Deleted, copy.Kind);
+    }
+
+    [Fact]
+    public async Task SafetyRecoveryWriteFailureStopsRemoval()
+    {
+        foreach (string name in new[] { "a.txt", "b.txt" }) File.WriteAllText(Path.Combine(Cloud, name), name);
+        await StartAsync();
+        await UserAction("[void][IO.File]::ReadAllBytes('a.txt'); [void][IO.File]::ReadAllBytes('b.txt')");
+        File.WriteAllText(Path.Combine(Options.DataDirectory, "Recovery"), "blocked");
+        foreach (string name in new[] { "a.txt", "b.txt" }) File.Move(Path.Combine(Cloud, name), Path.Combine(Lab, name));
+        await Until(() => session!.Policy.Waiting.Length > 0);
+        var rules = session!.Policy;
+        Assert.True(rules.Approve(Assert.Single(rules.Waiting).Key));
+        await Sync();
+        foreach (string name in new[] { "a.txt", "b.txt" }) Assert.Equal(name, File.ReadAllText(Path.Combine(Root, name)));
+    }
+
+    [Fact]
     public void ProviderBoundariesAndReadBudgets()
     {
         var other = Path.Combine(home, "OneDrive");

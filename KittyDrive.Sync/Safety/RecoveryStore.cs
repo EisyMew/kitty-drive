@@ -1,0 +1,170 @@
+using Microsoft.Data.Sqlite;
+using OpenCfDrive.Core.CloudFiles;
+using System.Security.Cryptography;
+
+namespace KittyDrive.Sync.Safety;
+
+public enum CopyKind { Deleted, Replaced, Unsent, Revision }
+public sealed record SavedCopy(long Id, string Original, CopyKind Kind, DateTime Utc, long Size, string Digest);
+
+// The catalogue is outside all mounts and survives disconnect. Publish data before metadata.
+// The original path is display-only. Never restore to a path supplied by the catalogue.
+public sealed class RecoveryStore(string directory)
+{
+    private readonly string root = Path.GetFullPath(directory);
+    private static readonly CloudPlaceholderService Cloud = new();
+    private string Database => Path.Combine(root, "history.db");
+
+    private static void CheckDirectory(string path)
+    {
+        for (var d = new DirectoryInfo(path); d != null; d = d.Parent)
+            if (d.Attributes.HasFlag(FileAttributes.ReparsePoint) || DrivePolicy.Vault(d.FullName) ||
+                DrivePolicy.IsTemporary(d.Name)) throw new DriveException("Protected");
+    }
+
+    private SqliteConnection Open()
+    {
+        Directory.CreateDirectory(root);
+        CheckDirectory(root);
+        if (CloudPlaceholderService.IsLink(Database)) throw new DriveException("Protected");
+        var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Database, Pooling = false }.ToString());
+        try
+        {
+            db.Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE IF NOT EXISTS Copies(
+                    Id INTEGER PRIMARY KEY, Original TEXT NOT NULL, Kind INTEGER NOT NULL,
+                    Utc INTEGER NOT NULL, Size INTEGER NOT NULL, Digest TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS ByFile ON Copies(Original, Kind, Id);
+                CREATE INDEX IF NOT EXISTS ByKind ON Copies(Kind, Id);
+                """;
+            cmd.ExecuteNonQuery();
+            return db;
+        }
+        catch { db.Dispose(); throw; }
+    }
+
+    internal static bool OnlineOnly(string path) =>
+        (File.GetAttributes(path) & OtherProviders.Recall) != 0 || Cloud.QueryState(path, false).Partial;
+
+    internal void SaveFile(string path, CopyKind kind)
+    {
+        if (CloudPlaceholderService.IsLink(path)) throw new DriveException("Protected");
+        if (OnlineOnly(path)) return;
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan);
+        Save(path, file, kind);
+    }
+
+    private string Blob(string digest)
+    {
+        if (digest.Length != 64 || !digest.All(char.IsAsciiHexDigit)) throw new InvalidDataException();
+        string path = Path.Combine(root, digest + ".bin");
+        if (CloudPlaceholderService.IsLink(path)) throw new DriveException("Protected");
+        return path;
+    }
+
+    private static string Copy(FileStream input, string path, CancellationToken ct)
+    {
+        using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        BackgroundIo.LowerPriority(input);
+        BackgroundIo.LowerPriority(output);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(256 * 1024);
+        try
+        {
+            int n;
+            while ((n = input.Read(buffer)) > 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                output.Write(buffer, 0, n);
+                hash.AppendData(buffer, 0, n);
+            }
+            if (output.Length != input.Length) throw new IOException("Short copy");
+            output.Flush(true);
+            return Convert.ToHexString(hash.GetHashAndReset());
+        }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer, true); }
+    }
+
+    internal void Save(string path, FileStream file, CopyKind kind)
+    {
+        if (Intake.Under(path, root) ||
+            OpenCfDrive.Core.Models.LocalFileVersion.ReadBasic(file.SafeFileHandle, out var info) &&
+            ((FileAttributes)info.Attributes).HasFlag(FileAttributes.Encrypted)) throw new DriveException("Protected");
+        string temp = Path.Combine(root, Guid.NewGuid().ToString("N") + ".part");
+        try
+        {
+            using var db = Open();
+            if (new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace - file.Length < 256L * 1024 * 1024)
+                throw new DriveException("RecoveryFull");
+            file.Position = 0;
+            var digest = Copy(file, temp, default);
+            var target = Blob(digest);
+            try { File.Move(temp, target); }
+            catch (IOException) when (File.Exists(target))
+            {
+                using var existing = File.OpenRead(target);
+                if (Convert.ToHexString(SHA256.HashData(existing)) != digest) throw new DriveException("RecoveryCorrupt");
+            }
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO Copies(Original,Kind,Utc,Size,Digest)
+                SELECT $path,$kind,$utc,$size,$digest WHERE $digest IS NOT
+                (SELECT Digest FROM Copies WHERE Original=$path AND Kind=$kind ORDER BY Id DESC LIMIT 1)
+                """;
+            cmd.Parameters.AddWithValue("$path", path);
+            cmd.Parameters.AddWithValue("$kind", (int)kind);
+            cmd.Parameters.AddWithValue("$utc", DateTime.UtcNow.Ticks);
+            cmd.Parameters.AddWithValue("$size", file.Length);
+            cmd.Parameters.AddWithValue("$digest", digest);
+            cmd.ExecuteNonQuery();
+        }
+        catch (SqliteException ex) { throw new IOException("Recovery catalogue", ex); }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+
+    public List<SavedCopy> List(long before = long.MaxValue, CopyKind? kind = null, string filter = "")
+    {
+        List<SavedCopy> result = [];
+        if (!File.Exists(Database)) return result;
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT * FROM Copies WHERE Id<$before " + (kind == null ? "" : "AND Kind=$kind ") +
+            "AND instr(lower(Original),lower($filter))>0 ORDER BY Id DESC LIMIT 51";
+        cmd.Parameters.AddWithValue("$before", before);
+        cmd.Parameters.AddWithValue("$filter", filter);
+        if (kind != null) cmd.Parameters.AddWithValue("$kind", (int)kind);
+        using var rows = cmd.ExecuteReader();
+        while (rows.Read()) result.Add(new(rows.GetInt64(0), rows.GetString(1), (CopyKind)rows.GetInt32(2),
+            new DateTime(rows.GetInt64(3), DateTimeKind.Utc), rows.GetInt64(4), rows.GetString(5)));
+        return result;
+    }
+
+    public string Restore(SavedCopy copy, string destination, CancellationToken ct = default)
+    {
+        destination = Path.GetFullPath(destination);
+        CheckDirectory(root);
+        CheckDirectory(destination);
+        OtherProviders.Check(destination, false);
+        if (Intake.Under(destination, root)) throw new DriveException("Protected");
+        string name = Path.GetFileName(copy.Original);
+        if (!DrivePolicy.SafeComponent(name)) throw new DriveException("BadPath");
+        string temp = Path.Combine(destination, Guid.NewGuid().ToString("N") + ".part");
+        try
+        {
+            using var file = File.OpenRead(Blob(copy.Digest));
+            if (file.Length != copy.Size || Copy(file, temp, ct) != copy.Digest) throw new DriveException("RecoveryCorrupt");
+            ct.ThrowIfCancellationRequested();
+            string target = Path.Combine(destination, name);
+            if (File.Exists(target) || Directory.Exists(target))
+            {
+                string alternate = $"{Path.GetFileNameWithoutExtension(name)} (restored-{copy.Id}){Path.GetExtension(name)}";
+                target = Path.Combine(destination, alternate.Length <= 255 ? alternate : $"restored-{copy.Id}.bin");
+            }
+            File.Move(temp, target);
+            return target;
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+}

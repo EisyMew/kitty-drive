@@ -53,8 +53,10 @@ public sealed partial class MainWindow
             .Where(s => s.Backend is KittyDrive.Sync.DriveBackend { OmittedCount: > 0 })
             .Select(s => (s.Options.Label, Server: (KittyDrive.Sync.DriveBackend)s.Backend))
             .Select(x => (x.Label, Count: x.Server.OmittedCount, Folders: string.Join(" · ", x.Server.AffectedFolders))).ToArray();
-        var conflicts = live?.Engine.Conflicts() ?? [];
-        var failed = live?.Engine.NotSynced() ?? [];
+        var roots = model.Companions.Select(f => f.Session).Prepend(live).OfType<DriveSession>().ToArray();
+        var conflicts = roots.SelectMany(s => s.Engine.Conflicts().Select(c => c with { Path = Path.Combine(s.Options.Folder, c.Path) })).ToArray();
+        var failed = roots.SelectMany(s => s.Engine.NotSynced().Select(c => c with { Path = Path.Combine(s.Options.Folder, c.Path) })).ToArray();
+        AuditFiles.IsEnabled = ProtectFiles.IsEnabled = live != null;
         var key = string.Join('|', pending.Select(pair => pair.owner.Options.Folder + pair.item.Key + pair.item.Protected)) + string.Join('|', conflicts.Select(item => item.Path))
             + string.Join('|', failed.Select(item => item.Path + item.Time)) + issue + (live != null) + string.Join("|", omissions);
         if (!force && previousSafety == key) return;
@@ -66,7 +68,7 @@ public sealed partial class MainWindow
             var reviewButton = new Button { Content = T("Review"), Style = (Style)Application.Current.Resources["Touch"] };
             reviewButton.IsEnabled = !item.Protected;
             reviewButton.Click += async (_, _) => await ApproveAsync(item, owner);
-            Row(PendingRows, item.Renames ? "\uE8AC" : "\uE74D", T(item.Renames ? "BulkMoves" : item.OnServer ? "RemoteDelete" : "LocalDelete", item.Paths.Count),
+            Row(PendingRows, item.Overwrites ? "\uE7BA" : item.Renames ? "\uE8AC" : "\uE74D", T(item.Overwrites ? "BulkWrites" : item.Renames ? "BulkMoves" : item.OnServer ? "RemoteDelete" : "LocalDelete", item.Paths.Count),
                 (model.Companions.Count == 0 ? "" : owner.Options.Folder + " · ") +
                 (item.Protected ? T("Protected") + " " : "") + string.Join("  ·  ", item.Paths.Take(2)), reviewButton, "StatusAmber");
         }
@@ -265,7 +267,7 @@ public sealed partial class MainWindow
             removal = await Task.Run(() => live.Policy.ReviewAsync(item, ct), ct);
         }, cancelable: true);
         if (removal == null || !Active() || closing) return;
-        if (!await ConfirmAsync(T(item.Renames ? "BulkMoves" : item.OnServer ? "RemoteDelete" : "LocalDelete", removal.Paths.Count), live.Options.Folder + "\n" + T(item.Renames ? "MoveWarning" : "DeletionWarning"),
+        if (!await ConfirmAsync(T(item.Overwrites ? "BulkWrites" : item.Renames ? "BulkMoves" : item.OnServer ? "RemoteDelete" : "LocalDelete", removal.Paths.Count), live.Options.Folder + "\n" + T(item.Overwrites ? "WriteWarning" : item.Renames ? "MoveWarning" : "DeletionWarning"),
                 T("Approve"), removal.Paths)) return;
         if (!Active() || !live.Policy.Approve(removal)) { Report(new DriveException("ReviewExpired")); return; }
         await SyncAsync();

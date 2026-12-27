@@ -208,6 +208,23 @@ public sealed partial class MainWindow
             Navigation.SelectedItem = SafetyTab;
             await CaptureAsync("protection");
             await CheckReviewInWindowAsync();
+            var safety = await Task.Run(() => model.InspectFilesAsync(default));
+            Check(safety.Roots > 0 && safety.Checked > 0, "Recovery report");
+            var picker = PickVersionAsync(model.Recovery);
+            Button? closeRecovery = null;
+            for (int i = 0; i < 50 && closeRecovery == null; ++i)
+            {
+                await Task.Delay(80);
+                closeRecovery = VisualTreeHelper.GetOpenPopupsForXamlRoot(Shell.XamlRoot)
+                    .Where(p => p.Child != null).SelectMany(p => Descendants(p.Child))
+                    .OfType<Button>().FirstOrDefault(b => b.Content as string == T("Close"));
+            }
+            if (closeRecovery == null) throw new InvalidOperationException("History unavailable");
+            await Task.Delay(350);
+            var closePeer = new ButtonAutomationPeer(closeRecovery);
+            ((IInvokeProvider)closePeer.GetPattern(PatternInterface.Invoke)).Invoke();
+            Check(await picker == null && !dialogOpen, "History cancelled without a write");
+            TraceTest("Integrity report and file history dialog OK");
             Navigation.SelectedItem = DriveTab;
             if (PeerButton.CornerRadius.TopLeft <= 0) throw new InvalidOperationException("Square secondary button");
             await CaptureAsync("drive-info");

@@ -15,7 +15,7 @@ public sealed class RemovalReview
     {
         Batch = batch;
         Trees = trees;
-        Paths = batch.Renames ? batch.Paths : batch.Paths.Concat(trees.Values.SelectMany(t => t).Select(r => r.Path))
+        Paths = batch.Renames || batch.Overwrites ? batch.Paths : batch.Paths.Concat(trees.Values.SelectMany(t => t).Select(r => r.Path))
             .Distinct(StringComparer.Ordinal).Order(StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
