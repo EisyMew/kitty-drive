@@ -24,6 +24,13 @@ public sealed partial class MainWindow
         };
         Message.Title = T("FailedAction");
         Message.Message = T(reason);
+        if (reason == "Error")
+        {
+            var origin = new System.Diagnostics.StackTrace(ex).GetFrames()
+                .Select(frame => frame.GetMethod())
+                .FirstOrDefault(method => method?.DeclaringType?.Namespace?.StartsWith("OpenCfDrive.", StringComparison.Ordinal) == true);
+            Message.Message += $" ({ex.GetType().Name} 0x{ex.HResult:X8}{(origin == null ? "" : " · " + origin.DeclaringType!.Name + "." + origin.Name)})";
+        }
         Message.Severity = InfoBarSeverity.Warning;
         Message.IsOpen = true;
         if (test) File.AppendAllText(Path.Combine(model.Home, "action-failure.txt"), ex.ToString());
