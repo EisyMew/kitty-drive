@@ -7,7 +7,7 @@ namespace KittyDrive.Sync;
 // Foreground reads (Cloud Files hydration) never wait on this limiter.
 internal static class BackgroundIo
 {
-    private static readonly object gate = new();
+    private static int sampling;
     private static readonly SemaphoreSlim singleWriter = new(1);
     private static long next, until, nextSmall;
     private static nint query, throughput, latency;
@@ -47,11 +47,22 @@ internal static class BackgroundIo
     internal static bool Busy()
     {
         long now = Environment.TickCount64;
-        if (now < Volatile.Read(ref next) || !Monitor.TryEnter(gate)) return now < Volatile.Read(ref until);
+        // Initializing PDH can take more than a second. Never hold a
+        // transfer or a UI request behind it, and never queue a backlog.
+        if (now >= Volatile.Read(ref next) && Interlocked.CompareExchange(ref sampling, 1, 0) == 0)
+        {
+            if (now < Volatile.Read(ref next) ||
+                !ThreadPool.UnsafeQueueUserWorkItem(static _ => Sample(), null))
+                Volatile.Write(ref sampling, 0);
+        }
+        return now < Volatile.Read(ref until);
+    }
+
+    private static void Sample()
+    {
+        long retry = 300;
         try
         {
-            if (now < next) return now < until;
-            Volatile.Write(ref next, now + 300);
             if (query == 0)
             {
                 // One process-lifetime query shared across all roots.
@@ -61,20 +72,22 @@ internal static class BackgroundIo
                 {
                     if (query != 0) PdhCloseQuery(query);
                     query = 0;
-                    Volatile.Write(ref next, now + 60000);
-                    return false;
+                    retry = 60000;
+                    return;
                 }
             }
             if (PdhCollectQueryData(query) == 0 && Contended(Read(throughput), Read(latency)))
-                Volatile.Write(ref until, now + 600);
-            return now < until;
+                Volatile.Write(ref until, Environment.TickCount64 + 750);
         }
         catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
         {
-            Volatile.Write(ref next, long.MaxValue);
-            return false;
+            retry = 60000;
         }
-        finally { Monitor.Exit(gate); }
+        finally
+        {
+            Volatile.Write(ref next, Environment.TickCount64 + retry);
+            Volatile.Write(ref sampling, 0);
+        }
     }
 
     // One extra worker across all roots. Serial execution when the disk

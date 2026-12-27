@@ -13,9 +13,13 @@ namespace KittyDrive.WinUI;
 
 public sealed partial class MainWindow
 {
+    private long currentTransfers, sendingSteps, waitingSteps;
+    private double uploadSpeed;
+    private DriveSession[] sampledRoots = [];
+
     private async Task SampleAsync(bool refresh = false)
     {
-        if (sampling || closing || operation != null && !refresh) return;
+        if (sampling || closing || operation != null && !refresh && !monitoringTransfers) return;
         if (motion.Runs == false) motion.Reset();
         sampling = true;
         try
@@ -29,9 +33,29 @@ public sealed partial class MainWindow
                 tracked = await Task.Run(() => live.Tracked);
             }
             if (model.Session != live) return;
-            transfers = await live.Engine.GetTransfersAsync(lifetime.Token);
-            if (model.Session != live) return;
-            var bytes = live.Backend.BytesFetched;
+            var roots = model.Companions.Select(f => f.Session).Prepend(live).OfType<DriveSession>().ToArray();
+            var token = lifetime.Token;
+            var snapshot = await Task.Run(async () =>
+            {
+                var lists = await Task.WhenAll(roots.Select(async s =>
+                    (s.Options.Label, await s.Engine.GetTransfersAsync(token))));
+                return (Rows: TransferDashboard.Merge(lists),
+                    Count: lists.Sum(s => (long)s.Item2.Active.Count),
+                    Speed: lists.Sum(s => s.Item2.Active.Where(t => t.Kind == TransferKind.Upload).Sum(t => t.Speed ?? 0)));
+            }, token);
+            if (closing || model.Session != live || !roots.SequenceEqual(
+                model.Companions.Select(f => f.Session).Prepend(live).OfType<DriveSession>())) return;
+            transfers = snapshot.Rows;
+            currentTransfers = snapshot.Count;
+            uploadSpeed = snapshot.Speed;
+            var states = roots.Select(s => s.Engine.Activity).ToArray();
+            sendingSteps = states.Sum(a => (long)a.Sending);
+            waitingSteps = states.Sum(a => (long)a.Waiting);
+            if (!roots.SequenceEqual(sampledRoots)) previousPoll = default;
+            sampledRoots = roots;
+            var bytes = roots.Sum(s => s.Backend.BytesFetched);
+            var interval = TimeSpan.FromMilliseconds(monitoringTransfers || currentTransfers > 0 || sendingSteps > 0 ? 400 : 950);
+            if (poll.Interval != interval) poll.Interval = interval;
             downloadSpeed = previousPoll == default ? 0 : Math.Max(0, bytes - lastBytes) / Math.Max(.05, (now - previousPoll).TotalSeconds);
             previousPoll = now;
             lastBytes = bytes;
@@ -234,18 +258,25 @@ public sealed partial class MainWindow
         meterPlaying = false;
     }
 
+    private sealed record TransferView(FontIcon Icon, TextBlock Title, TextBlock Detail, TextBlock Time, Transfer Item);
+    private readonly List<TransferView> homeRows = [], activityRows = [];
+
     private void RenderTransfers(bool force)
     {
-        string key = page + "/" + string.Join("|", transfers.Active.Concat(transfers.Recent).Select(t => $"{t.Id}:{t.State}:{t.Bytes}"));
-        var upload = transfers.Active.Where(t => t.Kind == TransferKind.Upload).Sum(t => t.Speed ?? 0);
-        TransferTitle.Text = transfers.Active.Count == 0 ? T("History") : T("Active", transfers.Active.Count);
-        TransferDetail.Text = T("Speeds", Bytes(upload), Bytes(downloadSpeed));
-        if (!force && lastRender == key) return;
-        lastRender = key;
-        StackPanel panel = page == 0 ? RecentRows : TransferRows;
-        panel.Children.Clear();
-        foreach (var item in transfers.Active.Concat(transfers.Recent).Take(page == 0 ? 4 : 150))
+        var count = transfers.Active.Count == 0 ? 0 : Math.Max(currentTransfers, transfers.Active.Count);
+        var title = count == 0 ? null : T("Active", count);
+        var summary = model.Session != null && (sendingSteps > 0 || waitingSteps > 0)
+            ? T("TransferWork", sendingSteps, waitingSteps) : null;
+        TransferTitle.Text = title != null && summary != null ? $"{title}  ·  {summary}" : title ?? summary ?? T("History");
+        RecentHeading.Text = title ?? T("Recent");
+        TransferDetail.Text = T("Speeds", Bytes(count > 0 ? uploadSpeed : 0), Bytes(downloadSpeed));
+        var panel = page == 0 ? RecentRows : TransferRows;
+        var views = page == 0 ? homeRows : activityRows;
+        int i = 0;
+        foreach (var item in transfers.Active.Concat(transfers.Recent).Take(page == 0 ? 4 : TransferLog.Capacity))
         {
+            int index = i++;
+            if (!force && index < views.Count && views[index].Item == item) continue;
             bool up = item.Kind == TransferKind.Upload;
             string description = T(item.State switch
             {
@@ -254,13 +285,46 @@ public sealed partial class MainWindow
                 TransferState.Active => up ? "Uploading" : "Downloading",
                 _ => up ? "Uploaded" : "Downloaded"
             });
-            string amount = item.Bytes is { } count && item.State == TransferState.Active
-                ? $"{Bytes(count)} / {Bytes(item.Size)}" : Bytes(item.Size);
-            Row(panel, up ? "\uE898" : "\uE896", item.Name, $"{description}  ·  {amount}",
-                new TextBlock { Text = item.Time.LocalDateTime.ToString("t", Culture), Style = (Style)Application.Current.Resources["Muted"], VerticalAlignment = VerticalAlignment.Center },
-                item.State == TransferState.Failed ? "StatusAmber" : up ? "StatusBlue" : "StatusGreen", item.Path);
+            string amount = item.Bytes is { } transferred && item.State == TransferState.Active
+                ? $"{Bytes(transferred)} / {Bytes(item.Size)}" : Bytes(item.Size);
+            var glyph = up ? "\uE898" : "\uE896";
+            var color = item.State == TransferState.Failed ? "StatusAmber" : up ? "StatusBlue" : "StatusGreen";
+            var detail = $"{description}  ·  {amount}";
+            if (page == 1 && item.Folder.Length > 0) detail += "  ·  " + item.Folder;
+            var time = item.Time.LocalDateTime.ToString("t", Culture);
+            if (index == views.Count)
+            {
+                if (index == 0) panel.Children.Clear();
+                var end = new TextBlock { Text = time, Style = (Style)Application.Current.Resources["Muted"], VerticalAlignment = VerticalAlignment.Center };
+                var row = Row(panel, glyph, item.Name, detail, end, color, item.Path);
+                views.Add(new(row.Icon, row.Title, row.Detail!, end, item));
+                continue;
+            }
+            var view = views[index];
+            if (view.Item.Path != item.Path)
+            {
+                view.Title.Text = item.Name;
+                ToolTipService.SetToolTip(view.Title, item.Path);
+            }
+            if (view.Item.Kind != item.Kind || view.Item.State != item.State)
+            {
+                view.Icon.Glyph = glyph;
+                view.Icon.Foreground = (Brush)Application.Current.Resources[color];
+            }
+            if (view.Detail.Text != detail) view.Detail.Text = detail;
+            if (view.Time.Text != time) view.Time.Text = time;
+            views[index] = view with { Item = item };
         }
-        if (panel.Children.Count == 0)
+        while (views.Count > i)
+        {
+            views.RemoveAt(views.Count - 1);
+            panel.Children.RemoveAt(panel.Children.Count - 1);
+            if (views.Count > 0) panel.Children.RemoveAt(panel.Children.Count - 1);
+        }
+        if (i == 0 && (force || panel.Children.Count == 0))
+        {
+            panel.Children.Clear();
             Row(panel, "\uE8B1", T("NoActivity"), T(model.Profile == null ? "StartFirst" : "NoActivityText"));
+        }
     }
 }

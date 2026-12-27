@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using OpenCfDrive.Core.Control;
+using KittyDrive.Sync;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Storage;
 using Xunit.Abstractions;
@@ -9,6 +11,34 @@ namespace OpenCfDrive.Tests;
 // Only a temporary database is created. No sync roots, placeholders or network requests.
 public sealed class MetadataScaleTests(ITestOutputHelper output)
 {
+    [Fact]
+    public void ActiveBeforeHistoryAcrossRoots()
+    {
+        var one = new TransferLog();
+        for (int i = 0; i < 60; i++) one.Done(one.Begin(TransferKind.Upload, $"{i}.log", 10));
+        var two = new TransferLog();
+        two.Begin(TransferKind.Download, "音乐/相同 名.mp3", 20);
+        var view = TransferDashboard.Merge(("A", one.Now()), ("B", two.Now()));
+        Assert.Equal("B/音乐/相同 名.mp3", Assert.Single(view.Active).Path);
+        Assert.Equal(49, view.Recent.Count);
+        Assert.Equal("A/59.log", view.Recent[0].Path);
+    }
+
+    [SkippableFact]
+    public void FiveMillionTransferEvents()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("KITTY_SCALE_TEST") == "1", "Opt-in scale test");
+        var log = new TransferLog();
+        var timer = Stopwatch.StartNew();
+        for (int i = 1; i <= 5_000_000; i++)
+        {
+            log.Done(log.Begin(TransferKind.Upload, $"demo/{i}.log", i));
+            if (i % 10000 == 0)
+                Assert.Equal(50, TransferDashboard.Merge(("Demo", log.Now())).Recent.Count);
+        }
+        output.WriteLine($"5M transfer events, 500 snapshots, {timer.Elapsed.TotalSeconds:F2}s");
+    }
+
     [SkippableFact]
     public void FiveMillionObjectIds()
     {

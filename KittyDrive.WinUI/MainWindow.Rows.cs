@@ -12,7 +12,7 @@ namespace KittyDrive.WinUI;
 
 public sealed partial class MainWindow
 {
-    private static void Row(StackPanel list, string glyph, string text, string? detail = null, FrameworkElement? end = null,
+    private static (FontIcon Icon, TextBlock Title, TextBlock? Detail) Row(StackPanel list, string glyph, string text, string? detail = null, FrameworkElement? end = null,
         string? color = null, string? hint = null)
     {
         var resources = Application.Current.Resources;
@@ -30,8 +30,9 @@ public sealed partial class MainWindow
         var title = new TextBlock { Text = text, TextTrimming = TextTrimming.CharacterEllipsis };
         body.Children.Add(title);
         ToolTipService.SetToolTip(title, hint ?? text);
+        TextBlock? subtitle = null;
         if (!string.IsNullOrEmpty(detail))
-            body.Children.Add(new TextBlock { Text = detail, Style = (Style)resources["Muted"] });
+            body.Children.Add(subtitle = new TextBlock { Text = detail, Style = (Style)resources["Muted"], TextTrimming = TextTrimming.CharacterEllipsis });
         row.Children.Add(body);
         if (end != null)
         {
@@ -39,6 +40,7 @@ public sealed partial class MainWindow
             row.Children.Add(end);
         }
         list.Children.Add(row);
+        return (icon, title, subtitle);
     }
 
     private void RenderProtection(DriveSession? live, bool force)

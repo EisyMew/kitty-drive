@@ -36,12 +36,13 @@ public sealed partial class MainWindow
         if (test) File.AppendAllText(Path.Combine(model.Home, "action-failure.txt"), ex.ToString());
     }
 
-    private async Task RunAsync(string title, Func<CancellationToken, Task> job, bool cancelable = false)
+    private async Task RunAsync(string title, Func<CancellationToken, Task> job, bool cancelable = false, bool monitorTransfers = false)
     {
         if (operation != null || closing || dialogOpen || (!test && !model.NoticeAccepted)) return;
         Message.IsOpen = false;
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         operation = cancel;
+        monitoringTransfers = monitorTransfers;
         TopNote.Text = T(title);
         bool showTask = page != 0 || model.Session == null || title != "Checking";
         if (!showTask) TopNote.Text = "";
@@ -62,6 +63,7 @@ public sealed partial class MainWindow
         finally
         {
             operation = null;
+            monitoringTransfers = false;
             PageHost.IsHitTestVisible = true;
             Scroller.IsTabStop = true;
             CancelAction.Visibility = TaskProgress.Visibility = Working.Visibility = Visibility.Collapsed;
@@ -102,6 +104,9 @@ public sealed partial class MainWindow
         problem = null;
         lastBytes = 0;
         previousPoll = default;
+        sampledRoots = [];
+        currentTransfers = sendingSteps = waitingSteps = 0;
+        uploadSpeed = 0;
         Navigation.SelectedItem = HomeTab;
         InvalidatePreview();
         await SampleAsync(refresh: true);
@@ -117,8 +122,8 @@ public sealed partial class MainWindow
         await Task.Run(() => live.CheckNowAsync(ct), ct);
         foreach (var folder in model.Companions)
             if (folder.Session is { } extra) await Task.Run(() => extra.CheckNowAsync(ct), ct);
-        await SampleAsync(true);
-    });
+        await SampleAsync();
+    }, monitorTransfers: true);
 
     private Task ToggleAsync() => model.Session == null ? ResumeAsync() : RunAsync("PausedAction", async _ =>
     {

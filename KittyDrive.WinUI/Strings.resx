@@ -299,4 +299,7 @@
   <data name="SimilarAudio" xml:space="preserve"><value>Matching audio sample. Tags or artwork may differ. Compare local “{0}” with cloud “{1}”.</value></data>
   <data name="AudioLimit" xml:space="preserve"><value>Preview samples up to 64 cloud tracks. Some audio was not compared. Review the list.</value></data>
   <data name="InvalidNames" xml:space="preserve"><value>Skipped {0} unsupported cloud names. Other files keep syncing. Local deletions from these listings are on hold. Rename the items in the cloud.</value></data>
+  <data name="MenuCompat" xml:space="preserve"><value>Disable the Google Drive context menu extension</value></data>
+  <data name="MenuScope" xml:space="preserve"><value>Use only for slow menus. Google commands may disappear in all folders for this Windows user. Sync services are unchanged. Turn off to restore before uninstalling. You may need to sign back in to Windows.</value></data>
+  <data name="TransferWork" xml:space="preserve"><value>Send operations left {0:N0} · Waiting {1:N0}</value></data>
 </root>

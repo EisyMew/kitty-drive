@@ -1,4 +1,5 @@
 #if DEBUG
+using OpenCfDrive.Core.Control;
 using System.Globalization;
 using System.Runtime.InteropServices.WindowsRuntime;
 using KittyDrive.Sync.Host;
@@ -181,6 +182,29 @@ public sealed partial class MainWindow
             await CaptureAsync("drive");
             Navigation.SelectedItem = ActivityTab;
             await CaptureAsync("activity");
+            while (sampling) await Task.Delay(20);
+            var saved = transfers;
+            sampling = true;
+            try
+            {
+                var examples = Enumerable.Range(0, 50).Select(i => new Transfer(i, i == 1 ? TransferKind.Download : TransferKind.Upload,
+                    $"Demo/Music/Track {i}.mp3", 8000000, i < 2 ? TransferState.Active : TransferState.Done,
+                    DateTimeOffset.Now, 1200000)).ToArray();
+                transfers = new(examples[..2], examples[2..]);
+                RenderTransfers(true);
+                var firstRow = activityRows[0];
+                transfers = transfers with { Active = [examples[0] with { Bytes = 4600000 }, examples[1]] };
+                RenderTransfers(false);
+                Check(activityRows.Count == 50 && ReferenceEquals(firstRow.Detail, activityRows[0].Detail)
+                    && firstRow.Detail.Text.Contains(Bytes(4600000)), "Transfer row reuse");
+                await CaptureAsync("activity-load");
+            }
+            finally
+            {
+                transfers = saved;
+                sampling = false;
+                RenderTransfers(true);
+            }
             Navigation.SelectedItem = SafetyTab;
             await CaptureAsync("protection");
             await CheckReviewInWindowAsync();

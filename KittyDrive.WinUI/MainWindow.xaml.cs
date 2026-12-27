@@ -41,7 +41,7 @@ public sealed partial class MainWindow : Window
     private DateTimeOffset nextQuota, nextCount;
     private DateTimeOffset? lastSync;
     private int tracked;
-    private string? lastRender;
+    private bool monitoringTransfers;
     private string? lastBadge;
     private string? previousSafety;
     private string? problem;
@@ -300,6 +300,7 @@ public sealed partial class MainWindow : Window
         }
         pages[page].Visibility = Visibility.Collapsed;
         page = index;
+        if (page == 4) ReadMenuPreference();
         pages[page].Visibility = Visibility.Visible;
         Scroller.ChangeView(null, 0, null, true);
         Render(force: true);

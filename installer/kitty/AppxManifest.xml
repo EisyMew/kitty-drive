@@ -7,12 +7,17 @@
   xmlns:cloudFiles2="http://schemas.microsoft.com/appx/manifest/cloudfiles/windows10/2"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   IgnorableNamespaces="virtualization uap com desktop3 cloudFiles2 rescap">
-  <Identity Name="EisyMew.KittyDrive" Publisher="CN=EisyMew" Version="0.2.34.0" ProcessorArchitecture="x64" />
+  <Identity Name="EisyMew.KittyDrive" Publisher="CN=EisyMew" Version="0.2.35.0" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>Kitty Drive</DisplayName>
     <PublisherDisplayName>EisyMew</PublisherDisplayName>
     <Logo>Assets\Kitty.png</Logo>
     <!-- The Cloud Files driver and the portable client must see the same state and placeholders. -->
+    <virtualization:RegistryWriteVirtualization>
+      <virtualization:ExcludedKeys>
+        <virtualization:ExcludedKey>HKCU\Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked</virtualization:ExcludedKey>
+      </virtualization:ExcludedKeys>
+    </virtualization:RegistryWriteVirtualization>
     <virtualization:FileSystemWriteVirtualization>
       <virtualization:ExcludedDirectories>
         <virtualization:ExcludedDirectory>$(KnownFolder:LocalAppData)\KittyDrive</virtualization:ExcludedDirectory>
