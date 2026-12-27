@@ -58,7 +58,7 @@ public sealed partial class MainWindow
 
     private async void ManualClientClick(object sender, RoutedEventArgs e)
     {
-        if (operation != null || dialogOpen || closing || model.Google.Account != null || model.Profile != null) return;
+        if (operation != null || dialogOpen || closing || model.Google.Account != null) return;
         dialogOpen = true;
         var id = new TextBox { Header = "Client ID", MaxLength = 512, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false };
         var secret = new PasswordBox { Header = "Client Secret", MaxLength = 2048, PasswordRevealMode = PasswordRevealMode.Hidden };
@@ -94,7 +94,7 @@ public sealed partial class MainWindow
             motion.OnDialogLoad(fields);
             if (await dialog.ShowAsync() == ContentDialogResult.Primary)
             {
-                ClientGuide.IsExpanded = false;
+                Fold(ClientGuide, false);
                 InvalidatePreview();
             }
         }

@@ -164,10 +164,11 @@ public sealed class KittyGoogleTests : IDisposable
         handler = _ => Task.FromResult(Json(new { changes = Array.Empty<object>(), newStartPageToken = "101" }));
         await monitor.CheckAsync(false, default);
         Assert.Null(monitor.State.Error);
+        Assert.Equal(1, syncs);
         Assert.True(monitor.HasSyncErrors);
         await monitor.CheckAsync(true, default);
         Assert.False(monitor.HasSyncErrors);
-        Assert.Equal(1, syncs);
+        Assert.Equal(2, syncs);
     }
 
     [Fact]
@@ -346,6 +347,42 @@ public sealed class KittyGoogleTests : IDisposable
         Assert.Equal(0, writes);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SignOutPreservesFilesAndBindingButRequiresClientOnRestart(bool demo)
+    {
+        var home = Path.Combine(temp, "profile");
+        var google = Path.Combine(home, "Google");
+        new GoogleLogin(google, client).ImportDesktop(TestClient);
+        File.WriteAllText(Path.Combine(google, "account.dat"), UserSecret.Protect(JsonSerializer.Serialize(
+            new GoogleGrant(new("account", "example@example.invalid", "", !demo), TestGrant))));
+        var key = Guid.NewGuid().ToString("N");
+        var root = demo ? Path.Combine(home, "Playground", key, "Files") : Path.Combine(temp, "files");
+        Directory.CreateDirectory(root);
+        var local = Path.Combine(root, "keep.txt");
+        File.WriteAllText(local, "local edits");
+        var profile = new DriveProfile(key, root, "Test", [], "folder", "account", demo, PreviewQuota: demo);
+        File.WriteAllText(Path.Combine(home, "settings.json"), JsonSerializer.Serialize(new Preferences(Drive: profile)));
+        await using (var model = new Workspace(home))
+        {
+            Assert.NotNull(model.Google.Account);
+            Assert.Equal(demo, model.UsePreviewQuota);
+            await model.SignOutAsync();
+            Assert.False(model.UsePreviewQuota);
+            Assert.Null(model.Google.Account);
+        }
+        await using var opened = new Workspace(home);
+        Assert.False(opened.Google.Configured);
+        Assert.Null(opened.Google.Account);
+        Assert.Equal(!demo, opened.Profile!.Paused);
+        Assert.Equal(root, opened.Profile.Root);
+        Assert.Equal("account", opened.Profile.AccountId);
+        Assert.Equal("local edits", File.ReadAllText(local));
+        opened.Google.ImportDesktop(ClientId, ClientSecret);
+        Assert.True(opened.Google.Configured);
+    }
+
     [Fact]
     public async Task DesktopGrantIsProtectedAndConcurrentRefreshIsShared()
     {
@@ -369,7 +406,9 @@ public sealed class KittyGoogleTests : IDisposable
         var tokens = await Task.WhenAll(Enumerable.Range(0, 15).Select(_ => storage.TokenAsync(null, default)));
         Assert.All(tokens, t => Assert.Equal("new1", t));
         Assert.Equal("new2", await storage.TokenAsync("new1", default));
-        storage.SignOut();
+        await storage.SignOutAsync();
+        Assert.False(new GoogleLogin(temp, client).Configured);
+        Assert.Null(new GoogleLogin(temp, client).Account);
         Assert.False(File.Exists(Path.Combine(temp, "account.dat")));
         await Assert.ThrowsAsync<DriveException>(() => storage.TokenAsync(null, default));
     }
@@ -596,6 +635,66 @@ public sealed class KittyGoogleTests : IDisposable
     }
 
     [Fact]
+    public async Task PollRetriesUnfinishedPassEvenAfterFeedAdvanced()
+    {
+        using var drive = Drive();
+        await drive.DescribeAsync();
+        int calls = 0;
+        var monitor = new ChangeMonitor(drive, () =>
+            ++calls == 1 ? Task.FromException(new HttpRequestException("proxy switched")) : Task.CompletedTask);
+        handler = req => Task.FromResult(HttpUtility.ParseQueryString(req.RequestUri!.Query)["pageToken"] switch
+        {
+            null => Json(new { startPageToken = "1" }),
+            "1" => Json(new { changes = new[] { new { fileId = "x", file = new { parents = new[] { Root } } } }, newStartPageToken = "2" }),
+            _ => Json(new { changes = Array.Empty<object>(), newStartPageToken = "3" })
+        });
+        await monitor.CheckAsync(false, default);
+        await monitor.CheckAsync(false, default);
+        Assert.Equal("Offline", monitor.State.Error);
+        await monitor.CheckAsync(false, default);
+        await monitor.CheckAsync(false, default);
+        Assert.Null(monitor.State.Error);
+        Assert.Equal(2, calls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LostRenameReplyRequiresSameIdAtDestination(bool sameId)
+    {
+        using var drive = Drive();
+        entries["old.mp3"] = FileRow("song", "old.mp3");
+        handler = req =>
+        {
+            if (req.Method == HttpMethod.Patch)
+            {
+                entries.TryRemove("old.mp3", out _);
+                entries["新歌.mp3"] = FileRow(sameId ? "song" : "other", "新歌.mp3");
+                throw new HttpRequestException("lost reply");
+            }
+            Assert.Equal("/drive/v3/files/song", req.RequestUri!.AbsolutePath);
+            return Task.FromResult(Json(FileRow("song", "新歌.mp3")));
+        };
+        var rename = drive.MoveFileAsync("", "old.mp3", "新歌.mp3");
+        if (sameId) await rename;
+        else await Assert.ThrowsAsync<DriveException>(() => rename);
+        Assert.Equal(1, writes);
+    }
+
+    [Fact]
+    public async Task RejectsWrongUploadChecksumEvenAtSameLength()
+    {
+        using var drive = Drive();
+        var path = Path.Combine(temp, "song.mp3");
+        await File.WriteAllTextAsync(path, "music");
+        handler = req => Task.FromResult(req.Method == HttpMethod.Post
+            ? new HttpResponseMessage(HttpStatusCode.OK) { Headers = { Location = new Uri(DriveTransport.Upload + "?upload_id=music") } }
+            : Json(FileRow("song", "song.mp3", 5)));
+        var error = await Assert.ThrowsAsync<DriveException>(() => drive.UploadFileAsync("", "", path));
+        Assert.Equal("Changed", error.Code);
+    }
+
+    [Fact]
     public async Task ResumableUploadRecoversLostAcknowledgment()
     {
         using var drive = Drive();
@@ -632,7 +731,7 @@ public sealed class KittyGoogleTests : IDisposable
             }
             Assert.Equal(GoogleDrive.ChunkSize, range.From);
             Assert.True(body.AsSpan().SequenceEqual(bytes.AsSpan(GoogleDrive.ChunkSize)));
-            return Json(FileRow("new", "sample.bin", bytes.Length));
+            return Json(FileRow("new", "sample.bin", bytes.Length, digest: Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))));
         };
         await drive.UploadFileAsync("", "", file);
         Assert.Equal(4, requests);

@@ -32,7 +32,10 @@ public sealed record LocalChange(
     SyncRootConnection.RenameSource? Source = null,
     long JournalId = 0,
     DateTimeOffset RecordedAt = default,
-    bool BeforeStart = false);
+    bool BeforeStart = false)
+{
+    internal long? LastRepeat { get; init; }
+}
 
 /// <summary>An item that was moved with the folder it is in (see <see cref="LocalChanges.MovedWithFolders"/>).</summary>
 public sealed record MovedItem(string From, string To, string RemotePath, long FileId);
@@ -51,6 +54,8 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly object _gate = new();
     private readonly List<LocalChange> _changes = [];
+    // Appends preserve positions. Only Complete compacts the ordered queue.
+    private Dictionary<string, int> _written = new(StringComparer.OrdinalIgnoreCase);
     private long _seq;
 
     /// <summary>After every change recorded: the cue for a local run.</summary>
@@ -84,22 +89,41 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     /// keeps its place but is numbered anew: a run already sending it must
     /// not finish this one too (an edit saved while the file was uploaded).
     /// </summary>
-    public void Changed(string localPath)
+    public void Changed(string localPath) => RecordWrite(localPath, false);
+
+    // Refresh the sequence under the same lock as Complete. A run holding
+    // the previous sequence must never acknowledge the newer write.
+    internal bool RepeatWrite(string localPath) => RecordWrite(localPath, true);
+
+    internal bool StillWriting(string path)
+    {
+        lock (_gate)
+            return _written.TryGetValue(path, out var i) && _changes[i].LastRepeat is { } at &&
+                _time.GetElapsedTime(at) < SyncScheduler.LocalChangeDelay;
+    }
+
+    private bool RecordWrite(string localPath, bool existingOnly)
     {
         lock (_gate)
         {
-            var index = _changes.FindIndex(c => c.Kind == LocalChangeKind.Changed && Same(c.LocalPath, localPath));
-            if (index < 0)
+            if (!_written.TryGetValue(localPath, out int index))
             {
+                if (existingOnly) return false;
+                _written.Add(localPath, _changes.Count);
                 _changes.Add(new LocalChange(++_seq, LocalChangeKind.Changed, localPath, RecordedAt: _time.GetUtcNow()));
             }
             else
             {
-                _changes[index] = _changes[index] with { Seq = ++_seq };
+                _changes[index] = _changes[index] with
+                {
+                    Seq = ++_seq,
+                    LastRepeat = existingOnly ? _time.GetTimestamp() : _changes[index].LastRepeat
+                };
             }
         }
 
         Recorded?.Invoke();
+        return true;
     }
 
     /// <summary>
@@ -254,7 +278,18 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
         {
             var seqs = done.Select(c => c.Seq).ToHashSet();
             var finished = _changes.Where(c => seqs.Contains(c.Seq)).ToList();
-            _changes.RemoveAll(c => seqs.Contains(c.Seq));
+            if (_changes.RemoveAll(c => seqs.Contains(c.Seq)) != 0)
+            {
+                if (_written.Count > 8192 && _changes.Count < _written.Count / 4)
+                    _written = new(StringComparer.OrdinalIgnoreCase);
+                else
+                    _written.Clear();
+                for (int i = 0; i < _changes.Count; i++)
+                    if (_changes[i].Kind == LocalChangeKind.Changed)
+                        _written.Add(_changes[i].LocalPath, i);
+                if (_changes.Capacity > 8192 && _changes.Count < _changes.Capacity / 4)
+                    _changes.TrimExcess();
+            }
             journal.AddRange(finished
                 .Where(c => c.JournalId != 0 && !_changes.Any(other => other.JournalId == c.JournalId))
                 .Select(c => c.JournalId)

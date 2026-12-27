@@ -195,6 +195,11 @@ public sealed class SyncScheduler : IDisposable
         }
     }
 
+    internal Task Drained
+    {
+        get { lock (_gate) return _worker ?? Task.CompletedTask; }
+    }
+
     public void Dispose()
     {
         lock (_gate)
@@ -205,6 +210,8 @@ public sealed class SyncScheduler : IDisposable
             }
 
             _stopping.Cancel();
+            _next?.TrySetResult();
+            _next = null;
         }
 
         _timer.Dispose();

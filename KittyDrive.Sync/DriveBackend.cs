@@ -64,11 +64,32 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
     public Task<bool> SeesLocalFilesAsync(CancellationToken cancellationToken = default) => Task.FromResult(true);
     public Task<IReadOnlyDictionary<string, (long Bytes, double Speed)>> GetUploadProgressAsync(CancellationToken cancellationToken = default) =>
         Task.FromResult<IReadOnlyDictionary<string, (long Bytes, double Speed)>>(transfers.ToDictionary());
+    // Keep one bounded read in flight. Avoid a thread-pool round trip per
+    // 4 KiB of large files while retaining cancellation between chunks.
+    internal static async Task<byte[]> HashStreamAsync(FileStream file, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (file.Length < 65536) return await SHA256.HashDataAsync(file, ct).ConfigureAwait(false);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(256 * 1024);
+        try
+        {
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                int n = await file.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false);
+                if (n == 0) return hash.GetHashAndReset();
+                hash.AppendData(buffer, 0, n);
+            }
+        }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
+    }
+
     public async Task<string?> HashLocalFileAsync(string localPath, string hashType, CancellationToken cancellationToken = default)
     {
         if (!hashType.Equals("sha256", StringComparison.OrdinalIgnoreCase)) return null;
         await using var file = File.Open(localPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        return Convert.ToHexString(await SHA256.HashDataAsync(file, cancellationToken).ConfigureAwait(false));
+        return Convert.ToHexString(await HashStreamAsync(file, cancellationToken).ConfigureAwait(false));
     }
 
     public async Task<IReadOnlyList<CloudItem>> ListDirectoryAsync(string remotePath, string relativeDirectory, ListingOptions options, CancellationToken cancellationToken = default)

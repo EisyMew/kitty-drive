@@ -24,7 +24,7 @@ public sealed partial class MainWindow : Window
     private readonly CancellationTokenSource lifetime = new();
     private readonly FrameworkElement[] pages;
     private readonly NavigationViewItem[] tabs;
-    private readonly string[] headings = ["Overview", "Activity", "Safety", "Connection", "Settings"];
+    private readonly string[] headings = ["Overview", "Activity", "Connection", "Safety", "Settings"];
     private readonly TrayIcon? tray;
     private readonly ExplorerStatus explorer;
     private CancellationTokenSource? operation;
@@ -57,7 +57,7 @@ public sealed partial class MainWindow : Window
         this.test = test;
         InitializeComponent();
         ProductVersion.Text = "Kitty Drive  ·  " + typeof(MainWindow).Assembly.GetName().Version?.ToString(3);
-        ClientGuide.IsExpanded = !model.Google.Configured;
+        InitSections();
         explorer = new ExplorerStatus(() => DispatcherQueue.TryEnqueue(BringToFront));
         try { explorer.Register(); }
         catch (Exception) when (!test) { /* A portable copy can run without the package extension. */ }
@@ -75,9 +75,10 @@ public sealed partial class MainWindow : Window
             presenter.PreferredMinimumWidth = Math.Min((int)(685 * scale), area.Width);
             presenter.PreferredMinimumHeight = Math.Min((int)(510 * scale), area.Height);
         }
-        pages = [OverviewPage, ActivityPage, SafetyPage, ConnectionPage, SettingsPage];
-        tabs = [HomeTab, ActivityTab, SafetyTab, DriveTab, SettingsTab];
+        pages = [OverviewPage, ActivityPage, ConnectionPage, SafetyPage, SettingsPage];
+        tabs = [HomeTab, ActivityTab, DriveTab, SafetyTab, SettingsTab];
         var options = model.Settings;
+        LoadProxy();
         Navigation.SelectedItem = HomeTab;
         Languages.SelectedIndex = options.Language switch { "zh-Hans" => 1, "en" => 2, _ => 0 };
         Backdrops.SelectedIndex = options.Backdrop switch { "acrylic" => 0, "mica" => 1, _ => 2 };
@@ -91,7 +92,12 @@ public sealed partial class MainWindow : Window
             tray?.Check();
             TrayHelp.Text = T(tray is { Active: false } ? "TrayUnavailable" : "TrayHelp");
             if (!closing && tray is { Active: false } && !AppWindow.IsVisible) BringToFront();
+            if (handoffPending && TryBackground()) return;
             await SampleAsync();
+        };
+        AppWindow.Changed += (_, change) =>
+        {
+            if (change.DidVisibilityChange || change.DidPresenterChange || change.DidSizeChange) RefreshMascot();
         };
         AppWindow.Closing += Closing;
         Closed += (_, _) => { motion.Reset(); tray?.Dispose(); explorer.Dispose(); lifetime.Cancel(); poll.Stop(); };
@@ -100,7 +106,7 @@ public sealed partial class MainWindow : Window
             if (loaded) return;
             loaded = true;
             motion.Enter(Hero);
-            motion.Pop(Kitty);
+            RefreshMascot();
         };
         updating = false;
         ApplySettings(false);
@@ -182,6 +188,7 @@ public sealed partial class MainWindow : Window
             Activate();
             return;
         }
+        if (Environment.GetCommandLineArgs().Contains("--settings")) Navigation.SelectedItem = SettingsTab;
         if (background && tray is { Active: true }) AppWindow.Hide();
         else Activate();
         StartSession();
@@ -193,8 +200,23 @@ public sealed partial class MainWindow : Window
         if (model.Profile is { Paused: false }) DispatcherQueue.TryEnqueue(async () => await ResumeAsync());
     }
 
+    private bool handoffPending;
+
+    private bool TryBackground()
+    {
+        if (closing || operation != null || dialogOpen || sampling || review != null || !model.NoticeAccepted) return false;
+        var sessions = model.Companions.Select(f => f.Session).Prepend(model.Session).OfType<DriveSession>();
+        if (sessions.Any(s => s.Engine.Activity is { Busy: true } or { Looking: true } or { Unsent: true } ||
+            s.Engine.Activity.Waiting > 0 || s.Policy.Waiting.Length > 0)) return false;
+        handoffPending = false;
+        if (!BackgroundHost.StartAfterExit("--background")) return false;
+        _ = QuitAsync();
+        return true;
+    }
+
     internal void BringToFront()
     {
+        handoffPending = false;
         if (closing) return;
         if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
             presenter.Restore();
@@ -210,7 +232,12 @@ public sealed partial class MainWindow : Window
         args.Cancel = true;
         if (closing) return;
         if (!model.NoticeAccepted || !model.Settings.ToTray) _ = QuitAsync();
-        else if (tray is { Active: true }) AppWindow.Hide();
+        else if (tray is { Active: true })
+        {
+            AppWindow.Hide();
+            handoffPending = true;
+            TryBackground();
+        }
         else DispatcherQueue.TryEnqueue(OfferMinimize);
     }
 
@@ -272,7 +299,7 @@ public sealed partial class MainWindow : Window
         Scroller.ChangeView(null, 0, null, true);
         Render(force: true);
         motion.Enter(pages[page], false, direction);
-        if (page == 3 && !test) _ = LoadLegacyAsync();
+        if (page == 2 && !test) _ = LoadLegacyAsync();
         if (page == 0 && quota?.Ratio != null) motion.Meter(SpaceBar, quota.Ratio.Value * 100, true);
     }
 
@@ -289,6 +316,7 @@ public sealed partial class MainWindow : Window
     {
         ArtBox.Visibility = Show(width > (Chinese ? 605 : 710));
         ArtBox.Width = width < 780 ? 165 : 215;
+        RefreshMascot();
         Hero.Padding = new Thickness(width < 610 ? 15 : 25, 20, width < 610 ? 15 : 25, 20);
         SyncLabel.Visibility = Show(width > 580);
     }
@@ -314,6 +342,11 @@ public sealed partial class MainWindow : Window
         var language = Languages.SelectedIndex switch { 1 => "zh-Hans", 2 => "en", _ => "system" };
         var theme = Themes.SelectedIndex switch { 1 => "light", 2 => "dark", _ => "system" };
         Change(language);
+        Navigation.OpenPaneLength = Chinese ? 148 : 182;
+        ProxyAddress.Header = T("ProxyAddressLabel");
+        AutomationProperties.SetName(ProxyChoices, T("ProxyModeTitle"));
+        ProxyResult.Visibility = Visibility.Collapsed;
+        foreach (var pair in sections) LabelSection(pair.Key);
         Shell.Language = Chinese ? "zh-CN" : "en-US";
         appearancePending = false;
         Shell.RequestedTheme = theme switch { "light" => ElementTheme.Light, "dark" => ElementTheme.Dark, _ => ElementTheme.Default };

@@ -57,7 +57,7 @@ public sealed partial class MainWindow
         try
         {
             CloudCapacity? capacity;
-            if (model.Profile is { Demo: true, PreviewQuota: true } preview)
+            if (model.UsePreviewQuota && model.Profile is { } preview)
             {
                 if (model.Google.Account?.Id != preview.AccountId) throw new DriveException("WrongAccount");
                 capacity = await model.Google.ReadCapacityAsync(time.Token);
@@ -120,20 +120,22 @@ public sealed partial class MainWindow
             StatusTitle.Text = currentLabel;
             if (loaded && status != lastBadge)
             {
-                motion.Enter(StatusTitle);
-                motion.Pop(RoundBadge);
+                if (!BusyPose(lastBadge) && !BusyPose(status))
+                {
+                    motion.Enter(StatusTitle);
+                    motion.Pop(RoundBadge);
+                }
             }
             lastBadge = status;
         }
         bool warning = status is "NeedsHelp" or "ReviewNeeded" or "Offline";
-        RoundBadge.Background = new SolidColorBrush(warning ? Windows.UI.Color.FromArgb(255, 209, 118, 15)
-            : status is "Ready" or "Welcome" ? Windows.UI.Color.FromArgb(255, 14, 165, 113) : Windows.UI.Color.FromArgb(255, 54, 117, 224));
-        RoundIcon.Glyph = warning ? "\uE7BA" : status switch
+        if (!BusyPose(status))
         {
-            "Paused" => "\uE769", "Ready" or "Welcome" => "\uE73E", _ => "\uE895"
-        };
-        motion.Spin(RoundIcon, RoundIcon.Glyph == "\uE895" && page == 0);
-        motion.Float(Kitty, working && page == 0);
+            RoundBadge.Background = new SolidColorBrush(warning ? Windows.UI.Color.FromArgb(255, 209, 118, 15)
+                : status == "Paused" ? Windows.UI.Color.FromArgb(255, 54, 117, 224) : Windows.UI.Color.FromArgb(255, 14, 165, 113));
+            RoundIcon.Glyph = warning ? "\uE7BA" : status == "Paused" ? "\uE769" : "\uE73E";
+        }
+        RefreshMascot();
         motion.Spin(SyncIcon, working && page == 0);
 
         StatusKicker.Text = drive == null ? T("OnDemand") : drive.Demo ? T("Demo") : "Google Drive";
@@ -152,7 +154,7 @@ public sealed partial class MainWindow
         PauseIcon.Glyph = live == null ? "\uE768" : "\uE769";
         PauseLabel.Text = T(live == null ? "Resume" : "Pause");
         ReloadSpace.IsEnabled = live != null && !busy;
-        SpaceHeading.Text = T(drive is { Demo: true, PreviewQuota: true } ? "PreviewLabel" : drive?.Demo == true ? "LabQuota" : "GoogleQuota");
+        SpaceHeading.Text = T(model.UsePreviewQuota ? "PreviewLabel" : drive?.Demo == true ? "LabQuota" : "GoogleQuota");
         SpaceBar.Visibility = Show(quota?.Ratio != null);
         if (quota?.Ratio is { } ratio)
         {
@@ -175,11 +177,37 @@ public sealed partial class MainWindow
         };
         // Explorer sizes the flyout to its longest label. Leave the detailed breakdown in the app.
         var storage = quota is { Total: > 0 } space
-            ? T(drive is { Demo: true, PreviewQuota: true } ? "ExplorerPreviewQuota" : "ExplorerQuota",
+            ? T(model.UsePreviewQuota ? "ExplorerPreviewQuota" : "ExplorerQuota",
                 Bytes(space.Used), Bytes(space.Total.Value), Bytes(space.Remaining!.Value))
             : SpaceDetail.Text;
-        explorer.Update(drive == null ? null : new ExplorerSnapshot(DrivePolicy.ShellId(drive.Root),
-            providerState, currentLabel, T("Show"), quota, storage));
+        if (drive == null) explorer.Update();
+        else
+        {
+            var main = new ExplorerSnapshot(DrivePolicy.ShellId(drive.Root),
+                providerState, currentLabel, T("Show"), quota, storage);
+            var snapshots = new List<ExplorerSnapshot> { main };
+            var titles = new List<string>();
+            foreach (var folder in model.Companions)
+            {
+                var root = folder.Root;
+                var extra = folder.Session;
+                var work = extra?.Engine.Activity ?? SyncActivity.None;
+                var reviewPending = extra?.Policy.Waiting.Length > 0;
+                var error = extra?.CheckError != null || extra?.HasSyncErrors == true || work.Failing + work.Conflicts > 0;
+                var (state, label) = extra == null
+                    ? live == null ? (StorageProviderState.Paused, "Paused") : (StorageProviderState.Error, "NeedsHelp")
+                    : reviewPending ? (StorageProviderState.Warning, "ReviewNeeded")
+                    : error ? (StorageProviderState.Error, "NeedsHelp")
+                    : !extra.Engine.IsOnline ? (StorageProviderState.Offline, "Offline")
+                    : work.Busy || work.Unsent || work.Looking ? (StorageProviderState.Syncing, "Syncing")
+                    : (StorageProviderState.InSync, "Ready");
+                snapshots.Add(main with { RootId = DrivePolicy.ShellId(root), State = state, Label = T(label) });
+                titles.Add(root + "  ·  " + T(label));
+                pending |= reviewPending || error;
+            }
+            explorer.Update(snapshots.ToArray());
+            if (page == 2 || force) RenderFolders(titles);
+        }
         tray?.Update(drive == null ? T("NotConnected") : currentLabel, SpaceFree.Text, drive != null, live != null, busy);
         SafetyTab.InfoBadge = pending || issue != null || activity.Conflicts + activity.Failing > 0
             ? SafetyTab.InfoBadge ?? new InfoBadge() : null;
@@ -191,8 +219,8 @@ public sealed partial class MainWindow
             Row(GuideRows, "\uE840", T("Pinned"), T("PinHelp"), color: "StatusGreen");
         }
         if (page == 0 || page == 1) RenderTransfers(force);
-        if (page == 2) RenderProtection(live, force);
-        if (page == 3 || force) RenderSetup();
+        if (page == 3) RenderProtection(live, force);
+        if (page == 2 || force) RenderSetup();
     }
 
     private bool meterPlaying;

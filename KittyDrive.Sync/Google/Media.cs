@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -99,6 +100,8 @@ public sealed partial class GoogleDrive
         }
         var method = current == null ? HttpMethod.Post : HttpMethod.Patch;
         var url = DriveTransport.Upload + (current == null ? "" : "/" + current.Id) + "?" + Query + "&uploadType=";
+        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        long hashed = 0;
         if (version.Length == 0)
         {
             using var empty = await api.SendAsync(() =>
@@ -134,6 +137,15 @@ public sealed partial class GoogleDrive
             {
                 file.Position = offset;
                 await file.ReadExactlyAsync(chunk.AsMemory(0, count), ct).ConfigureAwait(false);
+                // A partial acknowledgement may rewind the next chunk. Hash
+                // only the new suffix, never bytes sent twice after a retry.
+                if (offset > hashed) throw new DriveException("Range");
+                if (offset + count > hashed)
+                {
+                    int skip = (int)(hashed - offset);
+                    digest.AppendData(chunk, skip, count - skip);
+                    hashed = offset + count;
+                }
                 if (offset + count == version.Length)
                 {
                     if (LocalFileVersion.Of(file.SafeFileHandle) != version) throw new DriveException("FileBusy");
@@ -174,6 +186,7 @@ public sealed partial class GoogleDrive
                         throw new DriveException("Range");
                     next = last + 1;
                 }
+                if (next > hashed) throw new DriveException("Range");
                 if (!probe && (next > offset + count || next <= offset && ++failures > 3)) throw new DriveException("Range");
                 if (next > offset) failures = 0;
                 offset = next;
@@ -188,6 +201,9 @@ public sealed partial class GoogleDrive
             Node sent = Decode(await DriveTransport.ParseAsync(response, ct).ConfigureAwait(false));
             if (sent.Name != Path.GetFileName(path) || sent.ParentId != parent.Id || sent.Size != version.Length ||
                 current != null && current.Id != sent.Id) throw new DriveException("Changed");
+            if (hashed != version.Length || sent.Sha256 != null &&
+                !string.Equals(sent.Sha256, Convert.ToHexString(digest.GetHashAndReset()), StringComparison.OrdinalIgnoreCase))
+                throw new DriveException("Changed");
             Remember(path, sent);
             observed[path] = new(sent.Id, sent.Version);
             progress(sent.Size);

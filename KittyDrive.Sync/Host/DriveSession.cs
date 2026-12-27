@@ -33,7 +33,7 @@ public sealed class DriveSession : IAsyncDisposable
     public string? CheckError => monitor.State.Error;
     public bool HasSyncErrors => monitor.HasSyncErrors;
     public Task CheckNowAsync(CancellationToken ct) => monitor.CheckAsync(true, ct);
-    public int Tracked => new SqliteMetadataStore(Options.StateFile).Count();
+    public int Tracked => Engine.TrackedCount();
 
     private DriveSession(SessionOptions options, IKittyBackend backend, FileStream lease, DrivePolicy policy, Action<string>? log)
     {
@@ -43,7 +43,12 @@ public sealed class DriveSession : IAsyncDisposable
         singleton = lease;
         Engine = new CloudSyncEngine(options.Folder, backend.RemoteKey, null, options.StateFile, log, driveName: options.Label,
             windows: new ExplorerWindows(log), reads: new FolderReads(log), backend: backend, policy: policy);
-        monitor = new ChangeMonitor(backend, Engine.SyncNowAsync);
+        monitor = new ChangeMonitor(backend, async () =>
+        {
+            await Engine.SyncNowAsync().ConfigureAwait(false);
+            // A scheduler pass can return normally after the server went offline.
+            if (!Engine.IsOnline) throw new DriveException("Offline");
+        });
         Engine.ProblemReported += message =>
         {
             monitor.ReportSyncIssue();
@@ -69,8 +74,9 @@ public sealed class DriveSession : IAsyncDisposable
         var rules = new DrivePolicy(options.Exclusions, options.DeleteThreshold);
         if (approved is not null)
         {
-            if (!approved.CanAttach || approved.Remote != backend.RemoteKey ||
-                !approved.SameContents(await Intake.InspectAsync(root, backend, rules, ct: ct).ConfigureAwait(false)))
+            if (!approved.CanAttach || approved.Remote != backend.RemoteKey) throw new DriveException("ReviewAgain");
+            using var check = await Intake.InspectAsync(root, backend, rules, ct: ct).ConfigureAwait(false);
+            if (!approved.SameContents(check))
                 throw new DriveException("ReviewAgain");
         }
 

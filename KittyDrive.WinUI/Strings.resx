@@ -81,6 +81,12 @@
   <data name="ImportClient" xml:space="preserve"><value>Import client JSON</value></data>
   <data name="ClientMissing" xml:space="preserve"><value>Use your own Google Cloud desktop client.</value></data>
   <data name="ClientReady" xml:space="preserve"><value>Desktop client ready. Choose a sign-in option.</value></data>
+  <data name="LogoutTitle" xml:space="preserve"><value>Sign out of Google in Kitty Drive?</value></data>
+  <data name="LogoutLocal" xml:space="preserve"><value>Downloaded files stay on this PC. Signing out does not delete local or Google Drive files.</value></data>
+  <data name="LogoutDemo" xml:space="preserve"><value>Downloaded files stay on this PC. No cloud files will be deleted. Local simulation continues and storage switches to disk space.</value></data>
+  <data name="LogoutDrive" xml:space="preserve"><value>Google sync will pause. Downloaded files stay on this PC and cloud files will not be deleted. To open online-only files, sign back in with the same account and resume sync.</value></data>
+  <data name="LogoutKeys" xml:space="preserve"><value>Kitty Drive will remove its saved tokens, Client ID and Client Secret from this PC. To sign in again, import the client JSON or enter both credentials again.</value></data>
+  <data name="ReconnectDrive" xml:space="preserve"><value>Import your client credentials and sign back in with the same Google account to resume sync.</value></data>
   <data name="Logout" xml:space="preserve"><value>Sign out</value></data>
   <data name="SignInRead" xml:space="preserve"><value>Sign in for read-only preview</value></data>
   <data name="SignInWrite" xml:space="preserve"><value>Authorize two-way sync</value></data>
@@ -88,7 +94,7 @@
   <data name="ReadGranted" xml:space="preserve"><value>Read-only preview</value></data>
   <data name="WriteGranted" xml:space="preserve"><value>Two-way access granted</value></data>
   <data name="AccessNote" xml:space="preserve"><value>Read-only access allows viewing and downloading all Drive files. Two-way access also allows editing and deleting them. Kitty Drive syncs only the folder you confirm.</value></data>
-  <data name="SelectFolders" xml:space="preserve"><value>Choose folders</value></data>
+  <data name="SelectFolders" xml:space="preserve"><value>Set up a dedicated drive</value></data>
   <data name="CloudFolder" xml:space="preserve"><value>Google Drive folder link or ID</value></data>
   <data name="CloudHint" xml:space="preserve"><value>Paste a folder link from drive.google.com</value></data>
   <data name="LocalFolder" xml:space="preserve"><value>Local NTFS folder</value></data>
@@ -105,7 +111,7 @@
   <data name="PlanProblem" xml:space="preserve"><value>Resolve {0:N0} conflicts or protected paths before connecting. Check the list for details.</value></data>
   <data name="QuotaTooSmall" xml:space="preserve"><value>There is not enough storage for the files to upload.</value></data>
   <data name="NeedWrite" xml:space="preserve"><value>Authorize two-way sync and repeat the preview to connect.</value></data>
-  <data name="ConfirmDrive" xml:space="preserve"><value>Start syncing these folders?</value></data>
+  <data name="ConfirmDrive" xml:space="preserve"><value>Explorer will show “Kitty Drive · {1}” in the sidebar.&#10;&#10;Local location&#10;{0}&#10;&#10;This drive syncs both ways with a separate local simulator. Deletions need approval. Copies use local space. No uploads to Google.</value></data>
   <data name="ConfirmMessage" xml:space="preserve"><value>{0}&#xA;↕&#xA;{1}&#xA;&#xA;Matching files will stay on disk. Local-only files will upload. Online-only files will download when opened. Future changes sync both ways.</value></data>
   <data name="Folder" xml:space="preserve"><value>Matched folder</value></data>
   <data name="Match" xml:space="preserve"><value>Matched</value></data>
@@ -203,6 +209,7 @@
   <data name="Interrupted" xml:space="preserve"><value>A change needs attention. Open Connection to check your account.</value></data>
   <data name="Older" xml:space="preserve"><value>Showing the first {0} of {1:N0} items.</value></data>
   <data name="Dismiss" xml:space="preserve"><value>Keep waiting</value></data>
+  <data name="PossibleRename" xml:space="preserve"><value>Identical content, possible rename. Compare local “{0}” with cloud “{1}”.</value></data>
   <data name="ConflictPlan" xml:space="preserve"><value>Different content</value></data>
   <data name="LabTrash" xml:space="preserve"><value>Simulated trash</value></data>
   <data name="ShowFolder" xml:space="preserve"><value>Show in folder</value></data>
@@ -221,7 +228,7 @@
   <data name="Mica" xml:space="preserve"><value>Mica</value></data>
   <data name="MicaAlt" xml:space="preserve"><value>Mica Alt</value></data>
   <data name="PreviewShell" xml:space="preserve"><value>Test account storage in Explorer</value></data>
-  <data name="PreviewInfo" xml:space="preserve"><value>Create a sample folder in Documents under Kitty Drive Playground. Kitty Drive reads your Google storage quota and does not upload the samples.</value></data>
+  <data name="PreviewInfo" xml:space="preserve"><value>Use a Kitty Drive Playground drive in Documents. Only Google storage usage is read. No files are uploaded to Google.</value></data>
   <data name="PreviewLabel" xml:space="preserve"><value>Google storage · local test files</value></data>
   <data name="ClientSetup" xml:space="preserve"><value>Personal Google Cloud client</value></data>
   <data name="PersonalHelp" xml:space="preserve"><value>1. Use the Google account you want to sync. Choose Desktop app in Personal mode, then download the JSON or save the Client ID and Client Secret before closing the page.</value></data>
@@ -244,4 +251,46 @@
   <data name="ReadScopeHelp" xml:space="preserve"><value>Read-only — check storage and compare files without uploading, renaming or deleting. Metadata-only or per-file access does not meet the sign-in requirement.</value></data>
   <data name="WriteScopeHelp" xml:space="preserve"><value>Two-way sync — requires full Drive access. If you decline, you can still choose read-only checks. You must confirm a folder before sync starts.</value></data>
   <data name="FolderPermissionHelp" xml:space="preserve"><value>Owner and organization restrictions still apply. Uploads, renames and trash operations require the corresponding file or folder permissions. The local playground works without Google access.</value></data>
+  <data name="DetachCompanionFirst" xml:space="preserve"><value>Disconnect the other drives and in-place folders before closing the main demo drive.</value></data>
+  <data name="KeepCompanion" xml:space="preserve"><value>Choose Always keep on this device and wait for all files to download first. Disconnecting stops sync and keeps local files and simulated cloud copies.</value></data>
+  <data name="LocalFolders" xml:space="preserve"><value>Sync in place</value></data>
+  <data name="FolderHint" xml:space="preserve"><value>Keep using the original path. Sync status appears in the address bar without a new sidebar entry.</value></data>
+  <data name="AddFolder" xml:space="preserve"><value>Add folder</value></data>
+  <data name="ResumeFolders" xml:space="preserve"><value>Resume sync to add a drive or an existing folder.</value></data>
+  <data name="FolderConflict" xml:space="preserve"><value>Cannot add this folder</value></data>
+  <data name="AlreadyAdded" xml:space="preserve"><value>{0} is already a sync folder.</value></data>
+  <data name="InsideFolder" xml:space="preserve"><value>Your selection is inside the sync folder {0}. Choose a folder outside it to avoid syncing files twice.</value></data>
+  <data name="AroundFolder" xml:space="preserve"><value>Your selection contains the sync folder {0}. Choose a sibling folder to avoid syncing files twice.</value></data>
+  <data name="ChooseAnother" xml:space="preserve"><value>Choose another</value></data>
+  <data name="BlockedFolder" xml:space="preserve"><value>The folder contains sync staging data, links, encrypted files or unsupported items. No files were changed.</value></data>
+  <data name="ConfirmFolder" xml:space="preserve"><value>{0}&#10;&#10;Files stay in place. Sync status appears in the address bar. No new sidebar entry.&#10;&#10;Copy {1} items ({2}) to the local simulator and skip {3}. Changes sync both ways. Deletions need approval. Copies use local space. No uploads to Google.</value></data>
+  <data name="StartFolder" xml:space="preserve"><value>Sync in place</value></data>
+  <data name="PreviewLimit" xml:space="preserve"><value>Showing {0} of {1} items, issues first.</value></data>
+  <data name="DedicatedDrives" xml:space="preserve"><value>Dedicated drives</value></data>
+  <data name="AddDrive" xml:space="preserve"><value>Add drive</value></data>
+  <data name="DriveLocation" xml:space="preserve"><value>Choose a local location for the cloud drive. It gets its own entry in the Explorer sidebar.</value></data>
+  <data name="DriveHint" xml:space="preserve"><value>Each drive appears separately in the Explorer sidebar. Choose an empty folder for a new drive.</value></data>
+  <data name="OpenDrive" xml:space="preserve"><value>Open drive</value></data>
+  <data name="DriveLab" xml:space="preserve"><value>A separate local simulator with on-demand access. No uploads to Google.</value></data>
+  <data name="FolderLab" xml:space="preserve"><value>This folder syncs both ways with a local simulator. No uploads to Google.</value></data>
+  <data name="UseForDrive" xml:space="preserve"><value>Use for drive</value></data>
+  <data name="UseForFolder" xml:space="preserve"><value>Keep original path</value></data>
+  <data name="EmptyDriveRequired" xml:space="preserve"><value>A dedicated drive needs an empty folder. To sync existing files, cancel and choose Add folder under Sync in place.</value></data>
+  <data name="DriveConflict" xml:space="preserve"><value>Cannot add a drive here</value></data>
+  <data name="StartIndependent" xml:space="preserve"><value>Create drive</value></data>
+  <data name="DetachDriveTitle" xml:space="preserve"><value>Disconnect this drive?</value></data>
+  <data name="Proxy" xml:space="preserve"><value>Proxy</value></data>
+  <data name="ProxyModeTitle" xml:space="preserve"><value>Connection mode</value></data>
+  <data name="ProxySystem" xml:space="preserve"><value>System default</value></data>
+  <data name="ProxyDirect" xml:space="preserve"><value>Off · Direct</value></data>
+  <data name="ProxyManual" xml:space="preserve"><value>On · Manual</value></data>
+  <data name="ProxyAddressLabel" xml:space="preserve"><value>Proxy address and port</value></data>
+  <data name="ProxyScope" xml:space="preserve"><value>Applies to Google token requests, storage checks and file transfers in Kitty Drive. The sign-in page uses your browser settings.</value></data>
+  <data name="ProxyHint" xml:space="preserve"><value>Supports HTTP, HTTPS and SOCKS5. Enter 127.0.0.1:7890 or socks5://127.0.0.1:1080. Do not include credentials.</value></data>
+  <data name="ProxyApply" xml:space="preserve"><value>Save settings</value></data>
+  <data name="ProxyReset" xml:space="preserve"><value>Revert changes</value></data>
+  <data name="ProxySaved" xml:space="preserve"><value>Saved. New requests will use these settings.</value></data>
+  <data name="InvalidProxy" xml:space="preserve"><value>Check the protocol, host and port. Remove any path or credentials.</value></data>
+  <data name="FoldOpen" xml:space="preserve"><value>Expand</value></data>
+  <data name="FoldClose" xml:space="preserve"><value>Collapse</value></data>
 </root>

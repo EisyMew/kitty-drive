@@ -23,8 +23,8 @@ public sealed partial class MainWindow
             _ => "Error"
         };
         Message.Title = T("FailedAction");
-        Message.Message = T(reason);
-        if (reason == "Error")
+        Message.Message = ex is FolderOverlapException overlap ? T(overlap.Code, overlap.Existing) : T(reason);
+        if (reason == "Error" && ex is not FolderOverlapException)
         {
             var origin = new System.Diagnostics.StackTrace(ex).GetFrames()
                 .Select(frame => frame.GetMethod())
@@ -77,6 +77,7 @@ public sealed partial class MainWindow
     private void InvalidatePreview()
     {
         if (updating) return;
+        review?.Plan.Dispose();
         review = null;
         PreviewCard.Visibility = Visibility.Collapsed;
         RenderSetup();
@@ -114,6 +115,8 @@ public sealed partial class MainWindow
     {
         if (model.Session is not { } live) return;
         await Task.Run(() => live.CheckNowAsync(ct), ct);
+        foreach (var folder in model.Companions)
+            if (folder.Session is { } extra) await Task.Run(() => extra.CheckNowAsync(ct), ct);
         await SampleAsync(true);
     });
 
@@ -157,7 +160,8 @@ public sealed partial class MainWindow
 
     private async void DetachClick(object sender, RoutedEventArgs e)
     {
-        if (operation != null || !await ConfirmAsync(T("DetachTitle"), T("DetachInfo"), T("Detach"))) return;
+        if (model.Companions.Count != 0) { Report(new DriveException("DetachCompanionFirst")); return; }
+        if (operation != null || !await ConfirmAsync(T("DetachDriveTitle"), T("DetachInfo"), T("Detach"))) return;
         await RunAsync("Working", async _ =>
         {
             await Task.Run(model.DetachAsync);
@@ -183,7 +187,7 @@ public sealed partial class MainWindow
             if (source == null) return;
             if (new FileInfo(source.Path).Length > 65536) throw new DriveException("Credentials");
             model.Google.ImportDesktop(await File.ReadAllTextAsync(source.Path, ct));
-            ClientGuide.IsExpanded = false;
+            Fold(ClientGuide, false);
             InvalidatePreview();
         });
     }
@@ -205,19 +209,42 @@ public sealed partial class MainWindow
     private Task LoginAsync(bool write) => RunAsync("Browser", async ct =>
     {
         if (test) return;
-        await model.Google.ConnectAsync(write, Chinese, ct, model.Profile?.AccountId);
+        await model.Google.ConnectAsync(write, Chinese, ct, model.Profile is { AccountId.Length: > 0 } p ? p.AccountId : null);
+        if (model.UsePreviewQuota && model.Session is { } live)
+        {
+            quota = null;
+            await ReadCapacityAsync(live, false);
+        }
         InvalidatePreview();
         BringToFront();
     }, cancelable: true);
 
     private async void LogoutClick(object sender, RoutedEventArgs e)
     {
-        if (operation != null || model.Profile != null) return;
-        await RunAsync("Working", _ =>
+        if (operation != null || model.Google.Account is not { } account) return;
+        var detail = model.Profile switch
         {
-            model.Google.SignOut();
+            { Demo: false } => "LogoutDrive",
+            { Demo: true } => "LogoutDemo",
+            _ => "LogoutLocal"
+        };
+        if (!await ConfirmAsync(T("LogoutTitle"), account.Address + "\n\n" + T(detail) + "\n\n" + T("LogoutKeys"), T("Logout"))) return;
+        await RunAsync("Working", async _ =>
+        {
+            await Task.Run(model.SignOutAsync);
+            quotaRequest++;
+            accountRequest++;
+            accountSpace = quota = null;
+            AccountUsage.Text = "";
+            problem = null;
+            if (model.Profile is { Demo: false })
+            {
+                downloadSpeed = 0;
+                transfers = TransferList.Empty;
+            }
             InvalidatePreview();
-            return Task.CompletedTask;
+            Fold(ClientGuide, true);
+            if (model.Session is { } live) await ReadCapacityAsync(live, false);
         });
     }
 
@@ -245,10 +272,15 @@ public sealed partial class MainWindow
     private async void ViewPlanClick(object sender, RoutedEventArgs e)
     {
         if (review is not { } data) return;
-        var list = data.Plan.Items.OrderByDescending(i => i.Kind is IntakeKind.Blocked or IntakeKind.Conflict)
-            .ThenBy(i => i.Relative, StringComparer.OrdinalIgnoreCase)
-            .Select(i => T(i.Kind == IntakeKind.Conflict ? "ConflictPlan" : i.Kind.ToString()) + "    " + i.Relative);
-        await ConfirmAsync(PreviewTitle.Text, PreviewStats.Text, items: list);
+        const int limit = 500;
+        var items = data.Plan.Items;
+        var list = await Task.Run(() => items.Where(i => i.Kind is IntakeKind.Blocked or IntakeKind.Conflict)
+            .Concat(items.Where(i => i.Kind is not (IntakeKind.Blocked or IntakeKind.Conflict))).Take(limit).ToArray());
+        if (review != data || closing) return;
+        var detail = PreviewStats.Text + (items.Count > limit ? "\n" + T("PreviewLimit", limit, items.Count) : "");
+        await ConfirmAsync(PreviewTitle.Text, detail, items: list.Select(i =>
+            i.RelatedPath != null ? T("PossibleRename", i.Relative, i.RelatedPath) :
+            T(i.Kind == IntakeKind.Conflict ? "ConflictPlan" : i.Kind.ToString()) + "    " + i.Relative));
     }
 
     private async void AttachClick(object sender, RoutedEventArgs e)

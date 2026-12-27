@@ -9,11 +9,8 @@ internal sealed class DriveTransport(HttpClient http, Func<string?, Cancellation
 {
     internal const string Base = "https://www.googleapis.com/drive/v3/";
     internal const string Upload = "https://www.googleapis.com/upload/drive/v3/files";
-    internal static HttpClient Client { get; } = new(new SocketsHttpHandler
-    {
-        AllowAutoRedirect = false, UseCookies = false, ConnectTimeout = TimeSpan.FromSeconds(20),
-        PooledConnectionLifetime = TimeSpan.FromMinutes(10), MaxConnectionsPerServer = 16
-    }) { Timeout = TimeSpan.FromMinutes(3) };
+    internal static HttpClient Client { get; } = new(new ProxySettings().CreateHandler())
+        { Timeout = TimeSpan.FromMinutes(3) };
 
     internal static bool IsUpload(Uri? uri) => uri is { IsAbsoluteUri: true, IsDefaultPort: true, Scheme: "https",
         Host: "www.googleapis.com", UserInfo: "", Fragment: "" } &&

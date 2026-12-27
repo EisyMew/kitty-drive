@@ -1296,9 +1296,8 @@ public sealed class SyncRootConnection : IDisposable
     /// </summary>
     private bool IsWholeOnDisk(string directory)
     {
-        var children = _store.GetChildren(directory);
-        return (children.Count > 0 || _listedOk.ContainsKey(directory) || (directory.Length > 0 && _store.WasListed(directory))) &&
-               children.All(row => CloudPlaceholderService.AttributesOf(row.LocalPath) is not null);
+        return _store.AllChildrenPresent(directory, static path => CloudPlaceholderService.AttributesOf(path) is not null, out var any)
+            && (any || _listedOk.ContainsKey(directory) || (directory.Length > 0 && _store.WasListed(directory)));
     }
 
     /// <summary>

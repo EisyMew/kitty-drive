@@ -9,6 +9,9 @@ internal sealed class ChangeMonitor(IKittyBackend backend, Func<Task> synchroniz
     private volatile Result state = new(null, null);
     private int reported;
     private int reviewed;
+    // The feed can advance before the associated reconciliation finishes.
+    // Keep this under gate until a complete pass succeeds, even after cancellation.
+    private bool pending;
 
     internal Result State => state;
     internal bool HasSyncErrors => Volatile.Read(ref reported) != Volatile.Read(ref reviewed);
@@ -19,10 +22,13 @@ internal sealed class ChangeMonitor(IKittyBackend backend, Func<Task> synchroniz
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            pending |= manual;
             int before = Volatile.Read(ref reported);
             bool changed = await backend.ChangedAsync(ct).ConfigureAwait(false);
-            if (manual || changed) await synchronize().ConfigureAwait(false);
+            pending |= changed;
+            if (pending) await synchronize().ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
+            pending = false;
             // A successful account-wide change check alone does not clear an earlier file error.
             if (manual) Volatile.Write(ref reviewed, before);
             state = new(DateTimeOffset.Now, null);

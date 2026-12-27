@@ -13,6 +13,53 @@ public class SqliteMetadataStoreTests
     }
 
     [Fact]
+    public void ImmediateChildrenRemainExactAcrossRenameDeleteAndReopen()
+    {
+        var store = new SqliteMetadataStore(TempDbPath());
+        store.Initialize();
+        var paths = new[] { "📁/", "📁/深层/", "📁/深层/文件", "📁/a_%", "📁2/", "📁2/f", "顶层" };
+        store.UpsertFiles(paths.Select((path, i) => new FileRow(path, path, path, i, true, path.EndsWith('/'), 0, null)).ToArray());
+        Assert.Equal(["📁/", "📁2/", "顶层"], store.GetChildren("").Select(x => x.RemotePath));
+        Assert.Equal(["📁/深层/", "📁/a_%"], store.ReadChildren("📁/").Select(x => x.RemotePath));
+        Assert.True(store.HasTree("📁"));
+        store.RenameTree("📁", "图", @"C:\test\图");
+        Assert.False(store.HasTree("📁"));
+        Assert.Equal("图/深层/文件", Assert.Single(store.GetChildren("图/深层")).RemotePath);
+        store.Initialize();
+        Assert.True(store.RenameRemotePath("图/深层/文件", "图/非法?", "bad", "bad"));
+        store.Initialize();
+        Assert.Null(store.GetByRemotePath("图/非法?"));
+        Assert.Equal(3, store.DeleteTree("图"));
+        Assert.Equal(2, store.GetTree("📁2").Count);
+    }
+
+    [Fact]
+    public void PagedPathsStopAtInitialEndAndCanBeCancelled()
+    {
+        var store = new SqliteMetadataStore(TempDbPath());
+        store.Initialize();
+        FileRow Row(int i) => new($"f{i}", $"p{i}", $"f{i}", i, true, false, 1, null);
+        store.UpsertFiles(Enumerable.Range(1, 2050).Select(Row).ToArray());
+        int probes = 0;
+        Assert.False(store.AllChildrenPresent("", _ => ++probes < 1025, out var any));
+        Assert.True(any);
+        Assert.Equal(1025, probes);
+        Assert.True(store.AllChildrenPresent("empty", _ => false, out any));
+        Assert.False(any);
+        using var walk = store.ReadPaths(true).GetEnumerator();
+        Assert.True(walk.MoveNext());
+        store.UpsertFiles([Row(2051)]);
+        int count = 1;
+        while (walk.MoveNext()) Assert.Equal($"f{++count}", walk.Current.RemotePath);
+        Assert.Equal(2050, count);
+        using var stop = new CancellationTokenSource();
+        using var cancelled = store.ReadPaths(false, stop.Token).GetEnumerator();
+        Assert.True(cancelled.MoveNext());
+        stop.Cancel();
+        Assert.Throws<OperationCanceledException>(() => cancelled.MoveNext());
+    }
+
+    [Fact]
     public void Initialize_CreatesSchema()
     {
         var path = TempDbPath();
@@ -531,6 +578,6 @@ public class SqliteMetadataStoreTests
             names.Add(reader.GetString(0));
         }
 
-        Assert.Equal(["idx_files_conflict_copies", "idx_files_local_path_nocase"], names);
+        Assert.Equal(["idx_files_conflict_copies", "idx_files_directories", "idx_files_local_path_nocase", "idx_files_parent"], names);
     }
 }

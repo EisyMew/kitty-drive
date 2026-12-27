@@ -8,11 +8,11 @@ namespace KittyDrive.Sync.Host;
 public sealed record DriveProfile(string Key, string Root, string Label, string[] Exclusions, string FolderId,
     string AccountId, bool Demo, bool Paused = false, int DeleteThreshold = 1, bool PreviewQuota = false);
 public sealed record Preferences(string Language = "system", string Theme = "system", bool Motion = true,
-    bool ToTray = true, DriveProfile? Drive = null, string Backdrop = "mica-alt", int NoticeVersion = 0);
+    bool ToTray = true, DriveProfile? Drive = null, string Backdrop = "mica-alt", int NoticeVersion = 0, ProxySettings? Proxy = null);
 public sealed record Review(DriveProfile Profile, IntakePlan Plan, CloudCapacity? Capacity);
 
 /// <summary>The UI and tray share one owner. Closing the window never starts another provider or another watcher.</summary>
-public sealed class Workspace : IAsyncDisposable
+public sealed partial class Workspace : IAsyncDisposable
 {
     private readonly SemaphoreSlim changes = new(1);
     public string Home { get; }
@@ -22,6 +22,35 @@ public sealed class Workspace : IAsyncDisposable
     public DriveProfile? Profile => Settings.Drive;
     public DriveSession? Session { get; private set; }
     public GoogleLogin Google { get; }
+    public bool UsePreviewQuota => Profile is { Demo: true, PreviewQuota: true } && Google.Account != null;
+
+    public async Task SignOutAsync()
+    {
+        await changes.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            // Keep registrations and the account binding for a safe resume.
+            if (Profile is { Demo: false } profile)
+            {
+                SetProfile(profile with { Paused = true });
+                await StopAsync().ConfigureAwait(false);
+            }
+            await Google.SignOutAsync().ConfigureAwait(false);
+        }
+        finally { changes.Release(); }
+    }
+    private readonly ProxyRoute route;
+    private readonly HttpClient client;
+
+    public void SetProxy(ProxySettings proxy)
+    {
+        var validated = proxy.Validate();
+        lock (settingsLock)
+        {
+            Update(p => p with { Proxy = validated });
+            route.Replace(validated);
+        }
+    }
     public string? LabCloud => Profile is { Demo: true } p ? Path.Combine(Playground(p.Key), "Simulator", "Cloud") : null;
     public string? LabTrash => Profile is { Demo: true } p ? Path.Combine(Playground(p.Key), "Simulator", "Trash") : null;
     private string Playground(string key) => Path.Combine(Home, "Playground", key);
@@ -46,7 +75,10 @@ public sealed class Workspace : IAsyncDisposable
         if (!File.Exists(SettingsPath) && File.Exists(language) && File.ReadAllText(language).Trim() is "zh-Hans" or "en")
             Settings = Settings with { Language = File.ReadAllText(language).Trim() };
         if (Profile is { } profile) Validate(profile);
-        Google = new(Path.Combine(Home, "Google"));
+        LoadCompanions();
+        route = new((Settings.Proxy ?? new ProxySettings()).Validate());
+        client = new HttpClient(route) { Timeout = TimeSpan.FromMinutes(3) };
+        Google = new(Path.Combine(Home, "Google"), client);
     }
 
     private void Validate(DriveProfile profile)
@@ -203,15 +235,23 @@ public sealed class Workspace : IAsyncDisposable
         {
             if (Profile is { } profile && Session == null)
                 await StartAsync(profile, null, ct).ConfigureAwait(false);
+            Exception? failure = null;
+            foreach (var folder in Companions.Where(f => f.Session == null))
+            {
+                try { await StartCompanionAsync(folder, null, ct).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { failure ??= ex; }
+            }
+            if (failure != null) throw failure;
         }
         finally { changes.Release(); }
     }
 
     private async Task StopAsync()
     {
-        var current = Session;
+        var running = Companions.Select(f => f.Session).Append(Session).OfType<DriveSession>().ToArray();
+        foreach (var folder in Companions) folder.Session = null;
         Session = null;
-        if (current != null) await current.DisposeAsync().ConfigureAwait(false);
+        await Task.WhenAll(running.Select(live => live.DisposeAsync().AsTask())).ConfigureAwait(false);
     }
 
     public async Task PauseAsync()
@@ -231,6 +271,7 @@ public sealed class Workspace : IAsyncDisposable
         try
         {
             if (Profile is not { } p) return;
+            if (Companions.Count != 0) throw new DriveException("DetachCompanionFirst");
             if (Session is { } live && (live.Engine.Activity.Busy || live.Engine.Activity.Unsent ||
                 live.Engine.Activity.Failing > 0 || live.Policy.Waiting.Length > 0)) throw new DriveException("Pending");
             SetProfile(p with { Paused = true });
@@ -245,6 +286,6 @@ public sealed class Workspace : IAsyncDisposable
     {
         await changes.WaitAsync().ConfigureAwait(false);
         try { await StopAsync().ConfigureAwait(false); }
-        finally { changes.Release(); }
+        finally { client.Dispose(); changes.Release(); }
     }
 }

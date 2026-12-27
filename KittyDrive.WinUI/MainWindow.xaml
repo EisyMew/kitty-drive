@@ -11,20 +11,20 @@
    </StackPanel>
   </Grid>
   <NavigationView Grid.Row="1" x:Name="Navigation" PaneDisplayMode="Auto" CompactModeThresholdWidth="500"
-        ExpandedModeThresholdWidth="900" OpenPaneLength="195" CompactPaneLength="52" IsSettingsVisible="False"
+        ExpandedModeThresholdWidth="900" OpenPaneLength="148" CompactPaneLength="52" IsSettingsVisible="False"
         IsBackButtonVisible="Collapsed" AlwaysShowHeader="False" IsTitleBarAutoPaddingEnabled="False"
         SelectionChanged="Navigate" IsPaneToggleButtonVisible="True">
    <NavigationView.MenuItems>
     <NavigationViewItem x:Name="HomeTab" k:Words.Key="Overview"><NavigationViewItem.Icon><FontIcon Glyph="&#xE80F;"/></NavigationViewItem.Icon></NavigationViewItem>
     <NavigationViewItem x:Name="ActivityTab" k:Words.Key="Activity"><NavigationViewItem.Icon><FontIcon Glyph="&#xE81C;"/></NavigationViewItem.Icon></NavigationViewItem>
-    <NavigationViewItem x:Name="SafetyTab" k:Words.Key="Safety"><NavigationViewItem.Icon><FontIcon Glyph="&#xEA18;"/></NavigationViewItem.Icon></NavigationViewItem>
     <NavigationViewItem x:Name="DriveTab" k:Words.Key="Connection"><NavigationViewItem.Icon><FontIcon Glyph="&#xE753;"/></NavigationViewItem.Icon></NavigationViewItem>
+    <NavigationViewItem x:Name="SafetyTab" k:Words.Key="Safety"><NavigationViewItem.Icon><FontIcon Glyph="&#xEA18;"/></NavigationViewItem.Icon></NavigationViewItem>
    </NavigationView.MenuItems>
    <NavigationView.FooterMenuItems>
     <NavigationViewItem x:Name="SettingsTab" k:Words.Key="Settings"><NavigationViewItem.Icon><FontIcon Glyph="&#xE713;"/></NavigationViewItem.Icon></NavigationViewItem>
    </NavigationView.FooterMenuItems>
    <Grid RowDefinitions="Auto,Auto,Auto,*" x:Name="ContentColumn">
-    <Grid Margin="32,25,32,18" MaxWidth="950" ColumnDefinitions="*,Auto">
+    <Grid x:Name="PageHeader" Margin="32,25,32,18" MaxWidth="950" ColumnDefinitions="*,Auto">
      <TextBlock x:Name="TitleText" Style="{ThemeResource TitleTextBlockStyle}"/>
      <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
       <ProgressRing x:Name="Working" Width="18" Height="18" IsActive="False" Visibility="Collapsed"/>
@@ -34,7 +34,9 @@
     </Grid>
     <InfoBar x:Name="Message" Grid.Row="1" Margin="32,0,32,12" MaxWidth="950" IsOpen="False" Severity="Warning"/>
     <ProgressBar x:Name="TaskProgress" Grid.Row="0" VerticalAlignment="Bottom" Visibility="Collapsed" Margin="32,0,32,6" MaxWidth="950"/>
-    <ScrollViewer Grid.Row="3" x:Name="Scroller" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <ScrollViewer Grid.Row="3" x:Name="Scroller" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch">
+     <!-- Keep the scroll extent viewport-wide. Center the capped page only once, inside it. -->
+     <Grid>
      <Grid x:Name="PageHost" Margin="32,0,32,28" MaxWidth="950" SizeChanged="SizeChangedPage">
       <StackPanel x:Name="OverviewPage" Spacing="14">
        <Border x:Name="Hero" CornerRadius="13" Padding="25,20" Background="{ThemeResource Sky}" BorderBrush="{ThemeResource SkyStroke}" BorderThickness="1">
@@ -62,17 +64,18 @@
            </Button>
           </StackPanel>
          </StackPanel>
-         <Viewbox x:Name="ArtBox" Grid.Column="1" Width="215" Height="164" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw">
-          <Canvas Width="232" Height="178">
+         <Viewbox x:Name="ArtBox" Grid.Column="1" Width="215" Height="164" PointerEntered="Greet" AutomationProperties.AccessibilityView="Raw">
+          <Canvas Width="232" Height="178" Background="Transparent">
            <Ellipse Width="162" Height="162" Canvas.Left="32" Canvas.Top="9" Fill="#1368AFFF"/>
-           <Ellipse Width="128" Height="128" Canvas.Left="49" Canvas.Top="26" Fill="#2168AFFF"/>
+           <Ellipse x:Name="Glow" Width="128" Height="128" Canvas.Left="49" Canvas.Top="26" Fill="#2168AFFF"/>
            <Ellipse Width="192" Height="106" Canvas.Left="17" Canvas.Top="33" Stroke="#7096C0FF" StrokeThickness="1.5" StrokeDashArray="3,4" RenderTransformOrigin=".5,.5">
             <Ellipse.RenderTransform><RotateTransform Angle="-21"/></Ellipse.RenderTransform>
            </Ellipse>
-           <Path Fill="#887BBFFF" Data="M24,67 L27,75 L35,78 L27,81 L24,89 L21,81 L13,78 L21,75 Z M169,13 L171,18 L176,20 L171,22 L169,27 L167,22 L162,20 L167,18 Z"/>
+           <Path x:Name="LeftStar" Canvas.Left="13" Canvas.Top="67" Width="22" Height="22" Fill="#997BBFFF" Data="M11,0 L14,8 L22,11 L14,14 L11,22 L8,14 L0,11 L8,8 Z"/>
+           <Path x:Name="TopStar" Canvas.Left="162" Canvas.Top="13" Width="14" Height="14" Fill="#997BBFFF" Data="M7,0 L9,5 L14,7 L9,9 L7,14 L5,9 L0,7 L5,5 Z"/>
            <Ellipse Canvas.Left="204" Canvas.Top="89" Width="7" Height="7" Fill="#829DF0"/>
            <Ellipse Canvas.Left="43" Canvas.Top="124" Width="5" Height="5" Fill="#52CAEA"/>
-           <Ellipse Canvas.Left="55" Canvas.Top="139" Width="120" Height="14" Fill="#165160BF"/>
+           <Ellipse x:Name="KittyShadow" Canvas.Left="55" Canvas.Top="139" Width="120" Height="14" Fill="#165160BF"/>
            <Canvas x:Name="Kitty" Canvas.Left="37" Canvas.Top="37" Width="154" Height="99">
             <Path Data="M33,96 C-1,96 -7,49 23,41 C22,19 23,1 30,1 C36,1 49,11 61,20 Q77,16 93,20 C105,11 118,1 124,1 C131,1 132,19 131,41 C161,49 155,96 121,96 Z">
              <Path.Fill><LinearGradientBrush StartPoint="0.2,0" EndPoint=".8,1"><GradientStop Color="#34BFFD" Offset="0"/><GradientStop Color="#3984F3" Offset=".55"/><GradientStop Color="#4C58E7" Offset="1"/></LinearGradientBrush></Path.Fill>
@@ -81,11 +84,15 @@
             <Path Stroke="#71DBFF" StrokeThickness="4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M32,63 L40,64 M114,64 L122,63"/>
            </Canvas>
            <Border x:Name="FileBadge" Canvas.Left="17" Canvas.Top="100" Width="40" Height="47" CornerRadius="9" Background="White" RenderTransformOrigin=".5,.5">
-            <Border.RenderTransform><RotateTransform Angle="-13"/></Border.RenderTransform>
+            <Border.RenderTransform><CompositeTransform Rotation="-13"/></Border.RenderTransform>
             <Path Fill="#689AF9" Stroke="#689AF9" StrokeThickness="3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M10,13 L28,13 M10,22 L30,22 M10,31 L22,31"/>
            </Border>
            <Border x:Name="RoundBadge" Canvas.Left="166" Canvas.Top="88" Width="51" Height="51" CornerRadius="26" Background="#10AB76" BorderThickness="4" BorderBrush="#F7FBFF">
             <FontIcon x:Name="RoundIcon" Glyph="&#xE73E;" FontSize="23" FontWeight="Bold" Foreground="White"/>
+           </Border>
+           <Border x:Name="BusyBadge" Canvas.Left="166" Canvas.Top="88" Width="51" Height="51" CornerRadius="26"
+                   Background="#3675E0" BorderThickness="4" BorderBrush="#F7FBFF" Opacity="0">
+            <FontIcon x:Name="BusyIcon" Glyph="&#xE895;" FontSize="23" FontWeight="Bold" Foreground="White"/>
            </Border>
           </Canvas>
          </Viewbox>
@@ -147,18 +154,62 @@
         <Border Style="{StaticResource Card}" Padding="19,4"><StackPanel x:Name="LegacyRows"/></Border>
        </StackPanel>
        <StackPanel x:Name="LinkedSection" Spacing="10">
+        <Grid x:Name="DriveHeader" ColumnDefinitions="*,Auto" ColumnSpacing="16">
+         <StackPanel VerticalAlignment="Center" Spacing="4">
+          <Button x:Name="DrivesToggle" Background="Transparent" BorderThickness="0" Margin="-10,0,0,0" Padding="10,5" CornerRadius="6" Click="ToggleSection">
+          <StackPanel Orientation="Horizontal" Spacing="10">
+           <FontIcon Glyph="&#xE753;" FontSize="19"/>
+           <TextBlock k:Words.Key="DedicatedDrives" Style="{ThemeResource SubtitleTextBlockStyle}"/>
+           <TextBlock x:Name="DrivesCount" Style="{StaticResource Muted}" VerticalAlignment="Center"/>
+           <FontIcon x:Name="DrivesArrow" Glyph="&#xE70D;" FontSize="12"/>
+          </StackPanel>
+          </Button>
+          <TextBlock x:Name="DriveHint" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+         </StackPanel>
+         <Button Grid.Column="1" x:Name="AddDriveButton" Style="{StaticResource Primary}" Click="AddFolderClick" VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal" Spacing="8">
+           <FontIcon Glyph="&#xE710;" FontSize="14"/>
+           <TextBlock k:Words.Key="AddDrive"/>
+          </StackPanel>
+         </Button>
+        </Grid>
+        <Grid x:Name="DrivesBody">
+         <StackPanel VerticalAlignment="Top" Spacing="10">
         <Border Style="{StaticResource Card}">
          <StackPanel Spacing="10">
-          <TextBlock x:Name="LinkedTitle" Style="{ThemeResource SubtitleTextBlockStyle}" TextWrapping="Wrap"/>
+          <TextBlock x:Name="LinkedTitle" Style="{ThemeResource BodyStrongTextBlockStyle}" TextWrapping="Wrap"/>
           <TextBlock x:Name="LinkedPath" IsTextSelectionEnabled="True" TextWrapping="Wrap"/>
           <TextBlock x:Name="LinkedNote" Style="{StaticResource Muted}"/>
           <StackPanel Orientation="Horizontal" Spacing="9">
-           <Button Style="{StaticResource Primary}" Click="OpenClick" k:Words.Key="OpenFolder"/>
+           <Button Style="{StaticResource Primary}" Click="OpenClick" k:Words.Key="OpenDrive"/>
            <Button Style="{StaticResource Touch}" x:Name="PeerButton" Click="PeerClick"/>
            <Button Style="{StaticResource Touch}" Click="DetachClick" k:Words.Key="Detach"/>
           </StackPanel>
          </StackPanel>
         </Border>
+        <StackPanel x:Name="DriveCards" Spacing="10"/>
+         </StackPanel>
+        </Grid>
+        <Grid x:Name="AddFolderBar" Margin="0,8,0,0" ColumnDefinitions="*,Auto" ColumnSpacing="16">
+         <StackPanel VerticalAlignment="Center" Spacing="4">
+          <Button x:Name="FoldersToggle" Background="Transparent" BorderThickness="0" Margin="-10,0,0,0" Padding="10,5" CornerRadius="6" Click="ToggleSection">
+          <StackPanel Orientation="Horizontal" Spacing="10">
+           <FontIcon Glyph="&#xE8B7;" FontSize="19"/>
+           <TextBlock k:Words.Key="LocalFolders" Style="{ThemeResource SubtitleTextBlockStyle}"/>
+           <TextBlock x:Name="FoldersCount" Style="{StaticResource Muted}" VerticalAlignment="Center"/>
+           <FontIcon x:Name="FoldersArrow" Glyph="&#xE70D;" FontSize="12"/>
+          </StackPanel>
+          </Button>
+          <TextBlock x:Name="FolderHint" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+         </StackPanel>
+         <Button Grid.Column="1" x:Name="AddFolderButton" Style="{StaticResource Primary}" Click="AddFolderClick" VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal" Spacing="8">
+           <FontIcon Glyph="&#xE710;" FontSize="14"/>
+           <TextBlock k:Words.Key="AddFolder"/>
+          </StackPanel>
+         </Button>
+        </Grid>
+        <Grid x:Name="FoldersBody"><StackPanel x:Name="FolderCards" VerticalAlignment="Top" Spacing="10"/></Grid>
        </StackPanel>
        <Border x:Name="GoogleCard" Style="{StaticResource Card}">
         <StackPanel Spacing="12">
@@ -171,7 +222,15 @@
           <Button Grid.Column="2" x:Name="ClientButton" Style="{StaticResource Touch}" Click="ImportClick" k:Words.Key="ImportClient"/>
           <Button Grid.Column="2" x:Name="LogoutButton" Style="{StaticResource Touch}" Click="LogoutClick" k:Words.Key="Logout"/>
          </Grid>
-         <Expander x:Name="ClientGuide" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" k:Words.Key="ClientSetup">
+         <StackPanel>
+          <Button x:Name="ClientGuide" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="14,12" Click="ToggleSection">
+           <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+            <TextBlock k:Words.Key="ClientSetup" TextWrapping="Wrap"/>
+            <FontIcon Grid.Column="1" x:Name="ClientGuideArrow" Glyph="&#xE70D;" FontSize="12"/>
+           </Grid>
+          </Button>
+          <Grid x:Name="ClientGuideBody" Visibility="Collapsed">
+           <StackPanel Padding="14,12,14,4" VerticalAlignment="Top">
           <StackPanel Spacing="8">
            <TextBlock k:Words.Key="PersonalHelp" TextWrapping="Wrap"/>
            <HyperlinkButton Padding="0,6" HorizontalContentAlignment="Left" k:Words.Key="PersonalLink" NavigateUri="https://console.cloud.google.com/auth/overview/personal"/>
@@ -181,7 +240,9 @@
            <TextBlock k:Words.Key="ClientHelp" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
            <Button x:Name="ManualClient" k:Words.Key="ManualClient" Click="ManualClientClick"/>
           </StackPanel>
-         </Expander>
+           </StackPanel>
+          </Grid>
+         </StackPanel>
          <StackPanel x:Name="AccountStorage" Visibility="Collapsed" Spacing="7">
           <Grid ColumnDefinitions="*,Auto">
            <TextBlock k:Words.Key="GoogleQuota" FontWeight="SemiBold" VerticalAlignment="Center"/>
@@ -195,19 +256,30 @@
           <Button x:Name="GoogleButton" k:Words.Key="SignInRead" Click="LoginClick" Style="{StaticResource Touch}"/>
           <Button x:Name="AuthorizeButton" k:Words.Key="SignInWrite" Click="GrantClick" Style="{StaticResource Primary}"/>
          </StackPanel>
-         <Expander HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" k:Words.Key="PermissionTitle">
+         <StackPanel>
+          <Button x:Name="Permissions" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="14,12" Click="ToggleSection">
+           <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+            <TextBlock k:Words.Key="PermissionTitle" TextWrapping="Wrap"/>
+            <FontIcon Grid.Column="1" x:Name="PermissionsArrow" Glyph="&#xE70D;" FontSize="12"/>
+           </Grid>
+          </Button>
+          <Grid x:Name="PermissionsBody" Visibility="Collapsed">
+           <StackPanel Padding="14,12,14,4" VerticalAlignment="Top">
           <StackPanel Spacing="10">
            <TextBlock k:Words.Key="NoApi" TextWrapping="Wrap"/>
            <TextBlock k:Words.Key="ReadScopeHelp" TextWrapping="Wrap"/>
            <TextBlock k:Words.Key="WriteScopeHelp" TextWrapping="Wrap"/>
            <TextBlock k:Words.Key="FolderPermissionHelp" Style="{StaticResource Muted}"/>
           </StackPanel>
-         </Expander>
+           </StackPanel>
+          </Grid>
+         </StackPanel>
          <TextBlock x:Name="PermissionNote" k:Words.Key="AccessNote" Style="{StaticResource Muted}"/>
         </StackPanel>
        </Border>
        <StackPanel x:Name="SetupSection" Spacing="10">
         <TextBlock k:Words.Key="SelectFolders" Style="{StaticResource Section}"/>
+        <TextBlock k:Words.Key="DriveLocation" Style="{StaticResource Muted}"/>
         <Border Style="{StaticResource Card}">
          <StackPanel Spacing="13">
           <TextBox x:Name="CloudBox" TextChanged="InputChanged"/>
@@ -278,6 +350,30 @@
          </Grid>
         </StackPanel>
        </Border>
+       <TextBlock k:Words.Key="Proxy" Style="{StaticResource Section}"/>
+       <Border x:Name="ProxyCard" Style="{StaticResource Card}">
+        <StackPanel Spacing="12">
+         <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="15">
+          <FontIcon Style="{StaticResource Lead}" Glyph="&#xE774;"/>
+          <TextBlock Grid.Column="1" k:Words.Key="ProxyModeTitle" VerticalAlignment="Center"/>
+          <ComboBox Grid.Column="2" x:Name="ProxyChoices" MinWidth="174" VerticalAlignment="Center" SelectionChanged="ProxyChanged">
+           <ComboBoxItem k:Words.Key="ProxySystem"/>
+           <ComboBoxItem k:Words.Key="ProxyDirect"/>
+           <ComboBoxItem k:Words.Key="ProxyManual"/>
+          </ComboBox>
+         </Grid>
+         <TextBlock k:Words.Key="ProxyScope" Margin="43,0,0,0" Style="{StaticResource Muted}"/>
+         <StackPanel Margin="43,0,0,0" x:Name="ProxyFields" Visibility="Collapsed" Spacing="6">
+          <TextBox x:Name="ProxyAddress" PlaceholderText="http://127.0.0.1:7890" TextChanged="ProxyEdited" MaxLength="512"/>
+          <TextBlock k:Words.Key="ProxyHint" Style="{StaticResource Muted}"/>
+         </StackPanel>
+         <StackPanel Orientation="Horizontal" Margin="43,0,0,0" Spacing="10">
+          <Button x:Name="ProxySave" Style="{StaticResource Primary}" k:Words.Key="ProxyApply" Click="SaveProxy"/>
+          <Button Style="{StaticResource Touch}" k:Words.Key="ProxyReset" Click="ResetProxy"/>
+         </StackPanel>
+         <TextBlock Margin="43,0,0,0" x:Name="ProxyResult" TextWrapping="Wrap" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
+        </StackPanel>
+       </Border>
        <TextBlock k:Words.Key="Windows" Style="{StaticResource Section}"/>
        <Border Style="{StaticResource Card}" Padding="20,5">
         <StackPanel Spacing="2">
@@ -309,6 +405,7 @@
         </Grid>
        </Border>
       </StackPanel>
+     </Grid>
      </Grid>
     </ScrollViewer>
    </Grid>

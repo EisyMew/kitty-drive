@@ -45,21 +45,23 @@ public sealed partial class MainWindow
     {
         var drive = model.Profile;
         var issue = ProblemFor(live);
-        var pending = live?.Policy.Waiting ?? [];
+        var pending = model.Companions.Select(f => f.Session).Prepend(live).OfType<DriveSession>()
+            .SelectMany(owner => owner.Policy.Waiting.Select(item => (owner, item))).ToArray();
         var conflicts = live?.Engine.Conflicts() ?? [];
         var failed = live?.Engine.NotSynced() ?? [];
-        var key = string.Join('|', pending.Select(item => item.Key + item.Protected)) + string.Join('|', conflicts.Select(item => item.Path))
+        var key = string.Join('|', pending.Select(pair => pair.owner.Options.Folder + pair.item.Key + pair.item.Protected)) + string.Join('|', conflicts.Select(item => item.Path))
             + string.Join('|', failed.Select(item => item.Path + item.Time)) + issue + (live != null);
         if (!force && previousSafety == key) return;
         previousSafety = key;
         PendingRows.Children.Clear();
         ProblemRows.Children.Clear();
-        foreach (var item in pending)
+        foreach (var (owner, item) in pending)
         {
             var reviewButton = new Button { Content = T("Review"), Style = (Style)Application.Current.Resources["Touch"] };
             reviewButton.IsEnabled = !item.Protected;
-            reviewButton.Click += async (_, _) => await ApproveAsync(item);
+            reviewButton.Click += async (_, _) => await ApproveAsync(item, owner);
             Row(PendingRows, "\uE74D", T(item.OnServer ? "RemoteDelete" : "LocalDelete", item.Paths.Count),
+                (model.Companions.Count == 0 ? "" : owner.Options.Folder + " · ") +
                 (item.Protected ? T("Protected") + " " : "") + string.Join("  ·  ", item.Paths.Take(2)), reviewButton, "StatusAmber");
         }
         if (pending.Length == 0)
@@ -148,13 +150,19 @@ public sealed partial class MainWindow
         var drive = model.Profile;
         var account = model.Google.Account;
         LinkedSection.Visibility = Show(drive != null);
-        GoogleCard.Visibility = Show(drive?.Demo != true || drive.PreviewQuota);
+        if (drive != null) UpdateCounts();
+        AddFolderBar.Visibility = Show(drive?.Demo == true);
+        AddDriveButton.Visibility = AddFolderBar.Visibility;
+        AddDriveButton.IsEnabled = AddFolderButton.IsEnabled = model.Session != null && operation == null;
+        DriveHint.Text = T(drive?.Demo == true ? "DriveHint" : "DriveLocation");
+        FolderHint.Text = T(model.Session == null ? "ResumeFolders" : "FolderHint");
+        GoogleCard.Visibility = Visibility.Visible;
         SetupSection.Visibility = Show(drive == null);
         if (drive != null)
         {
             LinkedTitle.Text = drive.Demo ? T("Demo") : drive.Label;
             LinkedPath.Text = drive.Root;
-            LinkedNote.Text = drive.Demo ? T(drive.PreviewQuota ? "PreviewInfo" : "LinkedLab") : drive.Label + "  ·  " + account?.Address;
+            LinkedNote.Text = drive.Demo ? T(model.UsePreviewQuota ? "PreviewInfo" : "LinkedLab") : account == null ? T("ReconnectDrive") : drive.Label + "  ·  " + account.Address;
             PeerButton.Content = T(drive.Demo ? "OpenLab" : "OpenCloud");
         }
         AccountStorage.Visibility = Show(account != null && drive == null);
@@ -166,7 +174,7 @@ public sealed partial class MainWindow
             quotaMessage = "Checking";
             AccountMeter.Value = 0;
         }
-        if (account != null && drive == null && page == 3)
+        if (account != null && drive == null && page == 2)
         {
             ShowAccountSpace();
             if (!test && accountSpace == null && quotaMessage == "Checking")
@@ -178,10 +186,11 @@ public sealed partial class MainWindow
         AccountTitle.Text = account == null ? "Google Drive" : account.Address;
         AccountDetail.Text = account == null ? T(model.Google.Configured ? "ClientReady" : "ClientMissing")
             : T(account.Writable ? "WriteGranted" : "ReadGranted");
-        LogoutButton.Visibility = Show(account != null && drive == null);
-        ClientButton.Visibility = ManualClient.Visibility = Show(account == null && drive == null);
-        GoogleButton.Visibility = Show(drive == null && account == null);
-        LoginChoices.Visibility = Show(drive?.Demo != true && model.Google.Configured && model.Session == null);
+        LogoutButton.Visibility = Show(account != null);
+        ClientButton.Visibility = ManualClient.Visibility = Show(account == null);
+        GoogleButton.Visibility = Show(drive?.Demo != false && account == null);
+        AuthorizeButton.Visibility = Show(drive?.Demo != true);
+        LoginChoices.Visibility = Show(model.Google.Configured && (drive?.Demo == true ? account == null : model.Session == null));
         AuthorizeButton.Content = T(account?.Writable == true ? "Reauthorize" : "SignInWrite");
         PermissionNote.Visibility = Show(model.Google.Configured && drive == null);
         InspectButton.IsEnabled = operation == null && account != null && !string.IsNullOrWhiteSpace(CloudBox.Text)
@@ -235,18 +244,20 @@ public sealed partial class MainWindow
         finally { dialogOpen = false; }
     }
 
-    private async Task ApproveAsync(PendingDeletion item)
+    private async Task ApproveAsync(PendingDeletion item, DriveSession? owner = null)
     {
-        if (operation != null || model.Session is not { } live) return;
+        if (operation != null || (owner ?? model.Session) is not { } live) return;
+        bool Active() => live == model.Session || model.Companions.Any(f => f.Session == live);
+        if (!Active()) return;
         RemovalReview? removal = null;
         await RunAsync("ReviewingRemoval", async ct =>
         {
             removal = await Task.Run(() => live.Policy.ReviewAsync(item, ct), ct);
         }, cancelable: true);
-        if (removal == null || live != model.Session || closing) return;
-        if (!await ConfirmAsync(T(item.OnServer ? "RemoteDelete" : "LocalDelete", removal.Paths.Count), T("DeletionWarning"),
+        if (removal == null || !Active() || closing) return;
+        if (!await ConfirmAsync(T(item.OnServer ? "RemoteDelete" : "LocalDelete", removal.Paths.Count), live.Options.Folder + "\n" + T("DeletionWarning"),
                 T("Approve"), removal.Paths)) return;
-        if (live != model.Session || !live.Policy.Approve(removal)) { Report(new DriveException("ReviewExpired")); return; }
+        if (!Active() || !live.Policy.Approve(removal)) { Report(new DriveException("ReviewExpired")); return; }
         await SyncAsync();
     }
 }

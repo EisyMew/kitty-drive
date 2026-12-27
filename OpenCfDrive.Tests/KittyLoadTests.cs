@@ -1,0 +1,175 @@
+using KittyDrive.Sync;
+using KittyDrive.Sync.Host;
+using KittyDrive.Sync.Safety;
+using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Models;
+using OpenCfDrive.Core.Services;
+using OpenCfDrive.Core.Storage;
+
+namespace OpenCfDrive.Tests;
+
+public class KittyLoadTests
+{
+    [Fact]
+    public void WriteIndexSurvivesCompactionAndStaleCompletions()
+    {
+        var changes = new LocalChanges(new SqliteMetadataStore(":memory:"));
+        for (int i = 0; i < 20000; i++) changes.Changed($"dir/{i}");
+        var batch = changes.Pending();
+        Assert.False(changes.RepeatWrite("absent"));
+        Assert.True(changes.RepeatWrite("DIR/19999"));
+        changes.Complete(batch);
+        var latest = Assert.Single(changes.Pending());
+        Assert.True(latest.Seq > batch[^1].Seq);
+        changes.Changed("dir/19999");
+        changes.Changed("dir/1");
+        changes.Complete([latest]);
+        Assert.Equal(2, changes.Pending().Count);
+        changes.Complete(changes.Pending());
+        Assert.False(changes.RepeatWrite("DIR/1"));
+        changes.Changed("DIR/1");
+        Assert.Single(changes.Pending());
+    }
+
+    [Fact]
+    public async Task IncompleteListingCannotBeMistakenForRemoteDeletion()
+    {
+        var lab = Directory.CreateTempSubdirectory("KittyBusy").FullName;
+        try
+        {
+            using var backend = new LabBackend(lab, new DrivePolicy([], 1));
+            var path = Path.Combine(lab, "Cloud", "item.log");
+            File.WriteAllText(path, "sample");
+            Task List() => backend.ListDirectoryAsync(backend.RemoteKey, "", new ListingOptions("sha256"));
+            await List();
+            using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                await Assert.ThrowsAsync<DriveException>(List);
+            await List();
+            File.WriteAllText(Path.Combine(lab, "Cloud", "vault.cryptomator"), "");
+            await Assert.ThrowsAsync<DriveException>(List);
+        }
+        finally { Directory.Delete(lab, true); }
+    }
+
+    private sealed class WriteClock : TimeProvider
+    {
+        public long Tick;
+        public override long TimestampFrequency => 1000;
+        public override long GetTimestamp() => Tick;
+    }
+
+    [Fact]
+    public void PeriodicSyncMustLeaveActiveWritersAlone()
+    {
+        var clock = new WriteClock();
+        var changes = new LocalChanges(new SqliteMetadataStore(":memory:"), clock);
+        changes.Changed("live.log");
+        changes.Changed("other.log");
+        Assert.True(changes.RepeatWrite("LIVE.log"));
+        clock.Tick = 900;
+        Assert.True(changes.StillWriting("live.log"));
+        Assert.False(changes.StillWriting("other.log"));
+        changes.RepeatWrite("live.log");
+        clock.Tick = 1100;
+        Assert.True(changes.StillWriting("live.log"));
+        clock.Tick = 1900;
+        Assert.False(changes.StillWriting("live.log"));
+        Assert.Equal(2, changes.Pending().Count);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(65535)]
+    [InlineData(65536)]
+    [InlineData(1048583)]
+    public async Task HashMatchesReferenceAndObservesCancellation(int size)
+    {
+        var data = new byte[size];
+        new Random(42).NextBytes(data);
+        var path = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllBytesAsync(path, data);
+            await using var file = File.OpenRead(path);
+            Assert.Equal(System.Security.Cryptography.SHA256.HashData(data), await DriveBackend.HashStreamAsync(file, default));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => DriveBackend.HashStreamAsync(file, new(true)));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void LargePlanSpillsAndChecksEveryVersionRegardlessOfOrder()
+    {
+        var time = DateTime.UtcNow;
+        IntakePlan Make(bool reverse, bool edit)
+        {
+            var rows = new IntakeRows();
+            foreach (var i in reverse ? Enumerable.Range(0, 9000).Reverse() : Enumerable.Range(0, 9000))
+                rows.Add(new($"目录/{i}", IntakeKind.Upload, i,
+                    new LocalFileVersion(i, i, edit && i == 8999 ? time.AddTicks(1) : time)));
+            rows.Add(new("📁", IntakeKind.Folder, 0, Cloud: new CloudItem { IsDirectory = true, Path = "📁", ModifiedTime = time }));
+            rows.Complete();
+            Assert.True(rows.OnDisk);
+            Assert.True(Assert.Single(rows.ToSeed()).Cloud!.IsDirectory);
+            return new("root", "lab", rows);
+        }
+        using var first = Make(false, false);
+        using var second = Make(true, false);
+        using var changed = Make(false, true);
+        Assert.True(first.SameContents(second));
+        Assert.False(first.SameContents(changed));
+        Assert.Equal(9000, first.Count(IntakeKind.Upload));
+        Assert.Equal(8999L * 4500, first.UploadBytes);
+    }
+
+    [Fact]
+    public void RepeatedWritesOnlyProbeChangedPathUntilInvalidation()
+    {
+        var db = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".db");
+        var store = new SqliteMetadataStore(db);
+        try
+        {
+            store.Initialize();
+            var cache = new FolderPresenceCache();
+            cache.Track(store);
+            store.UpsertFiles(Enumerable.Range(0, 10000).Select(i =>
+                new FileRow($"doc/f{i}", $"p{i}", "", 0, true, false, 0, null)).ToArray());
+            cache.Read(store, false, _ => false, [], default);
+            for (var i = 0; i < 10000; i++) cache.Touch("p1", "doc/f1");
+            store.UpsertFiles([new("doc/f1", "p1", "", 0, true, false, 7, null)]);
+            int probes = 0;
+            Assert.Contains("doc", cache.Read(store, false, _ => { probes++; return true; }, [], default));
+            Assert.Equal(1, probes);
+            cache.Invalidate();
+            cache.Read(store, false, _ => { probes++; return false; }, [], default);
+            Assert.Equal(10001, probes);
+        }
+        finally { SqliteMetadataStore.Delete(db); }
+    }
+
+    [Fact]
+    public async Task SimulatorDetectsReplacedFileAndRestoredTimestamp()
+    {
+        var lab = Directory.CreateTempSubdirectory("KittyCache").FullName;
+        using var backend = new LabBackend(lab, new DrivePolicy([], 1));
+        var path = Path.Combine(lab, "Cloud", "item.txt");
+        async Task<string?> Hash() => (await backend.ListDirectoryAsync(backend.RemoteKey, "", new ListingOptions("sha256"))).Single().Hash;
+        try
+        {
+            File.WriteAllText(path, "abc");
+            var time = File.GetLastWriteTimeUtc(path);
+            var first = await Hash();
+            Assert.Equal(first, await Hash());
+            await Task.Delay(30);
+            File.WriteAllText(path, "xyz");
+            File.SetLastWriteTimeUtc(path, time);
+            var second = await Hash();
+            Assert.NotEqual(first, second);
+            File.WriteAllText(path + ".new", "def");
+            File.SetLastWriteTimeUtc(path + ".new", time);
+            File.Move(path + ".new", path, true);
+            Assert.NotEqual(second, await Hash());
+        }
+        finally { Directory.Delete(lab, true); }
+    }
+}

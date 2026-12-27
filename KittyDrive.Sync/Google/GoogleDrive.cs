@@ -90,9 +90,13 @@ public sealed partial class GoogleDrive : DriveBackend
 
     private void Forget(string path)
     {
-        foreach (var key in paths.Keys)
+        // Parent IDs are checked on descent. Missing names and single-file
+        // moves must not copy the entire path cache on every lookup.
+        observed.TryRemove(path, out _);
+        if (!paths.TryRemove(path, out var removed) || !removed.Folder) return;
+        foreach (var (key, _) in paths)
         {
-            if (key != path && !key.StartsWith(path + "/", StringComparison.Ordinal)) continue;
+            if (!key.StartsWith(path + "/", StringComparison.Ordinal)) continue;
             paths.TryRemove(key, out _);
             observed.TryRemove(key, out _);
         }

@@ -54,6 +54,20 @@ public sealed partial class MainWindow
             InvalidatePreview();
             Check(LoginChoices.Visibility == Visibility.Visible && !InspectButton.IsEnabled, "Configured, not signed in");
             await CaptureAsync("client-ready");
+            Check(GoogleCard.Visibility == Visibility.Visible, "Google card visible");
+            Fold(ClientGuide, true);
+            await Task.Delay(320);
+            Fold(Permissions, true);
+            await Task.Delay(320);
+            Check(ClientGuideBody.ActualHeight > 0 && PermissionsBody.ActualHeight > 0, "Help panels expanded");
+            Fold(ClientGuide, false);
+            await Task.Delay(80);
+            Fold(ClientGuide, true);
+            await Task.Delay(350);
+            Check(ClientGuideBody.ActualHeight > 0 && ClientGuideBody.Clip == null, "Interrupted expansion");
+            Fold(ClientGuide, false);
+            Fold(Permissions, false);
+            await Task.Delay(350);
             Navigation.SelectedItem = SettingsTab;
             await CaptureAsync("settings");
             Languages.SelectedIndex = 2;
@@ -132,6 +146,22 @@ public sealed partial class MainWindow
             Check(summary.ProviderPrimaryCommand.Label == T("Show"), "Explorer command");
             int changes = 0;
             statusSource.StatusUIChanged += (_, _) => changes++;
+            var primary = ((ExplorerStatus.Source)explorer.GetStatusUISource(DrivePolicy.ShellId(root))).Current!;
+            var extra = primary with { RootId = DrivePolicy.ShellId(Path.Combine(model.Home, "Second")),
+                State = Windows.Storage.Provider.StorageProviderState.Paused, Label = "Second", Space = null };
+            explorer.Update(primary, extra);
+            var second = explorer.ActivateForTest(extra.RootId);
+            Check(second.GetStatusUI().ProviderStateLabel == "Second" && second.GetStatusUI().QuotaUI == null,
+                "Separate folder status");
+            explorer.Update(extra with { State = Windows.Storage.Provider.StorageProviderState.InSync }, primary);
+            Check(second.GetStatusUI().ProviderState == Windows.Storage.Provider.StorageProviderState.InSync &&
+                changes == 0 && statusSource.GetStatusUI().QuotaUI != null, "Independent folder status");
+            explorer.Update(primary);
+            Check(second.GetStatusUI().ProviderState == Windows.Storage.Provider.StorageProviderState.Offline,
+                "Removed folder reset");
+            try { explorer.GetStatusUISource(extra.RootId); throw new InvalidOperationException("Stale root"); }
+            catch (ArgumentException) { }
+            TraceTest("Independent Explorer sources, reorder and detach OK");
             TraceTest("COM status source activation and quota OK");
             if (Environment.GetCommandLineArgs().Contains("--motion-preview")) await RecordPreviewAsync();
             await CaptureAsync("drive");
@@ -143,10 +173,86 @@ public sealed partial class MainWindow
             Navigation.SelectedItem = DriveTab;
             if (PeerButton.CornerRadius.TopLeft <= 0) throw new InvalidOperationException("Square secondary button");
             await CaptureAsync("drive-info");
+            Check(DrivesToggle.Padding.Left >= 8 && FoldersToggle.Padding.Left == DrivesToggle.Padding.Left &&
+                FoldersToggle.Padding.Right == FoldersToggle.Padding.Left, "Balanced hover padding");
+            Fold(DrivesToggle, false);
+            if (motion.Runs)
+            {
+                var closing = sections[DrivesToggle].Running!;
+                Check(closing.Children.Count == 2, "Height and arrow share the transition");
+                closing.Pause();
+                closing.SeekAlignedToLastTick(TimeSpan.FromMilliseconds(45));
+                await Task.Delay(70);
+                await CaptureAsync("arrow-mid", frame: true);
+                closing.Resume();
+            }
+            await Task.Delay(350);
+            Check(sections[DrivesToggle].Rotation.Angle == 0 && DrivesBody.Visibility == Visibility.Collapsed && ClientGuideBody.Visibility == Visibility.Collapsed,
+                "Sections collapsed");
+            Fold(DrivesToggle, true);
+            await Task.Delay(350);
+            Check(sections[DrivesToggle].Rotation.Angle == 180 && sections[ClientGuide].Rotation.Angle == 0,
+                "Section arrow endpoints");
+            Navigation.SelectedItem = SettingsTab;
+            ProxyChoices.SelectedIndex = 2;
+            ProxyAddress.Text = "127.0.0.1:7890";
+            await Task.Delay(300);
+            ProxyCard.StartBringIntoView();
+            await CaptureAsync("proxy");
+            Check(ProxyFields.Visibility == Visibility.Visible && TitleText.Text == T("Settings"), "Manual proxy");
+            SaveProxy(ProxySave, new RoutedEventArgs());
+            Check(model.Settings.Proxy?.Address == "http://127.0.0.1:7890", "Proxy saved");
+            ProxyChoices.SelectedIndex = 0;
+            SaveProxy(ProxySave, new RoutedEventArgs());
+            Navigation.SelectedItem = DriveTab;
+            Check(AddDriveButton.Visibility == Visibility.Visible && AddFolderBar.Visibility == Visibility.Visible &&
+                DriveHint.Text == T("DriveHint") && FolderHint.Text == T("FolderHint") &&
+                DriveCards != FolderCards, "Separate sidebar drives and in-place folders");
             Navigation.SelectedItem = HomeTab;
             Themes.SelectedIndex = 2;
             await appearanceTask;
             await CaptureAsync("drive-dark");
+            if (motion.Runs && ArtBox.Visibility == Visibility.Visible)
+            {
+                RefreshMascot(greet: true);
+                Check(motion.Playing(ArtBox), "Mascot greeting");
+                var greeting = motion.AnimationFor(ArtBox);
+                greeting.Pause();
+                greeting.SeekAlignedToLastTick(TimeSpan.FromMilliseconds(410));
+                await Task.Delay(100);
+                await CaptureAsync("mascot", frame: true);
+                greeting.Resume();
+                lastBadge = "Checking";
+                RefreshMascot();
+                var checking = motion.AnimationFor(ArtBox);
+                checking.Pause();
+                checking.SeekAlignedToLastTick(TimeSpan.FromMilliseconds(900));
+                lastBadge = "Syncing";
+                RefreshMascot();
+                Check(checking == motion.AnimationFor(ArtBox), "Keep sync phase");
+                lastBadge = "Ready";
+                RefreshMascot();
+                var landing = motion.AnimationFor(ArtBox);
+                var rise = (Microsoft.UI.Xaml.Media.Animation.DoubleAnimation)landing.Children[0];
+                Check(Math.Abs(rise.From.GetValueOrDefault() + 7) < .1 && rise.To == 0, "Land from sync peak");
+                await Task.Delay(550);
+                Check(!motion.Playing(ArtBox) && !motion.Playing(BusyIcon) && BusyBadge.Opacity == 0, "Landing complete");
+            }
+            Navigation.SelectedItem = SafetyTab;
+            Check(!motion.Playing(ArtBox), "Off-page mascot stopped");
+            foreach (int width in new[] { 1200, 1580, 850, 1048 })
+            {
+                double scale = GetDpiForWindow(handle) / 96.0;
+                AppWindow.Resize(new Windows.Graphics.SizeInt32((int)(width * scale), (int)(760 * scale)));
+                await CaptureAsync($"safety-{width}");
+                double Left(FrameworkElement element) =>
+                    element.TransformToVisual(Shell).TransformPoint(new Windows.Foundation.Point()).X;
+                Check(Math.Abs(Left(SafetyPage) - Left(PageHeader)) < 2 &&
+                    Math.Abs(SafetyPage.ActualWidth - PageHeader.ActualWidth) < 2 &&
+                    Left(SafetyPage) + SafetyPage.ActualWidth <= Shell.ActualWidth - 30,
+                    $"Safety page and header aligned at {width}");
+            }
+            Navigation.SelectedItem = HomeTab;
             await ToggleAsync();
             Check(model.Session == null && model.Profile!.Paused && DrivePolicy.Registered(root), "Pause");
             Check(changes > 0 && statusSource.GetStatusUI().ProviderState == Windows.Storage.Provider.StorageProviderState.Paused,
@@ -213,7 +319,7 @@ public sealed partial class MainWindow
             if (await result != accept || model.NoticeAccepted) throw new InvalidOperationException("Notice decision");
         }
         Navigation.SelectedItem = DriveTab;
-        if (!ClientGuide.IsExpanded) throw new InvalidOperationException("Missing onboarding");
+        if (ClientGuideBody.Visibility != Visibility.Visible) throw new InvalidOperationException("Missing onboarding");
         ManualClientClick(this, new RoutedEventArgs());
         await ClickDialog("Cancel");
         for (int i = 0; i < 50 && dialogOpen; i++) await Task.Delay(80);

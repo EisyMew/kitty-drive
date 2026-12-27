@@ -21,7 +21,8 @@ public sealed partial class ExplorerStatus(Action open) : IStorageProviderStatus
     private static readonly Guid registrationId = new(ClassId);
 #endif
     private readonly Factory factory = new();
-    private readonly Source source = new(open);
+    // The UI thread publishes the complete set. Explorer may query it from COM worker threads.
+    private volatile Dictionary<string, Source> sources = new(StringComparer.Ordinal);
     private uint cookie;
     public bool Registered => cookie != 0;
 
@@ -41,19 +42,36 @@ public sealed partial class ExplorerStatus(Action open) : IStorageProviderStatus
 
     public IStorageProviderStatusUISource GetStatusUISource(string syncRootId)
     {
-        if (string.IsNullOrEmpty(syncRootId) || source.Current?.RootId != syncRootId)
+        if (string.IsNullOrEmpty(syncRootId) || !sources.TryGetValue(syncRootId, out var source))
             throw new ArgumentException("Unknown sync root", nameof(syncRootId));
         return source;
     }
 
-    internal void Update(ExplorerSnapshot? current) => source.Publish(current);
+    internal void Update(params ExplorerSnapshot[] roots)
+    {
+        var previous = sources;
+        if (previous.Count == 1 && roots.Length == 1 && previous.TryGetValue(roots[0].RootId, out var existing))
+        {
+            existing.Publish(roots[0]);
+            return;
+        }
+        if (previous.Count == 0 && roots.Length == 0) return;
+        var next = new Dictionary<string, Source>(StringComparer.Ordinal);
+        foreach (var root in roots)
+            next.Add(root.RootId, previous.GetValueOrDefault(root.RootId) ?? new Source(open) { Current = root });
+        sources = next;
+        // Notify after swapping so a callback can immediately look up the new set.
+        foreach (var root in roots) next[root.RootId].Publish(root);
+        foreach (var (id, removed) in previous)
+            if (!next.ContainsKey(id)) removed.Publish(null);
+    }
 
     public void Dispose()
     {
         if (cookie != 0) CoRevokeClassObject(cookie);
         cookie = 0;
         factory.Target = null;
-        source.Publish(null);
+        Update();
     }
 
     internal sealed partial class Source(Action open) : IStorageProviderStatusUISource

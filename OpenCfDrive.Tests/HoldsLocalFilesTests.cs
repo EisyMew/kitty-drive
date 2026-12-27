@@ -28,6 +28,29 @@ public class HoldsLocalFilesTests : IDisposable
     private static bool Edited(string path) => true;
 
     [Fact]
+    public void IdlePollReusesOnlyUnchangedCompletePresence()
+    {
+        var cache = new FolderPresenceCache();
+        _store.UpsertFiles([new("docs/n", "local", "docs/n", 0, true, false, 1, null)]);
+        int calls = 0;
+        bool Probe(string path) { calls++; return true; }
+        cache.Read(_store, false, Probe, [], default).Add("pending");
+        Assert.DoesNotContain("pending", cache.Read(_store, false, Probe, [], default));
+        Assert.Equal(1, calls);
+        cache.Invalidate();
+        cache.Read(_store, false, Probe, [], default);
+        Assert.Equal(2, calls);
+        cache.Read(_store, true, Probe, ["missing"], default);
+        cache.Read(_store, false, Probe, [], default);
+        Assert.Equal(4, calls);
+        cache.Read(_store, true, _ => { cache.Invalidate(); return true; }, [], default);
+        cache.Read(_store, false, Probe, [], default);
+        Assert.Equal(5, calls);
+        _store.DeleteByRemotePath("docs/n");
+        Assert.DoesNotContain("docs", cache.Read(_store, false, Probe, [], default));
+    }
+
+    [Fact]
     public void TheRootIsAlwaysLocal() =>
         Assert.Contains("", CloudSyncEngine.LocalDirectories(_store, OnlineOnly));
 

@@ -11,6 +11,7 @@ internal sealed class TrayIcon : IDisposable
     private const uint Callback = 0x8000 + 330;
     private const uint Id = 1;
     private readonly IntPtr window;
+    private readonly Func<string, string> translate;
     private readonly nint receiver;
     private DateTimeOffset retry;
     private bool subscribed;
@@ -27,14 +28,15 @@ internal sealed class TrayIcon : IDisposable
     internal bool Active { get; private set; }
     internal string? Diagnostic { get; private set; }
 
-    public TrayIcon(IntPtr window, Action<TrayAction> click)
+    public TrayIcon(IntPtr window, Action<TrayAction> click, Func<string, string>? localize = null)
     {
-        this.window = window;
+        translate = localize ?? (key => T(key));
         action = click;
         callback = OnWindow;
         icon = LoadImageW(0, Path.Combine(AppContext.BaseDirectory, "Assets", "Kitty.ico"), 1, 20, 20, 0x10);
         if (icon == IntPtr.Zero) { Diagnostic = "LoadImage " + Marshal.GetLastWin32Error(); return; }
         receiver = CreateWindowExW(0x80, "Static", "Kitty Drive notifications", 0x80000000, 0, 0, 0, 0, 0, 0, 0, 0);
+        this.window = window == 0 ? receiver : window;
         if (receiver == 0 || !SetWindowSubclass(receiver, callback, Id, 0)) { Diagnostic = "Subclass " + Marshal.GetLastWin32Error(); return; }
         subscribed = true;
         Register();
@@ -102,7 +104,7 @@ internal sealed class TrayIcon : IDisposable
     {
         void Line(string text, int id = 0, bool disabled = false) =>
             AppendMenuW(menu, disabled ? 1u : 0, (nuint)id, text.Replace("&", "&&"));
-        void Add(TrayAction id, string key, bool disabled = false) => Line(T(key), (int)id, disabled);
+        void Add(TrayAction id, string key, bool disabled = false) => Line(translate(key), (int)id, disabled);
         void Divide() => AppendMenuW(menu, 0x0800, 0, "");
         Line(label.Split('\n')[0], disabled: true);
         if (!string.IsNullOrEmpty(detail)) Line(detail, disabled: true);

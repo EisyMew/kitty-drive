@@ -8,27 +8,62 @@ using OpenCfDrive.Core.Storage;
 namespace KittyDrive.Sync.Safety;
 
 public enum IntakeKind { Match, Folder, Upload, Online, Skip, Conflict, Blocked }
-public sealed record IntakeRow(string Relative, IntakeKind Kind, long Size, LocalFileVersion? Local = null, CloudItem? Cloud = null);
-public sealed record IntakePlan(string Root, string Remote, IReadOnlyList<IntakeRow> Items)
+public sealed record IntakeRow(string Relative, IntakeKind Kind, long Size, LocalFileVersion? Local = null, CloudItem? Cloud = null, string? RelatedPath = null);
+public sealed record IntakePlan(string Root, string Remote, IReadOnlyList<IntakeRow> Items) : IDisposable
 {
-    public int Count(IntakeKind kind) => Items.Count(i => i.Kind == kind);
+    public void Dispose() => (Items as IntakeRows)?.Dispose();
+    public int Count(IntakeKind kind) => Items is IntakeRows rows ? rows.Total(kind) : Items.Count(i => i.Kind == kind);
     public bool ReadOnly { get; init; }
-    public bool CanAttach => !ReadOnly && !Items.Any(i => i.Kind is IntakeKind.Blocked or IntakeKind.Conflict);
+    public bool CanAttach => !ReadOnly && Count(IntakeKind.Blocked) == 0 && Count(IntakeKind.Conflict) == 0;
     public bool Existing => Items.Any(i => i.Kind is not IntakeKind.Online);
-    public long UploadBytes => Items.Where(i => i.Kind == IntakeKind.Upload).Sum(i => i.Size);
+    public long UploadBytes => Items is IntakeRows rows ? rows.Bytes : Items.Where(i => i.Kind == IntakeKind.Upload).Sum(i => i.Size);
 
     // A confirmation covers this snapshot, not a newly arrived file or a newer version.
     public bool SameContents(IntakePlan next)
     {
-        static object Key(IntakeRow r) => (r.Relative, r.Kind, r.Size, r.Local, r.Cloud?.Hash, r.Cloud?.ModifiedTime, r.Cloud?.IsDirectory);
-        return Root == next.Root && Remote == next.Remote && ReadOnly == next.ReadOnly && Items.Count == next.Items.Count &&
-            Items.OrderBy(r => r.Relative, StringComparer.Ordinal).Select(Key)
-                .SequenceEqual(next.Items.OrderBy(r => r.Relative, StringComparer.Ordinal).Select(Key));
+        if (Root != next.Root || Remote != next.Remote || ReadOnly != next.ReadOnly || Items.Count != next.Items.Count)
+            return false;
+        static bool SameVersion(IntakeRow a, IntakeRow b) =>
+            a.RelatedPath == b.RelatedPath && a.Kind == b.Kind && a.Size == b.Size && a.Local == b.Local && a.Cloud?.Hash == b.Cloud?.Hash &&
+            a.Cloud?.ModifiedTime == b.Cloud?.ModifiedTime && a.Cloud?.IsDirectory == b.Cloud?.IsDirectory;
+        if (Items is IntakeRows { OnDisk: true } a && next.Items is IntakeRows { OnDisk: true } b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            using var firstRows = a.GetEnumerator();
+            using var secondRows = b.GetEnumerator();
+            while (firstRows.MoveNext())
+            {
+                if (!secondRows.MoveNext()) return false;
+                if (firstRows.Current.Relative != secondRows.Current.Relative)
+                    return a.Ordered().Zip(b.Ordered()).All(pair => pair.First.Relative == pair.Second.Relative &&
+                        SameVersion(pair.First, pair.Second));
+                if (!SameVersion(firstRows.Current, secondRows.Current)) return false;
+            }
+            return !secondRows.MoveNext();
+        }
+        // Repeated walks normally arrive in the same order. Avoid sorting two
+        // entire trees and boxing a tuple for every file in that common case.
+        for (var i = 0; i < Items.Count; ++i)
+        {
+            var left = Items[i];
+            var right = next.Items[i];
+            if (left.Relative != right.Relative)
+            {
+                var first = Items.OrderBy(row => row.Relative, StringComparer.Ordinal);
+                var second = next.Items.OrderBy(row => row.Relative, StringComparer.Ordinal);
+                return first.Zip(second).All(pair => pair.First.Relative == pair.Second.Relative &&
+                    SameVersion(pair.First, pair.Second));
+            }
+            if (!SameVersion(left, right)) return false;
+        }
+        return true;
     }
 }
 
 public static class Intake
 {
+    private static readonly HashSet<string> Music = new(StringComparer.OrdinalIgnoreCase)
+        { ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".wma", ".ape", ".alac", ".aiff" };
     private static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
 
     // Windows may disguise reparse points for ordinary apps. A sync provider must see
@@ -80,15 +115,34 @@ public static class Intake
         IProgress<int>? progress = null, CancellationToken ct = default)
     {
         root = RootPath(root);
-        var rows = new List<IntakeRow>();
+        var rows = new IntakeRows();
+        try
+        {
+            await WalkAsync(root, backend, policy, rows, progress, ct).ConfigureAwait(false);
+            rows.Complete();
+            return new(root, backend.RemoteKey, rows) { ReadOnly = !backend.Writable };
+        }
+        catch { rows.Dispose(); throw; }
+    }
+
+    private static async Task WalkAsync(string root, IKittyBackend backend, DrivePolicy policy, IntakeRows rows,
+        IProgress<int>? progress, CancellationToken ct)
+    {
+        long reportAt = 0;
+        void Report()
+        {
+            if (progress == null || Environment.TickCount64 < reportAt) return;
+            reportAt = Environment.TickCount64 + 150;
+            progress.Report(rows.Count);
+        }
         var queue = new Queue<(string Relative, bool HasRemote)>();
         queue.Enqueue(("", true));
         while (queue.TryDequeue(out var current))
         {
             ct.ThrowIfCancellationRequested();
             string folder = Path.Combine(root, current.Relative);
-            var local = Directory.Exists(folder) ? Directory.GetFileSystemEntries(folder) : [];
-            if (local.Any(path => Path.GetFileName(path).EndsWith(".cryptomator", StringComparison.OrdinalIgnoreCase)))
+            IEnumerable<string> local = Directory.Exists(folder) ? Directory.EnumerateFileSystemEntries(folder) : [];
+            if (Directory.Exists(folder) && Directory.EnumerateFileSystemEntries(folder, "*.cryptomator").Any())
             {
                 rows.Add(new(current.Relative, IntakeKind.Blocked, 0));
                 continue;
@@ -99,13 +153,14 @@ public static class Intake
                 : [];
             var cloud = remote.ToDictionary(x => x.Name, Names);
             var seen = new HashSet<string>(Names);
+            List<IntakeRow>? music = null;
             foreach (var path in local)
             {
                 ct.ThrowIfCancellationRequested();
                 string name = Path.GetFileName(path);
                 string relative = Path.GetRelativePath(root, path).Replace('\\', '/');
                 cloud.Remove(name, out var peer);
-                if (DrivePolicy.IsTemporary(name))
+                if (DrivePolicy.IsTemporary(name) || name.EndsWith(".cryptomator", StringComparison.OrdinalIgnoreCase))
                 {
                     // A Drive for Desktop staging folder signals a possible competing writer.
                     // Do not open the directory or inspect any of its children.
@@ -140,22 +195,59 @@ public static class Intake
                 }
 
                 var ver = LocalFileVersion.At(path) ?? throw new DriveException("FileBusy");
+                // Wait until all exact names are paired. A track already
+                // present on both sides is not a candidate for a rename.
+                if (peer == null && ver.Length > 0 && cloud.Count > 0 && Music.Contains(Path.GetExtension(name)))
+                {
+                    (music ??= []).Add(new(relative, IntakeKind.Upload, ver.Length, ver));
+                    continue;
+                }
                 var decision = peer == null ? IntakeKind.Upload : IntakeKind.Conflict;
                 if (peer != null && peer.Size == ver.Length && peer.Hash != null)
                 {
                     await using var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                    var hash = "sha256:" + Convert.ToHexString(await SHA256.HashDataAsync(file, ct).ConfigureAwait(false));
+                    var hash = "sha256:" + Convert.ToHexString(await DriveBackend.HashStreamAsync(file, ct).ConfigureAwait(false));
                     if (LocalFileVersion.Of(file.SafeFileHandle) != ver) throw new DriveException("FileBusy");
                     if (FileVersions.SameHash(hash, peer.Hash) == true) decision = IntakeKind.Match;
                 }
                 rows.Add(new(relative, decision, ver.Length, ver, peer));
-                if (rows.Count % 32 == 0) progress?.Report(rows.Count);
+                if (rows.Count % 32 == 0) Report();
+            }
+            if (music != null)
+            {
+                var sizes = new HashSet<long>();
+                var candidates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var item in cloud.Values)
+                {
+                    if (item.IsDirectory || item.Hash == null || !Music.Contains(Path.GetExtension(item.Name))) continue;
+                    sizes.Add(item.Size);
+                    candidates.TryAdd(item.Hash, item.Path);
+                }
+                foreach (var row in music)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (sizes.Contains(row.Size))
+                    {
+                        var path = Path.Combine(root, row.Relative);
+                        if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Offline)) != 0)
+                            throw new DriveException("FileBusy");
+                        await using var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                        var hash = "sha256:" + Convert.ToHexString(await DriveBackend.HashStreamAsync(file, ct).ConfigureAwait(false));
+                        if (LocalFileVersion.Of(file.SafeFileHandle) != row.Local) throw new DriveException("FileBusy");
+                        if (candidates.TryGetValue(hash, out var other))
+                        {
+                            rows.Add(row with { Kind = IntakeKind.Conflict, RelatedPath = other });
+                            continue;
+                        }
+                    }
+                    rows.Add(row);
+                }
             }
             foreach (var item in cloud.Values)
                 rows.Add(new(item.Path, IntakeKind.Online, item.Size, Cloud: item));
-            progress?.Report(rows.Count);
+            Report();
         }
-        return new(root, backend.RemoteKey, rows) { ReadOnly = !backend.Writable };
+        progress?.Report(rows.Count);
     }
 
     /// <summary>Called only after the user approved an unchanged, clean plan. No dehydrate, delete or network write here.</summary>
@@ -165,8 +257,16 @@ public static class Intake
             throw new DriveException("ReviewAgain");
         var cf = new CloudPlaceholderService();
         var seeded = new List<FileRow>();
-        foreach (var row in plan.Items.Where(x => x.Kind is IntakeKind.Match or IntakeKind.Folder)
-                     .OrderByDescending(x => x.Relative.Length))
+        void Flush()
+        {
+            store.UpsertFiles(seeded);
+            foreach (var dir in seeded.Where(x => x.IsDirectory)) store.MarkListed(dir.RemotePath.TrimEnd('/'));
+            seeded.Clear();
+        }
+        // WalkAsync is breadth-first. Reverse order keeps children before parents.
+        var matches = plan.Items is IntakeRows { OnDisk: true } rows ? rows.ToSeed() :
+            plan.Items.Where(x => x.Kind is IntakeKind.Match or IntakeKind.Folder).OrderByDescending(x => x.Relative.Length);
+        foreach (var row in matches)
         {
             var path = Path.Combine(plan.Root, row.Relative.Replace('/', '\\'));
             bool dir = row.Kind == IntakeKind.Folder;
@@ -179,10 +279,10 @@ public static class Intake
             if (!state.IsPlaceholder || state.Partial || !state.InSync) throw new DriveException("FileBusy", new IOException($"directory={dir}, state={state}"));
             seeded.Add(new FileRow(key, path, key, state.FileId, true, dir, row.Size, row.Cloud!.ModifiedTime, true,
                 row.Local?.Length, row.Local?.WriteUtc, row.Cloud.Hash));
+            if (seeded.Count == 1024) Flush();
         }
-        store.UpsertFiles(seeded);
+        Flush();
         store.SetConfig("HashType", "sha256");
-        foreach (var dir in seeded.Where(x => x.IsDirectory)) store.MarkListed(dir.RemotePath.TrimEnd('/'));
         store.MarkListed("");
     }
 }

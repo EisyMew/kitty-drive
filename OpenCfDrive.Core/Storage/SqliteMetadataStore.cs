@@ -9,8 +9,23 @@ public sealed class SqliteMetadataStore
 {
     private readonly string _dbPath;
 
+    // Strip a directory marker, then trim every non-slash character from the right.
+    // SQLite rtrim takes a set of characters. This leaves exactly "parent/" or "".
+    // Use built-ins so old clients can still write a database after the upgrade.
+    private const string ParentSql = "rtrim(rtrim(RemotePath, '/'), replace(RemotePath, '/', ''))";
+
     /// <summary>Whether <see cref="Initialize"/> put the database in WAL mode (see there).</summary>
     private bool _wal;
+    private long _revision;
+    internal event Action<string, string>? FileWritten;
+    internal long StructuralRevision => Interlocked.Read(ref _structural);
+    internal long Revision => Interlocked.Read(ref _revision);
+    private long _structural;
+    private void Changed(bool structural = true)
+    {
+        if (structural) Interlocked.Increment(ref _structural);
+        Interlocked.Increment(ref _revision);
+    }
 
     public SqliteMetadataStore(string dbPath)
     {
@@ -89,7 +104,17 @@ public sealed class SqliteMetadataStore
 
         foreach (var path in new[] { dbPath, dbPath + "-journal", dbPath + "-wal", dbPath + "-shm" })
         {
-            File.Delete(path);
+            // A just-closed handle can still be released by Windows after pool
+            // shutdown. Retry sharing violations only, never access failures.
+            for (int attempt = 0; ; attempt++)
+            {
+                try { File.Delete(path); break; }
+                catch (IOException ex) when (ex.HResult == unchecked((int)0x80070020) && attempt < 4)
+                {
+                    Thread.Sleep(25 << attempt);
+                    ReleasePool(dbPath);
+                }
+            }
         }
 
         if (Directory.Exists(DownloadsFolder(dbPath)))
@@ -167,18 +192,13 @@ public sealed class SqliteMetadataStore
             -- index serves that (one that minds case cannot), else each lookup
             -- reads every row, and a scan of the drive takes minutes.
             CREATE INDEX IF NOT EXISTS idx_files_local_path_nocase ON Files(LocalPath COLLATE NOCASE);
+            CREATE INDEX IF NOT EXISTS idx_files_parent ON Files(" + ParentSql + @");
+            CREATE INDEX IF NOT EXISTS idx_files_directories ON Files(Id) WHERE IsDirectory = 1;
             -- Only the few conflict copies, so that looking for them at every
             -- sync run reads those alone (see GetConflictCopies).
             CREATE INDEX IF NOT EXISTS idx_files_conflict_copies ON Files(LocalPath) WHERE " + IsConflictCopy + @";
         ";
         indexes.ExecuteNonQuery();
-
-        // Listings leave out names Windows can't use; an earlier version could
-        // still have rows for them.
-        connection.CreateFunction("usable", (string path) => ServerNames.AreUsable(path));
-        using var unusable = connection.CreateCommand();
-        unusable.CommandText = "DELETE FROM Files WHERE NOT usable(RemotePath);";
-        unusable.ExecuteNonQuery();
 
         // Config table for engine settings (no machine env needed)
         using var configTable = connection.CreateCommand();
@@ -189,6 +209,30 @@ public sealed class SqliteMetadataStore
             );
         ";
         configTable.ExecuteNonQuery();
+
+        // Validate legacy rows once. New rows use AUTOINCREMENT. A rename
+        // can change an older row, so move the checkpoint back in that same
+        // transaction (including writes by older versions of the client).
+        using (var migration = connection.BeginTransaction())
+        using (var validate = connection.CreateCommand())
+        {
+            connection.CreateFunction("usable", (string path) => ServerNames.AreUsable(path));
+            validate.Transaction = migration;
+            validate.CommandText = @"
+                CREATE TRIGGER IF NOT EXISTS validate_renamed_path AFTER UPDATE OF RemotePath ON Files
+                WHEN OLD.RemotePath <> NEW.RemotePath
+                BEGIN
+                    UPDATE Config SET Value=NEW.Id-1
+                    WHERE Key='PathsValidatedV1' AND CAST(Value AS INTEGER)>=NEW.Id;
+                END;
+                DELETE FROM Files WHERE Id > COALESCE(
+                    (SELECT CAST(Value AS INTEGER) FROM Config WHERE Key='PathsValidatedV1'), 0)
+                    AND NOT usable(RemotePath);
+                INSERT INTO Config(Key,Value) VALUES ('PathsValidatedV1', (SELECT IFNULL(MAX(Id),0) FROM Files))
+                ON CONFLICT(Key) DO UPDATE SET Value=excluded.Value WHERE Value<>excluded.Value;";
+            validate.ExecuteNonQuery();
+            migration.Commit();
+        }
 
         // Deletes and renames the user made that could not reach the server
         // (offline), in the order they were made. Kept across restarts, like
@@ -367,6 +411,10 @@ public sealed class SqliteMetadataStore
         }
 
         transaction.Commit();
+        Changed(structural: false);
+        if (FileWritten is { } notify)
+            foreach (var row in rows)
+                if (!row.IsDirectory) notify(row.LocalPath, row.RemotePath);
     }
 
     public FileRecord? GetByRemotePath(string remotePath)
@@ -582,37 +630,106 @@ public sealed class SqliteMetadataStore
     /// Tracked items directly inside a sync-root-relative directory ('/'
     /// separated, empty for the root). Directory rows end in '/'.
     /// </summary>
-    public IReadOnlyList<FileRecord> GetChildren(string relativeDirectory)
+    public IReadOnlyList<FileRecord> GetChildren(string relativeDirectory) => ReadChildren(relativeDirectory).ToList();
+
+    internal IEnumerable<FileRecord> ReadChildren(string relativeDirectory, CancellationToken ct = default)
     {
         var prefix = relativeDirectory.Length == 0 ? string.Empty : relativeDirectory.TrimEnd('/') + "/";
-
         using var connection = Open();
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT * FROM Files WHERE substr(RemotePath, 1, length(@prefix)) = @prefix AND RemotePath <> @prefix;";
+        command.CommandText = $"SELECT * FROM Files WHERE {ParentSql} = @prefix AND RemotePath <> @prefix ORDER BY Id;";
         command.Parameters.AddWithValue("@prefix", prefix);
         using var reader = command.ExecuteReader();
-        var results = new List<FileRecord>();
         while (reader.Read())
         {
-            var record = FileRecord.FromReader(reader);
-            if (!record.RemotePath[prefix.Length..].TrimEnd('/').Contains('/'))
-            {
-                results.Add(record);
-            }
+            ct.ThrowIfCancellationRequested();
+            yield return FileRecord.FromReader(reader);
         }
+    }
 
-        return results;
+    // One read snapshot: never tell Explorer a folder is complete after checking
+    // only the first page. The caller can stop at the first missing item.
+    internal bool AllChildrenPresent(string relativeDirectory, Func<string, bool> present, out bool any)
+    {
+        var prefix = relativeDirectory.Length == 0 ? string.Empty : relativeDirectory.TrimEnd('/') + "/";
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = $"SELECT LocalPath FROM Files WHERE {ParentSql} = @prefix AND RemotePath <> @prefix;";
+        command.Parameters.AddWithValue("@prefix", prefix);
+        using var reader = command.ExecuteReader();
+        any = false;
+        while (reader.Read())
+        {
+            any = true;
+            if (!present(reader.GetString(0))) return false;
+        }
+        return true;
+    }
+
+    // Drop the read lock before touching the filesystem. Bound the walk by the
+    // starting high water mark so continuous uploads cannot extend it forever.
+    internal IEnumerable<(string RemotePath, string LocalPath)> ReadPaths(bool filesOnly, CancellationToken ct = default)
+    {
+        const int batch = 1024;
+        long last = 0;
+        long high;
+        using (var db = Open())
+        using (var max = db.CreateCommand())
+        {
+            max.CommandText = "SELECT IFNULL(MAX(Id),0) FROM Files;";
+            high = (long)max.ExecuteScalar()!;
+        }
+        var page = new List<(string, string)>(batch);
+        while (last < high)
+        {
+            ct.ThrowIfCancellationRequested();
+            page.Clear();
+            using (var db = Open())
+            using (var cmd = db.CreateCommand())
+            {
+                cmd.CommandText = "SELECT Id,RemotePath,LocalPath FROM Files WHERE Id>@last AND Id<=@high " +
+                    (filesOnly ? "AND IsDirectory=0 " : "") + "ORDER BY Id LIMIT @limit;";
+                cmd.Parameters.AddWithValue("@last", last);
+                cmd.Parameters.AddWithValue("@high", high);
+                cmd.Parameters.AddWithValue("@limit", batch);
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    last = reader.GetInt64(0);
+                    page.Add((reader.GetString(1), reader.GetString(2)));
+                }
+            }
+            foreach (var row in page)
+            {
+                ct.ThrowIfCancellationRequested();
+                yield return row;
+            }
+            if (page.Count < batch) yield break;
+        }
+    }
+
+    private static SqliteCommand TreeQuery(SqliteConnection connection, string directory, string projection)
+    {
+        var cmd = connection.CreateCommand();
+        // With BINARY ordering '0' follows '/'. No LIKE escaping or prefix collisions.
+        cmd.CommandText = projection + " WHERE RemotePath >= @start AND RemotePath < @end;";
+        cmd.Parameters.AddWithValue("@start", directory.TrimEnd('/') + "/");
+        cmd.Parameters.AddWithValue("@end", directory.TrimEnd('/') + "0");
+        return cmd;
+    }
+
+    internal bool HasTree(string directory)
+    {
+        using var connection = Open();
+        using var cmd = TreeQuery(connection, directory, "SELECT 1 FROM Files");
+        return cmd.ExecuteScalar() != null;
     }
 
     /// <summary>Rows at or below a directory (the directory row ends in '/').</summary>
     public IReadOnlyList<FileRecord> GetTree(string directoryRemotePath)
     {
-        var prefix = directoryRemotePath.TrimEnd('/') + "/";
-
         using var connection = Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = "SELECT * FROM Files WHERE substr(RemotePath, 1, length(@prefix)) = @prefix;";
-        command.Parameters.AddWithValue("@prefix", prefix);
+        using var command = TreeQuery(connection, directoryRemotePath, "SELECT * FROM Files");
         using var reader = command.ExecuteReader();
         var results = new List<FileRecord>();
         while (reader.Read())
@@ -646,9 +763,9 @@ public sealed class SqliteMetadataStore
         command.Transaction = transaction;
         command.CommandText = @"
             DELETE FROM Files
-             WHERE substr(RemotePath, 1, length(@newPrefix)) = @newPrefix
+             WHERE RemotePath >= @newPrefix AND RemotePath < @newEnd
                AND substr(RemotePath, 1, length(@oldPrefix)) <> @oldPrefix
-               AND EXISTS (SELECT 1 FROM Files WHERE substr(RemotePath, 1, length(@oldPrefix)) = @oldPrefix);
+               AND EXISTS (SELECT 1 FROM Files WHERE RemotePath >= @oldPrefix AND RemotePath < @oldEnd);
             UPDATE Files
                SET RemotePath = @newPrefix || substr(RemotePath, length(@oldPrefix) + 1),
                    FileIdentity = @newPrefix || substr(FileIdentity, length(@oldPrefix) + 1),
@@ -656,26 +773,27 @@ public sealed class SqliteMetadataStore
                        WHEN length(RemotePath) = length(@oldPrefix) THEN @newLocal
                        ELSE @newLocal || @separator || replace(rtrim(substr(RemotePath, length(@oldPrefix) + 1), '/'), '/', @separator)
                    END
-             WHERE substr(RemotePath, 1, length(@oldPrefix)) = @oldPrefix;";
+             WHERE RemotePath >= @oldPrefix AND RemotePath < @oldEnd;";
+        command.Parameters.AddWithValue("@oldEnd", oldDirectory.TrimEnd('/') + "0");
+        command.Parameters.AddWithValue("@newEnd", newDirectory.TrimEnd('/') + "0");
         command.Parameters.AddWithValue("@oldPrefix", oldPrefix);
         command.Parameters.AddWithValue("@newPrefix", newPrefix);
         command.Parameters.AddWithValue("@newLocal", newLocal);
         command.Parameters.AddWithValue("@separator", Path.DirectorySeparatorChar.ToString());
         var renamed = command.ExecuteNonQuery();
         transaction.Commit();
+        Changed();
         return renamed;
     }
 
     /// <summary>Removes a directory row and every row below it.</summary>
     public int DeleteTree(string directoryRemotePath)
     {
-        var prefix = directoryRemotePath.TrimEnd('/') + "/";
-
         using var connection = Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = "DELETE FROM Files WHERE substr(RemotePath, 1, length(@prefix)) = @prefix;";
-        command.Parameters.AddWithValue("@prefix", prefix);
-        return command.ExecuteNonQuery();
+        using var command = TreeQuery(connection, directoryRemotePath, "DELETE FROM Files");
+        var deleted = command.ExecuteNonQuery();
+        if (deleted > 0) Changed();
+        return deleted;
     }
 
     /// <summary>Removes a tracked item after it was deleted locally and remotely.</summary>
@@ -685,7 +803,9 @@ public sealed class SqliteMetadataStore
         using var command = connection.CreateCommand();
         command.CommandText = "DELETE FROM Files WHERE RemotePath = @remotePath;";
         command.Parameters.AddWithValue("@remotePath", remotePath);
-        return command.ExecuteNonQuery() > 0;
+        var deleted = command.ExecuteNonQuery() > 0;
+        if (deleted) Changed();
+        return deleted;
     }
 
     /// <summary>
@@ -715,6 +835,7 @@ public sealed class SqliteMetadataStore
         command.Parameters.AddWithValue("@newFileIdentity", newFileIdentity);
         command.ExecuteNonQuery();
         transaction.Commit();
+        Changed();
         return GetByRemotePath(newRemotePath) is not null;
     }
 

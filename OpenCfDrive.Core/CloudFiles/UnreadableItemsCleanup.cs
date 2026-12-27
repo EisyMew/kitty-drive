@@ -47,13 +47,13 @@ internal static class UnreadableItemsCleanup
         var removed = 0;
         var problems = new List<string>();
 
-        var unreadable = localPaths
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList()
-            .AsParallel()
-            .AsOrdered()
-            .Where(IsUnreadable)
-            .ToList();
+        // Bound both the startup working set and the number of concurrent
+        // attribute probes, even on machines with many logical processors.
+        var unreadable = localPaths.Chunk(1024)
+            .SelectMany(chunk => chunk.Distinct(StringComparer.OrdinalIgnoreCase)
+                .AsParallel().AsOrdered().WithDegreeOfParallelism(Math.Min(Environment.ProcessorCount, 2))
+                .Where(IsUnreadable).ToArray())
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
         foreach (var path in unreadable)
         {

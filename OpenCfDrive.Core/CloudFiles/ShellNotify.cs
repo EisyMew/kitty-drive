@@ -38,7 +38,9 @@ public static class ShellNotify
     /// See <see cref="ItemsUnderWay"/> and <see cref="ShellItemStateWriter"/>.
     /// </summary>
     public static void ItemChanged(string path) =>
-        SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, path, IntPtr.Zero);
+        // Allow the shell to combine successive item invalidations. Explicit
+        // directory refreshes and navigation updates still flush immediately.
+        SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, path, IntPtr.Zero);
 
     /// <summary>
     /// Explorer reads the navigation pane entry ::<paramref name="clsid"/>

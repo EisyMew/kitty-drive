@@ -8,8 +8,9 @@
     <AssemblyName>KittyDrive.WinUI</AssemblyName>
     <Product>Kitty Drive</Product>
     <Description>Kitty Drive for Windows</Description>
-    <Version>0.2.15</Version>
+    <Version>0.2.29</Version>
     <UseWinUI>true</UseWinUI>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
     <WindowsPackageType>None</WindowsPackageType>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <PlatformTarget>x64</PlatformTarget>

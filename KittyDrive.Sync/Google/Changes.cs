@@ -40,9 +40,25 @@ public sealed partial class GoogleDrive
             if (!parent.CanAdd || source.ParentId == null) throw new DriveException("Permission");
             options += "&addParents=" + parent.Id + "&removeParents=" + source.ParentId;
         }
-        var result = Decode(await api.WriteAsync(HttpMethod.Patch, "files/" + source.Id + "?" + options,
-            new { name = Path.GetFileName(to) }, ct).ConfigureAwait(false));
-        if (source.Id != result.Id || result.Name != Path.GetFileName(to) || result.ParentId != parent.Id)
+        Node result;
+        try
+        {
+            result = Decode(await api.WriteAsync(HttpMethod.Patch, "files/" + source.Id + "?" + options,
+                new { name = Path.GetFileName(to) }, ct).ConfigureAwait(false));
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is not DriveException &&
+            ex is HttpRequestException or IOException or OperationCanceledException or System.Text.Json.JsonException)
+        {
+            // A proxy can lose the reply after Drive has committed the PATCH.
+            // Do not replay it or accept a different file with identical bytes.
+            result = await ByIdAsync(source.Id, ct).ConfigureAwait(false);
+            if (result.ParentId != parent.Id || result.Name != Path.GetFileName(to)) throw;
+            await VerifyBeforeCommitAsync(to, result, ct).ConfigureAwait(false);
+            await VerifyBeforeCommitAsync(from, null, ct).ConfigureAwait(false);
+        }
+        if (source.Id != result.Id || result.Name != Path.GetFileName(to) || result.ParentId != parent.Id ||
+            result.Folder != directory || !directory && (source.Size != result.Size ||
+                source.Sha256 != null && !string.Equals(source.Sha256, result.Sha256, StringComparison.OrdinalIgnoreCase)))
             throw new DriveException("Changed");
         Forget(from);
         Remember(to, result);

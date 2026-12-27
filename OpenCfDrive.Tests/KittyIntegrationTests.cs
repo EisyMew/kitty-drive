@@ -167,6 +167,81 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
     }
 
     [Fact]
+    public async Task MusicPreflightFlagsDifferentNamesWithoutMergingOrWriting()
+    {
+        using var backend = new LabBackend(Lab, policy);
+        File.WriteAllText(Path.Combine(Root, "晴天.mp3"), "ID3 v1 music");
+        File.WriteAllText(Path.Combine(Cloud, "garbled-123.mp3"), "ID3 v1 music");
+        File.WriteAllText(Path.Combine(Cloud, "other.mp3"), "ID3 v2 music");
+        using var plan = await Intake.InspectAsync(Root, backend, policy);
+        Assert.False(plan.CanAttach);
+        Assert.Equal("garbled-123.mp3", Assert.Single(plan.Items, x => x.Kind == IntakeKind.Conflict).RelatedPath);
+        Assert.Equal(0, plan.Count(IntakeKind.Upload));
+        Assert.Single(Directory.GetFiles(Root));
+        Assert.Equal(2, Directory.GetFiles(Cloud).Length);
+    }
+
+    [Theory]
+    [InlineData("afterRestart")]
+    [InlineData("beforeRename")]
+    [InlineData("afterRename")]
+    public async Task MusicRenameAcrossRestartThenTagEditKeepsOneFile(string edit)
+    {
+        const string old = "track.mp3";
+        const string name = "晴天 - 演唱者.mp3";
+        var local = Path.Combine(Root, name);
+        var remote = Path.Combine(Cloud, name);
+        // Optional FFmpeg fixture: ID3v2.3 TIT2=Take1, followed by MPEG audio.
+        var song = Environment.GetEnvironmentVariable("KITTY_TEST_TRACK") is { } fixture
+            ? File.ReadAllBytes(fixture) : "ID3\x03\0\0\0\0\0\x11TIT2\0\0\0\x07\0\0\0Take1\0"u8.ToArray();
+        int at = song.AsSpan().IndexOf("Take1"u8);
+        Assert.True(at >= 0);
+        File.WriteAllBytes(Path.Combine(Root, old), song);
+        song[at + 4] = (byte)'2';
+        Task EditTitle(string target) => UserAction(
+            $"$s=[IO.File]::Open('{target}','Open','ReadWrite','ReadWrite, Delete'); " +
+            $"try {{ $s.Position={at + 4}; $s.WriteByte(50) }} finally {{ $s.Dispose() }}");
+        await StartAsync();
+        await Until(() => File.Exists(Path.Combine(Cloud, old)) && new CloudPlaceholderService().QueryState(Path.Combine(Root, old)).InSync);
+        await session!.DisposeAsync();
+        session = null;
+        if (edit == "beforeRename") await EditTitle(old);
+        await UserAction($"Rename-Item -LiteralPath '{old}' -NewName '{name}'");
+        bool blocked = false;
+        if (edit == "afterRename")
+        {
+            try
+            {
+                using var stream = File.Open(local, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+                stream.Position = at + 4;
+                stream.WriteByte((byte)'2');
+            }
+            catch (IOException ex) when (ex.HResult == unchecked((int)0x801F0005))
+            {
+                // Some Windows builds reject opening a just-renamed placeholder
+                // while disconnected. Verify both originals before retrying.
+                blocked = true;
+            }
+        }
+        await StartAsync(reopen: true);
+        await Until(() => File.Exists(remote) && !File.Exists(Path.Combine(Cloud, old)));
+        if (edit == "afterRestart" || blocked)
+        {
+            var original = song.ToArray();
+            original[at + 4] = (byte)'1';
+            Assert.Equal(original, File.ReadAllBytes(local));
+            Assert.Equal(original, File.ReadAllBytes(remote));
+            await EditTitle(name);
+        }
+        await Until(() => File.Exists(remote) && File.ReadAllBytes(remote).SequenceEqual(song));
+        Assert.Equal(song, File.ReadAllBytes(local));
+        await Sync();
+        Assert.Equal(remote, Assert.Single(Directory.GetFiles(Cloud, "*.mp3")));
+        Assert.Equal(local, Assert.Single(Directory.GetFiles(Root, "*.mp3")));
+        Assert.Empty(session!.Policy.Waiting);
+    }
+
+    [Fact]
     public async Task RenameUploadDownloadAndHoldDeletes()
     {
         await StartAsync();
@@ -338,6 +413,83 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
         Assert.Equal("Protected", rename.Code);
         Assert.True(File.Exists(Path.Combine(vault, "vault.cryptomator")));
         Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(Lab, "Trash")));
+    }
+
+    [Theory]
+    [InlineData(@"D:\Example\Documents\", @"d:\example\DOCUMENTS", "AlreadyAdded")]
+    [InlineData(@"D:\Example\Documents\Printing", @"D:\Example\Documents", "InsideFolder")]
+    [InlineData(@"D:\Example\Documents", @"D:\Example\Documents\Printing", "AroundFolder")]
+    public void RejectOverlappingFolders(string candidate, string existing, string reason)
+    {
+        Assert.Equal(reason, Assert.Throws<FolderOverlapException>(() =>
+            Workspace.CheckOverlap(candidate, [existing])).Code);
+        Workspace.CheckOverlap(@"D:\Example\Documents2", [existing]);
+    }
+
+    [Fact]
+    public async Task PlaygroundFoldersSurviveRestartAndRejectNestedOrChangedSelections()
+    {
+        var location = Path.Combine(home, "Desktop");
+        var docs = Directory.CreateDirectory(Path.Combine(home, "Data", "Documents")).FullName;
+        var sibling = Directory.CreateDirectory(docs + "2").FullName;
+        string? primary = null;
+        try
+        {
+            await using (var first = new Workspace(location))
+            {
+                await first.StartLabAsync(true, default);
+                primary = first.Profile!.Root;
+                await Assert.ThrowsAsync<FolderOverlapException>(() => first.PreviewFolderAsync(primary, default));
+                var stale = await first.PreviewFolderAsync(docs, default);
+                File.WriteAllText(Path.Combine(docs, "note.txt"), "kept");
+                await Assert.ThrowsAsync<DriveException>(() => first.AddFolderAsync(stale, default));
+                Assert.False(DrivePolicy.Registered(docs));
+                await first.AddFolderAsync(await first.PreviewFolderAsync(docs, default), default);
+                await Assert.ThrowsAsync<FolderOverlapException>(() => first.PreviewFolderAsync(Path.Combine(docs, "Printing"), default));
+                await Assert.ThrowsAsync<FolderOverlapException>(() => first.PreviewFolderAsync(Path.GetDirectoryName(docs)!, default));
+                File.WriteAllText(Path.Combine(sibling, "before.txt"), "keep");
+                var bad = await Assert.ThrowsAsync<DriveException>(() =>
+                    first.PreviewFolderAsync(sibling, default, ConnectionKind.DedicatedDrive));
+                Assert.Equal("EmptyDriveRequired", bad.Code);
+                File.Delete(Path.Combine(sibling, "before.txt"));
+                var changed = await first.PreviewFolderAsync(sibling, default, ConnectionKind.DedicatedDrive);
+                File.WriteAllText(Path.Combine(sibling, "after.txt"), "keep");
+                await Assert.ThrowsAsync<DriveException>(() => first.AddFolderAsync(changed, default));
+                Assert.False(DrivePolicy.Registered(sibling));
+                File.Delete(Path.Combine(sibling, "after.txt"));
+                await first.AddFolderAsync(await first.PreviewFolderAsync(sibling, default, ConnectionKind.DedicatedDrive), default);
+                await Assert.ThrowsAsync<FolderOverlapException>(() => first.PreviewFolderAsync(sibling, default));
+                Assert.Equal(2, first.Companions.Count);
+                Assert.NotEqual(first.Companions[0].Cloud, first.Companions[1].Cloud);
+                await first.PauseAsync();
+            }
+            await using var second = new Workspace(location);
+            Assert.Equal(2, second.Companions.Count);
+            Assert.True(second.Companions.Single(f => f.Root == sibling).InSidebar);
+            Assert.False(second.Companions.Single(f => f.Root == docs).InSidebar);
+            await second.ResumeAsync(default);
+            Assert.All(second.Companions, f =>
+            {
+                Assert.NotNull(f.Session);
+                var cls = SyncRootRegistrar.NavigationPaneClsid(DrivePolicy.ShellId(f.Root));
+                if (!Guid.TryParse(cls, out _)) return; // no shell integration on headless test hosts
+                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Classes\CLSID\" + cls);
+                if (key != null) Assert.Equal(f.InSidebar ? 1 : 0, key.GetValue("System.IsPinnedToNameSpaceTree"));
+            });
+            await Assert.ThrowsAsync<FolderOverlapException>(() => second.PreviewFolderAsync(docs, default));
+            var empty = second.Companions.Single(f => f.Root == sibling);
+            await empty.Session!.CheckNowAsync(default);
+            await second.DetachCompanionAsync(empty);
+            Assert.False(DrivePolicy.Registered(sibling));
+            Assert.True(DrivePolicy.Registered(docs));
+            Assert.Equal("kept", File.ReadAllText(Path.Combine(docs, "note.txt")));
+        }
+        finally
+        {
+            DrivePolicy.Unregister(docs);
+            DrivePolicy.Unregister(sibling);
+            if (primary != null) DrivePolicy.Unregister(primary);
+        }
     }
 
     [Fact]

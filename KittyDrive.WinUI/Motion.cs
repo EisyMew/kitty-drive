@@ -6,7 +6,7 @@ using Windows.UI.ViewManagement;
 
 namespace KittyDrive.WinUI;
 
-internal sealed class Motion
+internal sealed partial class Motion
 {
     private readonly UISettings windows = new();
     private readonly Dictionary<DependencyObject, Storyboard> playing = [];
@@ -34,7 +34,7 @@ internal sealed class Motion
         foreach (var item in playing.Keys.ToArray()) Stop(item);
     }
 
-    private void Run(DependencyObject target, params DoubleAnimation[] animations)
+    private void Run(DependencyObject target, params Timeline[] animations)
     {
         Stop(target);
         if (!Runs) return;
@@ -152,17 +152,6 @@ internal sealed class Motion
         Run(target, step);
     }
 
-    public void Float(FrameworkElement target, bool moving)
-    {
-        if (!moving || !Runs) { Stop(target); return; }
-        if (playing.ContainsKey(target)) return;
-        var step = To(Prepare(target), "TranslateY", 0, -6, 1300);
-        step.AutoReverse = true;
-        step.EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut };
-        step.RepeatBehavior = RepeatBehavior.Forever;
-        Run(target, step);
-    }
-
     public void Meter(ProgressBar bar, double value, bool fromZero)
     {
         var from = fromZero ? 0 : bar.Value;
@@ -181,6 +170,7 @@ internal sealed class Motion
         public void Restore() => Destination.SetValue(Key, Original);
     }
     private readonly Dictionary<Timeline, Probe> probes = [];
+    internal Storyboard AnimationFor(FrameworkElement target) => playing[target];
     internal Grid? ProbeHost { get; set; }
     internal bool Sampling { get; set; }
     internal void Seek(int millisecond)

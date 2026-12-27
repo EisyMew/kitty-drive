@@ -87,11 +87,18 @@ public sealed class GoogleLogin
         Save(credentials, new DesktopClient(id, secret));
     }
 
-    public void SignOut()
+    public async Task SignOutAsync()
     {
-        if (File.Exists(grant)) File.Delete(grant);
-        access = null;
-        login = null;
+        // A rotating refresh token must never recreate account.dat after logout.
+        await renew.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            File.Delete(credentials);
+            File.Delete(grant);
+            access = null;
+            login = null;
+        }
+        finally { renew.Release(); }
     }
 
     internal static string Form(params (string Key, string Value)[] data) =>
