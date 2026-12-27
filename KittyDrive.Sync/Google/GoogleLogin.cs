@@ -125,6 +125,14 @@ public sealed class GoogleLogin
         return next.Account;
     }
 
+    public async Task<CloudCapacity> ReadCapacityAsync(CancellationToken ct)
+    {
+        var current = Account ?? throw new DriveException("SignIn");
+        var info = await DriveTransport.AboutAsync(Transport(), current.Writable, ct).ConfigureAwait(false);
+        if (Account != current || current.Id != info.Identity.Id) throw new DriveException("WrongAccount");
+        return info.Capacity;
+    }
+
     internal DriveTransport Transport() => new(http, TokenAsync);
 
     internal async Task<string> TokenAsync(string? invalid, CancellationToken ct)

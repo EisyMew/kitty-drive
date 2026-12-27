@@ -171,6 +171,14 @@
           <Button Grid.Column="2" x:Name="ClientButton" Style="{StaticResource Touch}" Click="ImportClick" k:Words.Key="ImportClient"/>
           <Button Grid.Column="2" x:Name="LogoutButton" Style="{StaticResource Touch}" Click="LogoutClick" k:Words.Key="Logout"/>
          </Grid>
+         <StackPanel x:Name="AccountStorage" Visibility="Collapsed" Spacing="7">
+          <Grid ColumnDefinitions="*,Auto">
+           <TextBlock k:Words.Key="GoogleQuota" FontWeight="SemiBold" VerticalAlignment="Center"/>
+           <Button Grid.Column="1" Click="RefreshAccount" k:Words.Key="ReloadSpace"/>
+          </Grid>
+          <ProgressBar x:Name="AccountMeter" Maximum="100"/>
+          <TextBlock x:Name="AccountUsage" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+         </StackPanel>
          <StackPanel x:Name="LoginChoices" Orientation="Horizontal" Spacing="9">
           <Button x:Name="GoogleButton" k:Words.Key="SignInRead" Click="LoginClick" Style="{StaticResource Touch}"/>
           <Button x:Name="AuthorizeButton" k:Words.Key="SignInWrite" Click="GrantClick" Style="{StaticResource Primary}"/>
@@ -274,7 +282,7 @@
         <Grid ColumnDefinitions="Auto,*" ColumnSpacing="15">
          <Image Source="ms-appx:///Assets/Kitty.png" Width="44" Height="44"/>
          <StackPanel Grid.Column="1" Spacing="5">
-          <TextBlock Text="Kitty Drive  ·  0.2.3" FontWeight="SemiBold"/>
+          <TextBlock Text="Kitty Drive  ·  0.2.4" FontWeight="SemiBold"/>
           <TextBlock k:Words.Key="Credits" Style="{StaticResource Muted}"/>
          </StackPanel>
         </Grid>

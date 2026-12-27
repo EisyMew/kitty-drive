@@ -104,6 +104,45 @@ public sealed partial class MainWindow
         }
     }
 
+    private int accountRequest;
+    private string? displayedAccount;
+    private CloudCapacity? accountSpace;
+    private string quotaMessage = "Checking";
+
+    private void RefreshAccount(object sender, RoutedEventArgs e) => ReadAccountSpace();
+
+    private async void ReadAccountSpace()
+    {
+        if (test || model.Google.Account is not { } account || closing) return;
+        int request = ++accountRequest;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        AccountUsage.Text = T("Checking");
+        try
+        {
+            var result = await model.Google.ReadCapacityAsync(timeout.Token);
+            if (request != accountRequest || account != model.Google.Account || closing) return;
+            accountSpace = result;
+        }
+        catch (Exception ex)
+        {
+            if (request != accountRequest || account != model.Google.Account || closing) return;
+            accountSpace = null;
+            quotaMessage = ex is DriveException error ? error.Code : "Unavailable";
+        }
+        ShowAccountSpace();
+    }
+
+    private void ShowAccountSpace()
+    {
+        AccountMeter.Visibility = Show(accountSpace?.Ratio != null);
+        AccountUsage.Text = accountSpace is not { } space ? T(quotaMessage)
+            : space.Ratio is { } ratio ? T("Used", Bytes(space.Used), Bytes(space.Total!.Value), ratio)
+                + "    ·    " + T("Left", Bytes(space.Remaining!.Value))
+            : T("UsedOnly", Bytes(space.Used));
+        if (accountSpace?.Ratio is { } fraction) motion.Meter(AccountMeter, fraction * 100, false);
+    }
+
     private void RenderSetup()
     {
         var drive = model.Profile;
@@ -118,12 +157,30 @@ public sealed partial class MainWindow
             LinkedNote.Text = drive.Demo ? T("LinkedLab") : drive.Label + "  ·  " + account?.Address;
             PeerButton.Content = T(drive.Demo ? "OpenLab" : "OpenCloud");
         }
+        AccountStorage.Visibility = Show(account != null && drive == null);
+        if (displayedAccount != account?.Id)
+        {
+            displayedAccount = account?.Id;
+            accountSpace = null;
+            accountRequest++;
+            quotaMessage = "Checking";
+            AccountMeter.Value = 0;
+        }
+        if (account != null && drive == null && page == 3)
+        {
+            ShowAccountSpace();
+            if (!test && accountSpace == null && quotaMessage == "Checking")
+            {
+                quotaMessage = "Working";
+                ReadAccountSpace();
+            }
+        }
         AccountTitle.Text = account == null ? "Google Drive" : account.Address;
         AccountDetail.Text = account == null ? T(model.Google.Configured ? "ClientReady" : "ClientMissing")
             : T(account.Writable ? "WriteGranted" : "ReadGranted");
         LogoutButton.Visibility = Show(account != null && drive == null);
         ClientButton.Visibility = Show(account == null);
-        GoogleButton.Visibility = Show(drive == null && account?.Writable != true);
+        GoogleButton.Visibility = Show(drive == null && account == null);
         LoginChoices.Visibility = Show(model.Google.Configured && model.Session == null);
         AuthorizeButton.Content = T(account?.Writable == true ? "Reauthorize" : "SignInWrite");
         PermissionNote.Visibility = Show(model.Google.Configured && drive == null);
