@@ -32,6 +32,18 @@ public class KittyLoadTests
     }
 
     [Fact]
+    public void StalledQueueBacksOffEvenWhenNoRequestsComplete()
+    {
+        Assert.True(BackgroundIo.QueueStalled(19, 0));
+        Assert.True(BackgroundIo.QueueStalled(5, 39 * 1024 * 1024));
+        Assert.False(BackgroundIo.QueueStalled(0, 0));
+        Assert.False(BackgroundIo.QueueStalled(4, 512 * 1024 * 1024));
+        int stall = BackgroundIo.CopyInterval(true, true, true);
+        Assert.InRange(stall, BackgroundIo.CopyInterval(true, true) + 1, 500);
+        Assert.Equal(100 + stall, BackgroundIo.NextDeadline(100, 12, true, 7, stall));
+    }
+
+    [Fact]
     public void OnlyQuietTimerOvershootEarnsOneBlockOfCredit()
     {
         int quiet = BackgroundIo.CopyInterval(false, false);

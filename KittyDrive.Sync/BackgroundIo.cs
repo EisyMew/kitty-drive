@@ -14,7 +14,8 @@ internal static class BackgroundIo
     private static long nextCopy, copyingUntil;
     private static int previousInterval;
     internal const int CopyBlock = 2 * 1024 * 1024;
-    private static nint query, throughput, latency, writes;
+    private static nint query, throughput, latency, writes, queueLength;
+    private static long stalledUntil;
     private static long throttled, waits;
     internal static long Throttled => Interlocked.Read(ref throttled);
     internal static long Delays => Interlocked.Read(ref waits);
@@ -83,6 +84,8 @@ internal static class BackgroundIo
                 // where the separate write counter is unavailable.
                 if (PdhAddEnglishCounterW(query, @"\PhysicalDisk(_Total)\Disk Write Bytes/sec", 0, out writes) != 0)
                     writes = 0;
+                if (PdhAddEnglishCounterW(query, @"\PhysicalDisk(_Total)\Current Disk Queue Length", 0, out queueLength) != 0)
+                    queueLength = 0;
             }
             if (PdhCollectQueryData(query) == 0)
             {
@@ -92,9 +95,13 @@ internal static class BackgroundIo
                 // write burst (a foreground copy) from our own cached writes.
                 if (Environment.TickCount64 < Volatile.Read(ref copyingUntil)) retry = 75;
                 var writeSpeed = writes != 0 ? Read(writes) : 0;
-                var pressure = CopyPressure(total, writeSpeed, slow);
+                // With no completions both throughput and measured latency
+                // can fall to zero even though the device is backlogged.
+                var stalled = queueLength != 0 && QueueStalled(Read(queueLength), total);
+                var pressure = stalled || CopyPressure(total, writeSpeed, slow);
                 var protectWrites = pressure || writeSpeed >= 128 * 1024 * 1024;
                 var expiry = Environment.TickCount64 + (pressure ? 900 : 450);
+                if (stalled) Volatile.Write(ref stalledUntil, expiry);
                 if (pressure) Volatile.Write(ref pressureUntil, expiry);
                 if (protectWrites) Volatile.Write(ref writesUntil, Math.Max(expiry, Volatile.Read(ref writesUntil)));
                 if (protectWrites || Contended(total, slow))
@@ -181,7 +188,11 @@ internal static class BackgroundIo
         latency > 0.015 || writes >= 320 * 1024 * 1024 ||
         (writes >= 160 * 1024 * 1024 && total - writes >= 192 * 1024 * 1024);
 
-    internal static int CopyInterval(bool writing, bool pressure) => pressure ? 88 : writing ? 12 : 7;
+    internal static bool QueueStalled(double queued, double bytesPerSecond) =>
+        queued >= 4 && bytesPerSecond < 64 * 1024 * 1024;
+
+    internal static int CopyInterval(bool writing, bool pressure, bool stalled = false) =>
+        stalled ? 320 : pressure ? 88 : writing ? 12 : 7;
 
     // Windows timers can oversleep a small budget by a full tick. Credit
     // at most one block, only for time actually spent waiting on a quiet
@@ -199,11 +210,12 @@ internal static class BackgroundIo
         {
             Volatile.Write(ref copyingUntil, Environment.TickCount64 + 500);
             Busy();
-            int delay = (int)Math.Clamp(nextCopy - Environment.TickCount64, 0, CopyInterval(true, true));
+            int delay = (int)Math.Clamp(nextCopy - Environment.TickCount64, 0, CopyInterval(true, true, true));
             if (delay > 0) await Task.Delay(delay, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             var now = Environment.TickCount64;
-            var interval = CopyInterval(ProtectWrites, now < Volatile.Read(ref pressureUntil));
+            var interval = CopyInterval(ProtectWrites, now < Volatile.Read(ref pressureUntil),
+                now < Volatile.Read(ref stalledUntil));
             nextCopy = NextDeadline(now, nextCopy, delay > 0, previousInterval, interval);
             previousInterval = interval;
         }
@@ -227,7 +239,9 @@ internal static class BackgroundIo
         var now = Environment.TickCount64;
         bool competing = now < Volatile.Read(ref pressureUntil) ||
             (ProtectWrites && now >= Volatile.Read(ref copyingUntil));
-        int delay = ReadDelay(now - started, competing);
+        int delay = now < Volatile.Read(ref stalledUntil)
+            ? (int)Math.Clamp(320 - (now - started), 0, 320)
+            : ReadDelay(now - started, competing);
         if (delay == 0) return;
         Interlocked.Increment(ref waits);
         await Task.Delay(delay, ct).ConfigureAwait(false);
@@ -241,9 +255,10 @@ internal static class BackgroundIo
         {
             // Even one writer can saturate metadata I/O. Space out starts
             // while busy, without adding a delay after a slow network write.
-            int delay = (int)Math.Clamp(nextSmall - Environment.TickCount64, 0, 16);
+            int delay = (int)Math.Clamp(nextSmall - Environment.TickCount64, 0, 100);
             if (delay > 0) await Task.Delay(delay, ct).ConfigureAwait(false);
-            nextSmall = Environment.TickCount64 + 16;
+            var now = Environment.TickCount64;
+            nextSmall = now + (now < Volatile.Read(ref stalledUntil) ? 100 : 16);
             Interlocked.Increment(ref throttled);
             return new Lease();
         }
