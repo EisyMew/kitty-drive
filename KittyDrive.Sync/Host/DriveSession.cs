@@ -145,7 +145,7 @@ public sealed class DriveSession : IAsyncDisposable
                 store.SetConfig("KittyRules", options.RuleKey);
                 store.SetConfig("KittyReady", "yes");
                 attached = true;
-            }) { Translate = options.Translate, Server = backend as DriveBackend,
+            }) { ExpectedRegistration = existing, Translate = options.Translate, Server = backend as DriveBackend,
                 Recovery = new RecoveryStore(options.RecoveryHome ?? Path.Combine(options.DataDirectory, "Recovery")) };
             if (backend is DriveBackend storage) storage.Recovery = policy.Recovery;
             running = new DriveSession(options, backend, lease, policy, log);
@@ -163,7 +163,7 @@ public sealed class DriveSession : IAsyncDisposable
             // No downloads, deletes or uploads have been issued during adoption.
             if (!existing && !attached && approved != null && running != null)
             {
-                DrivePolicy.Unregister(root);
+                if (running.Policy.RegistrationAttempted) DrivePolicy.Unregister(root);
                 SqliteMetadataStore.Delete(options.StateFile);
             }
             throw;

@@ -2,7 +2,6 @@ using System.Security.Cryptography;
 using System.Text;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Storage;
-using Windows.Storage.Provider;
 
 namespace KittyDrive.Sync.Safety;
 
@@ -332,23 +331,30 @@ public sealed partial class DrivePolicy : ISyncPolicy
     }
 
     public static string ShellId(string root) => Provider + SyncRootRegistrar.ShellSyncRootId(root)[SyncRootRegistrar.ProviderName.Length..];
-    public static bool Registered(string root) => SyncRootRegistrar.IsShellRegistered(ShellId(root));
+    public static bool Registered(string root) => ShellRoots.Registered(root);
 
     public SyncRootRegistrar.RegistrationResult Register(string path, Guid rootId, Guid providerId, string? label)
     {
-        OtherProviders.Check(path, Registered(path));
-        if (SyncRootRegistrar.IsSyncRoot(path) && !Registered(path))
-            throw new InvalidOperationException("Foreign sync root");
-        mounted = Path.GetFullPath(path);
         var name = string.IsNullOrWhiteSpace(label) ? "Kitty Drive" : label;
-        SyncRootRegistrar.RegisterWithShell(path, ShellId(path), name, [..rootId.ToByteArray(), ..providerId.ToByteArray()], Translate?.Invoke("ShellState") ?? "Kitty Drive");
+        var state = Translate?.Invoke("ShellState") ?? "Kitty Drive";
+        ShellRoots.Serialize(() =>
+        {
+            var existing = Registered(path);
+            if (ExpectedRegistration is bool expected && expected != existing) throw new DriveException("ReviewAgain");
+            OtherProviders.Check(path, existing);
+            if (!existing && SyncRootRegistrar.IsSyncRoot(path))
+                throw new InvalidOperationException("Foreign sync root");
+            mounted = Path.GetFullPath(path);
+            RegistrationAttempted = true;
+            SyncRootRegistrar.RegisterWithShell(path, ShellId(path), name, [..rootId.ToByteArray(), ..providerId.ToByteArray()], state);
+            if (!Registered(path)) throw new DriveException("RegistrationFailed");
+        });
         afterRegister?.Invoke();
         return new(true, "Kitty Drive registered.", true);
     }
 
-    public static void Unregister(string root)
-    {
-        if (Registered(root)) StorageProviderSyncRootManager.Unregister(ShellId(root));
-        if (Registered(root)) throw new IOException("Explorer still owns the drive");
-    }
+    internal bool? ExpectedRegistration { get; init; }
+    internal bool RegistrationAttempted { get; private set; }
+
+    public static void Unregister(string root) => ShellRoots.Unregister(root);
 }

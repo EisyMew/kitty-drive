@@ -221,7 +221,7 @@ public sealed partial class Workspace
                 catch (IOException) { throw new DriveException("KeepCompanion"); }
                 finally { CfApi.CfDisconnectSyncRoot(key); }
             }
-            DrivePolicy.Unregister(root);
+            await Task.Run(() => DrivePolicy.Unregister(root)).ConfigureAwait(false);
             File.Delete(folder.Marker);
             Companions = Companions.Where(other => other != folder).ToArray();
         }

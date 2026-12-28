@@ -14,12 +14,17 @@ internal static class OtherProviders
         try
         {
             string? own = reconnect ? DrivePolicy.ShellId(root) : null;
-            foreach (var entry in StorageProviderSyncRootManager.GetCurrentSyncRoots())
+            ShellRoots.Inspect(() =>
             {
-                if (entry.Path?.Path is not { Length: > 0 } path) continue;
-                if (entry.Id == own && string.Equals(Path.TrimEndingDirectorySeparator(path), root, StringComparison.OrdinalIgnoreCase)) continue;
-                if (Overlaps(root, path)) throw new DriveException("ForeignRoot");
-            }
+                void CheckMapping(string id, string path)
+                {
+                    if (id == own && string.Equals(Path.TrimEndingDirectorySeparator(path), root, StringComparison.OrdinalIgnoreCase)) return;
+                    if (Overlaps(root, path)) throw new DriveException("ForeignRoot");
+                }
+                foreach (var (id, path) in ShellRoots.UserMappings()) CheckMapping(id, path);
+                foreach (var entry in StorageProviderSyncRootManager.GetCurrentSyncRoots())
+                    if (entry.Path?.Path is { Length: > 0 } path) CheckMapping(entry.Id, path);
+            });
             foreach (var key in new[] { "OneDrive", "OneDriveCommercial", "OneDriveConsumer" })
             {
                 var other = Environment.GetEnvironmentVariable(key);

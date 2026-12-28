@@ -297,7 +297,7 @@ public sealed partial class Workspace : IAsyncDisposable
                 throw new DriveException("Pending");
             SetProfile(p with { Paused = true, CleanPause = false });
             await StopAsync().ConfigureAwait(false);
-            DrivePolicy.Unregister(p.Root);
+            await Task.Run(() => DrivePolicy.Unregister(p.Root)).ConfigureAwait(false);
             SetProfile(null);
         }
         finally { changes.Release(); }
