@@ -33,6 +33,19 @@ internal sealed class FolderPresenceCache
     private long _expires;
     private HashSet<string>? _folders;
 
+    // Atomic editor saves often replace a file by a rename. Only directory
+    // moves (or an unknown target) can change a whole subtree of hints.
+    internal void Rename(string oldPath, string oldRelative, string path, string relative, FileAttributes? attributes)
+    {
+        if (attributes is not { } flags || (flags & FileAttributes.Directory) != 0)
+        {
+            Invalidate();
+            return;
+        }
+        Touch(oldPath, oldRelative);
+        Touch(path, relative);
+    }
+
     internal void Invalidate()
     {
         lock (_gate)
@@ -42,7 +55,7 @@ internal sealed class FolderPresenceCache
         }
     }
 
-    internal HashSet<string> Read(SqliteMetadataStore store, bool force, Func<string, bool> present,
+    internal async ValueTask<HashSet<string>> ReadAsync(SqliteMetadataStore store, bool force, Func<string, bool> present,
         List<string> missingPinned, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -84,7 +97,7 @@ internal sealed class FolderPresenceCache
 
         _folders = null;
         HashSet<string> found;
-        ScanSlot.Wait(ct);
+        await ScanSlot.WaitAsync(ct).ConfigureAwait(false);
         try { found = CloudSyncEngine.LocalDirectories(store, present, ct); }
         finally { ScanSlot.Release(); }
         // A missed download must be retried on the very next run. Changes during

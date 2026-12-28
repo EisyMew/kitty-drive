@@ -75,6 +75,89 @@ public sealed class ServerConnectionTests : IDisposable
     }
 
     [Fact]
+    public async Task ReadProbeCannotRunFailingUploadsInATightLoop()
+    {
+        _server.Failed("upload connection closed");
+        var online = NextChangeAsync();
+        _server.CheckFromSync();
+        (await NextCheckAsync()).SetResult();
+        Assert.True(await online);
+
+        _time.Pass(TimeSpan.FromSeconds(3));
+        _server.Failed("upload still unavailable");
+        _server.CheckFromSync();
+        Assert.Equal(UploadRetries.First - TimeSpan.FromSeconds(3), _time.DueIn);
+        var rearmed = _time.NextSchedule();
+        for (int i = 0; i < 10_000; i++) _server.CheckFromSync();
+        Assert.False(rearmed.IsCompleted);
+        Assert.False(await _checkStarted.WaitAsync(TimeSpan.Zero));
+
+        online = NextChangeAsync();
+        _time.Pass(_time.DueIn!.Value);
+        _time.Fire();
+        (await NextCheckAsync()).SetResult();
+        Assert.True(await online);
+        Assert.Null(_time.DueIn);
+
+        // A later unrelated outage still gets its first quick probe.
+        _time.Pass(UploadRetries.First);
+        _server.Failed("another upload");
+        _server.CheckFromSync();
+        online = NextChangeAsync();
+        (await NextCheckAsync()).SetResult();
+        Assert.True(await online);
+    }
+
+    [Fact]
+    public async Task ManualRetryBypassesDelayAndCancellingOneWaitLeavesSharedProbeRunning()
+    {
+        _server.Failed("upload connection closed");
+        var first = _server.CheckForUserAsync(default);
+        (await NextCheckAsync()).SetResult();
+        await first.WaitAsync(Timeout);
+
+        _server.Failed("upload still unavailable");
+        _server.CheckFromSync();
+        Assert.Equal(UploadRetries.First, _time.DueIn);
+        using var cancel = new CancellationTokenSource();
+        var waiting = _server.CheckForUserAsync(cancel.Token);
+        var current = await NextCheckAsync();
+        var other = _server.CheckForUserAsync(default);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+        Assert.False(other.IsCompleted);
+        Assert.False(await _checkStarted.WaitAsync(TimeSpan.Zero));
+        current.SetResult();
+        await other.WaitAsync(Timeout);
+        Assert.True(_server.IsOnline);
+        Assert.Null(_time.DueIn);
+        _server.Failed("another failure");
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _server.CheckForUserAsync(cancel.Token));
+        Assert.False(await _checkStarted.WaitAsync(TimeSpan.Zero));
+    }
+
+    [Fact]
+    public async Task WatcherEventsDoNotShortenFailedHealthCheckBackoff()
+    {
+        _server.Failed("offline");
+        _server.CheckFromSync();
+        var current = await NextCheckAsync();
+        var scheduled = _time.NextSchedule();
+        current.SetException(new HttpRequestException("unreachable"));
+        await scheduled.WaitAsync(Timeout);
+        for (int i = 0; i < 100; i++) _server.CheckFromSync();
+        Assert.False(await _checkStarted.WaitAsync(TimeSpan.Zero));
+        Assert.Equal(ServerConnection.NextCheckAfter(1), _time.DueIn);
+
+        // Windows network-change events bypass a long outage timer.
+        var online = NextChangeAsync();
+        _server.CheckNow();
+        (await NextCheckAsync()).SetResult();
+        Assert.True(await online);
+        Assert.Null(_time.DueIn);
+    }
+
+    [Fact]
     public async Task OnlyOneCheckRuns_AtATime()
     {
         _server.Failed("down");

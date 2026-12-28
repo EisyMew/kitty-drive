@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using OpenCfDrive.Core.Control;
 using KittyDrive.Sync;
+using KittyDrive.Sync.Host;
 using OpenCfDrive.Core.CloudFiles;
 using OpenCfDrive.Core.Storage;
 using Xunit.Abstractions;
@@ -22,6 +23,50 @@ public sealed class MetadataScaleTests(ITestOutputHelper output)
         Assert.Equal("B/音乐/相同 名.mp3", Assert.Single(view.Active).Path);
         Assert.Equal(49, view.Recent.Count);
         Assert.Equal("A/59.log", view.Recent[0].Path);
+    }
+
+    [SkippableFact]
+    public async Task ReadStatusWhileAProblemScanIsBlocked()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("KITTY_SCALE_TEST") == "1", "Opt-in scale test");
+        var retries = new UploadRetries();
+        var conflicts = new UnsettledConflicts();
+        for (int i = 0; i < 100_000; ++i)
+        {
+            retries.InUse($"demo/{i}.log");
+            conflicts.Found($"demo/{i} (conflicted copy 2026-12-22 101500).txt");
+        }
+        using var stop = new CancellationTokenSource();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int loads = 0;
+        var cache = new ProblemPreviewCache(ct =>
+        {
+            Interlocked.Increment(ref loads);
+            entered.TrySetResult();
+            ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(20));
+            ct.ThrowIfCancellationRequested();
+            throw new TimeoutException();
+        }, stop.Token);
+        var activity = new SyncActivity(Conflicts: conflicts.KnownCount, HeldOpen: retries.HeldOpen);
+        try
+        {
+            Assert.True(cache.Read(activity).Loading);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            long counted = 0;
+            var timer = Stopwatch.StartNew();
+            for (int i = 0; i < 100_000; ++i)
+                if (cache.Read(activity).Loading) counted += retries.HeldOpen + conflicts.KnownCount;
+            timer.Stop();
+            output.WriteLine($"100k held + 100k conflicts, 100k display reads during stalled probes {timer.Elapsed.TotalMilliseconds:F2} ms, workers={loads}");
+            Assert.Equal(20_000_000_000L, counted);
+            Assert.Equal(1, loads);
+            Assert.False(cache.Pending.IsCompleted);
+        }
+        finally
+        {
+            stop.Cancel();
+            await cache.Pending.WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 
     [SkippableFact]
@@ -80,7 +125,7 @@ public sealed class MetadataScaleTests(ITestOutputHelper output)
     }
 
     [SkippableFact]
-    public void FiveMillionFiles()
+    public async Task FiveMillionFiles()
     {
         Skip.IfNot(Environment.GetEnvironmentVariable("KITTY_SCALE_TEST") == "1", "Opt-in scale test");
         var path = Path.Combine(Environment.GetEnvironmentVariable("KITTY_TEST_HOME") ?? Path.GetTempPath(),
@@ -134,9 +179,24 @@ public sealed class MetadataScaleTests(ITestOutputHelper output)
             Measure("Validate", 1, () => { store.Initialize(); return 1; });
             Measure("Reopen", 1, () => { new SqliteMetadataStore(path).Initialize(); return 1; }, 3);
             var presence = new FolderPresenceCache();
-            Measure("Cold scheduling hints", 1, () => presence.Read(store, false, _ => false, [], default).Count);
-            Measure("Idle scheduling hints", 1, () => presence.Read(store, false,
-                _ => throw new InvalidOperationException("Unexpected rescan"), [], default).Count, 100);
+            async Task Hints(string label, Func<string, bool> probe, int repetitions)
+            {
+                var before = GC.GetTotalAllocatedBytes(true);
+                var watch = Stopwatch.StartNew();
+                for (int i = 0; i < repetitions; i++)
+                    Assert.Single(await presence.ReadAsync(store, false, probe, [], default));
+                watch.Stop();
+                var bytes = GC.GetTotalAllocatedBytes(true) - before;
+                output.WriteLine($"{label} ({repetitions} runs): {watch.Elapsed.TotalMilliseconds / repetitions:F2} ms, " +
+                    $"{bytes / repetitions / 1048576.0:F2} MiB allocated per run");
+            }
+            await Hints("Cold scheduling hints", _ => false, 1);
+            await Hints("Idle scheduling hints", _ => throw new InvalidOperationException("Unexpected rescan"), 100);
+            for (int i = 0; i < 100_000; i++)
+                presence.Rename("draft.tmp", "flat/draft.tmp", "draft.txt", "flat/draft.txt", FileAttributes.Normal);
+            int probes = 0;
+            await Hints("After 100k editor renames", _ => { probes++; return false; }, 1);
+            Assert.Equal(2, probes);
         }
         finally
         {

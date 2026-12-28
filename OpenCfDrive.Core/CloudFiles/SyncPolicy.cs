@@ -18,6 +18,14 @@ public interface ISyncPolicy
 {
     string FormatItemState(string value, bool failure) => value;
     bool CanQueuePlainFiles => false;
+    bool ChecksSmallUploadStamp => false;
+    long ConcurrentEditLimit => 0;
+    bool TryReserveConcurrentEdit(string path) => false;
+    ValueTask<IDisposable?> ReserveUploadAsync(string path, CancellationToken ct) => default;
+    bool SourceChangedDuringUpload(IOException error) => false;
+    // The backend verified a receipt against the actual bytes it sent, but
+    // the file changed again. Never infer this from time or size alone.
+    Models.CloudItem? ConfirmedBeforeEdit(IOException error) => null;
     bool Excluded(string relative);
     bool LocalProtected(string relative);
     bool ProtectedTree(string relative);

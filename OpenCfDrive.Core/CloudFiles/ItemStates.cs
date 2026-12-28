@@ -72,6 +72,8 @@ public sealed class ItemStates : IDisposable
     private readonly HashSet<string> _reportedFailures = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Failure> _failing = new(StringComparer.OrdinalIgnoreCase);
     private long _failures;
+    private int _knownFailures;
+    internal int KnownFailures => Volatile.Read(ref _knownFailures);
     private readonly SemaphoreSlim _signal = new(0);
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _worker;
@@ -113,7 +115,10 @@ public sealed class ItemStates : IDisposable
         {
             if (active != null)
             {
-                try { await active.WaitAsync(TimeSpan.FromMilliseconds(500), ct).ConfigureAwait(false); }
+                // A cold Explorer property write can exceed 500 ms. Give
+                // just that write time to finish before opening the source.
+                // There is no file handle or worker thread held by this wait.
+                try { await active.WaitAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false); }
                 catch (TimeoutException) { } // validation still rejects any overlapping change
             }
             return new Reading(this, path);
@@ -224,11 +229,8 @@ public sealed class ItemStates : IDisposable
     {
         get
         {
-            lock (_gate)
-            {
-                ForgetGone();
-                return _failing.Count;
-            }
+            ForgetGone(default);
+            return KnownFailures;
         }
     }
 
@@ -236,11 +238,11 @@ public sealed class ItemStates : IDisposable
     public sealed record FailingItem(string LocalPath, string Problem, DateTimeOffset Time);
 
     /// <summary>The files <see cref="Failing"/> counts, newest first: at most <paramref name="most"/>.</summary>
-    public IReadOnlyList<FailingItem> NotSynced(int most)
+    public IReadOnlyList<FailingItem> NotSynced(int most, CancellationToken ct = default)
     {
+        ForgetGone(ct);
         lock (_gate)
         {
-            ForgetGone();
             return _failing
                 .OrderByDescending(pair => pair.Value.Order)
                 .Take(most)
@@ -249,12 +251,23 @@ public sealed class ItemStates : IDisposable
         }
     }
 
-    /// <summary>Must be called under <see cref="_gate"/>.</summary>
-    private void ForgetGone()
+    // File probes may block. Never hold the state writer's lock across them.
+    // Only retire the same failure we probed, never a concurrent replacement.
+    private void ForgetGone(CancellationToken ct)
     {
-        foreach (var path in _failing.Keys.Where(path => !File.Exists(path) && !Directory.Exists(path)).ToList())
+        if (KnownFailures == 0) return;
+        KeyValuePair<string, Failure>[] recorded;
+        lock (_gate) recorded = _failing.ToArray();
+        foreach (var (path, failure) in recorded)
         {
-            _failing.Remove(path);
+            ct.ThrowIfCancellationRequested();
+            if (File.Exists(path) || Directory.Exists(path)) continue;
+            lock (_gate)
+            {
+                if (!ReferenceEquals(_failing.GetValueOrDefault(path), failure)) continue;
+                _failing.Remove(path);
+                Volatile.Write(ref _knownFailures, _failing.Count);
+            }
         }
     }
 
@@ -313,6 +326,7 @@ public sealed class ItemStates : IDisposable
             {
                 changed = _failing.Remove(localPath);
             }
+            if (changed) Volatile.Write(ref _knownFailures, _failing.Count);
             if (_idle.Task.IsCompleted)
                 _idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
             if (!_pending.TryGetValue(localPath, out var entry))

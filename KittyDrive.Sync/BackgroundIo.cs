@@ -18,7 +18,32 @@ internal static class BackgroundIo
     // after all producers have been told to pause. Allow only one block
     // writer at a time, and shrink its next write as soon as it slows.
     private static readonly SemaphoreSlim imageWriter = new(1, 1);
+    // Reserve before renting a block or opening a source. A stalled device
+    // can retain only one writing block and one look-ahead block across roots.
+    private static readonly SemaphoreSlim imageBuffers = new(2, 2);
+
+    // One process may run many roots. Limit the number of frozen HTTP
+    // payloads across them without making a document queue behind videos.
+    // These permits are never held by Cloud Files downloads.
+    private static readonly SemaphoreSlim largeUploads = new(4, 4);
+    private static readonly SemaphoreSlim smallUploads = new(4, 4);
+
+    internal static async ValueTask<IDisposable?> ReserveUploadAsync(bool small, CancellationToken ct)
+    {
+        var gate = small ? smallUploads : largeUploads;
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        return new Lease(gate);
+    }
+
+    internal static async ValueTask<IDisposable> ReserveImageBufferAsync(CancellationToken ct)
+    {
+        await imageBuffers.WaitAsync(ct).ConfigureAwait(false);
+        return new Lease(imageBuffers);
+    }
+
     private static long slowWriteUntil, writeBackUntil;
+    // Read and updated only by the image writer.
+    private static long nextImageWrite;
     private static long shortWrites, slowWrites;
     internal static long ShortWrites => Interlocked.Read(ref shortWrites);
     internal static long SlowWrites => Interlocked.Read(ref slowWrites);
@@ -27,6 +52,12 @@ internal static class BackgroundIo
         latency >= 0.004 || (queue >= 2 && latency >= 0.002);
 
     internal static int WriteWindow(bool stressed) => stressed ? 256 * 1024 : 4 * 1024 * 1024;
+
+    // After a slow flush, first test the device with one small write per
+    // block. Then group at most 1 MiB between flushes. Eight back-to-back
+    // forced flushes per 2 MiB can otherwise starve an editor's own flush.
+    internal static bool ShouldDrain(long start, long end, long length, int window, bool slow) =>
+        end == length || end % (slow && start % CopyBlock != 0 ? 1024 * 1024 : window) == 0;
 
     internal static async ValueTask WriteBlockAsync(FileStream output, ReadOnlyMemory<byte> block, long offset,
         long length, CancellationToken ct)
@@ -37,9 +68,11 @@ internal static class BackgroundIo
             while (!block.IsEmpty)
             {
                 ct.ThrowIfCancellationRequested();
+                int pause = (int)Math.Clamp(nextImageWrite - Environment.TickCount64, 0, 100);
+                if (pause != 0) await Task.Delay(pause, ct).ConfigureAwait(false);
                 var now = Environment.TickCount64;
-                bool pressured = now < slowWriteUntil || now < Volatile.Read(ref writeBackUntil) ||
-                    now < Volatile.Read(ref pressureUntil);
+                bool slow = now < Volatile.Read(ref slowWriteUntil);
+                bool pressured = slow || now < Volatile.Read(ref writeBackUntil) || now < Volatile.Read(ref pressureUntil);
                 if (pressured) Interlocked.Increment(ref shortWrites);
                 int window = WriteWindow(pressured);
                 int size = Math.Min(block.Length, window - (int)(offset % window));
@@ -47,7 +80,12 @@ internal static class BackgroundIo
                 await output.WriteAsync(block[..size], ct).ConfigureAwait(false);
                 offset += size;
                 block = block[size..];
-                if (offset == length || offset % window == 0) output.Flush(true);
+                bool drain = ShouldDrain(offset - size, offset, length, window, slow);
+                if (drain)
+                {
+                    await BackgroundDisk.RunAsync(() => output.Flush(true), ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                }
 
                 // PDH is sampled asynchronously and may not be available.
                 // React to the actual write as well, including the flush.
@@ -55,8 +93,12 @@ internal static class BackgroundIo
                 if (elapsed >= 8)
                 {
                     Interlocked.Increment(ref slowWrites);
-                    slowWriteUntil = Environment.TickCount64 + 1500;
-                    if (!block.IsEmpty) await Task.Delay(1, ct).ConfigureAwait(false);
+                    Volatile.Write(ref slowWriteUntil, Environment.TickCount64 + 1500);
+                    nextImageWrite = Environment.TickCount64 + Math.Clamp((long)elapsed, 16L, 100L);
+                }
+                else if (slow && drain)
+                {
+                    nextImageWrite = Environment.TickCount64 + 12;
                 }
             }
         }
@@ -298,7 +340,8 @@ internal static class BackgroundIo
             await DrainAsync(ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             var now = Environment.TickCount64;
-            var interval = CopyInterval(ProtectWrites, now < Volatile.Read(ref pressureUntil),
+            var interval = CopyInterval(ProtectWrites, now < Volatile.Read(ref pressureUntil) ||
+                now < Volatile.Read(ref slowWriteUntil),
                 now < Volatile.Read(ref stalledUntil));
             nextCopy = NextDeadline(now, nextCopy, delay > 0, previousInterval, interval);
             previousInterval = interval;
@@ -332,10 +375,14 @@ internal static class BackgroundIo
         await Task.Delay(delay, ct).ConfigureAwait(false);
     }
 
-    internal static async ValueTask<IDisposable?> LimitSmallAsync(CancellationToken ct)
+    internal static ValueTask<IDisposable?> LimitSmallAsync(bool localWriter, CancellationToken ct)
     {
         Volatile.Write(ref smallUntil, Environment.TickCount64 + 500);
-        if (!Busy()) return null;
+        return Busy() ? PaceSmallAsync(localWriter, ct) : default;
+    }
+
+    internal static async ValueTask<IDisposable?> PaceSmallAsync(bool localWriter, CancellationToken ct)
+    {
         await singleWriter.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -347,7 +394,11 @@ internal static class BackgroundIo
             var now = Environment.TickCount64;
             nextSmall = now + (now < Volatile.Read(ref stalledUntil) ? 100 : 16);
             Interlocked.Increment(ref throttled);
-            return new Lease();
+            // Only local copies need the writer while work is in flight.
+            // HTTP responses and retry delays must not block another root.
+            if (localWriter) return new Lease(singleWriter);
+            singleWriter.Release();
+            return null;
         }
         catch
         {
@@ -356,8 +407,9 @@ internal static class BackgroundIo
         }
     }
 
-    private sealed class Lease : IDisposable
+    private sealed class Lease(SemaphoreSlim gate) : IDisposable
     {
-        public void Dispose() => singleWriter.Release();
+        private SemaphoreSlim? held = gate;
+        public void Dispose() => Interlocked.Exchange(ref held, null)?.Release();
     }
 }

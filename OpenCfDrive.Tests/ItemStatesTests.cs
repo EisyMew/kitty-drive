@@ -61,6 +61,25 @@ public class ItemStatesTests
     }
 
     [Fact]
+    public async Task SlowInitialExplorerHintDoesNotRaceTheFirstReadOfThatFile()
+    {
+        var writer = new RecordingWriter(block: true);
+        using var states = new ItemStates(writer, workers: 2, paceHints: true);
+        states.WaitingToUpload("video");
+        await writer.Started.WaitAsync(TimeSpan.FromSeconds(5));
+        var reading = states.BeginReadAsync("video", default).AsTask();
+        try
+        {
+            using var independent = await states.BeginReadAsync("note", default).AsTask().WaitAsync(TimeSpan.FromSeconds(1));
+            await Task.Delay(700);
+            Assert.False(reading.IsCompleted);
+        }
+        finally { writer.Release(); }
+        using var lease = await reading.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Single(writer.ValuesFor("video"));
+    }
+
+    [Fact]
     public async Task ActivePropertyWriteFinishesBeforeSnapshotAndCancellationReleasesThePath()
     {
         // Failing excludes paths that have since disappeared.
@@ -420,7 +439,10 @@ public class ItemStatesTests
             Assert.Equal(3, told);
 
             File.Delete(b);
+            Assert.Equal(1, states.KnownFailures);
+            Assert.Throws<OperationCanceledException>(() => states.NotSynced(10, new CancellationToken(true)));
             Assert.Equal(0, states.Failing);
+            Assert.Equal(0, states.KnownFailures);
 
             // Changed again, it is sent anew: not failing while it waits.
             states.CouldNotSync(a, "refused");

@@ -33,6 +33,22 @@ public class KittyLoadTests
     }
 
     [Fact]
+    public void ASlowBlockHasAShortProbeBoundedWriteBackAndAnUnconditionalTail()
+    {
+        const int mib = 1024 * 1024;
+        var window = BackgroundIo.WriteWindow(true);
+        long length = 2L * BackgroundIo.CopyBlock + 39;
+        var drains = new List<long>();
+        for (long start = 0; start < length; start += window)
+        {
+            long end = Math.Min(length, start + window);
+            if (BackgroundIo.ShouldDrain(start, end, length, window, slow: true)) drains.Add(end);
+        }
+        Assert.Equal(new long[] { window, mib, 2 * mib, 2 * mib + window, 3 * mib, 4 * mib, length }, drains);
+        Assert.True(BackgroundIo.ShouldDrain(0, length, length, BackgroundIo.WriteWindow(false), slow: false));
+    }
+
+    [Fact]
     public async Task SlowImageFlushShrinksTheNextWriteAndAlwaysDrainsTheTail()
     {
         Assert.False(BackgroundIo.WriteBackPressure(0, 0.0003));
@@ -53,7 +69,12 @@ public class KittyLoadTests
         }
         Assert.True(stream.Drained.Count >= 3);
         Assert.InRange(stream.Drained[0], 1L, 4 * 1024 * 1024L);
-        Assert.InRange(stream.Drained[1] - stream.Drained[0], 1L, 256 * 1024L);
+        // The shared writer may already have been under pressure at entry.
+        // Every following full block starts with a 256 KiB probe.
+        long nextBlock = (stream.Drained[0] + buffer.Length - 1) / buffer.Length * buffer.Length;
+        Assert.Contains(nextBlock + BackgroundIo.WriteWindow(true), stream.Drained);
+        if (stream.Drained[0] == nextBlock)
+            Assert.Equal(BackgroundIo.WriteWindow(true), stream.Drained[1] - stream.Drained[0]);
         Assert.Equal(length, stream.Drained[^1]);
         Assert.Equal(length, stream.Length);
     }
@@ -278,6 +299,42 @@ public class KittyLoadTests
     }
 
     [Fact]
+    public void ConfirmedReplacementsRefreshOnlyTheMostRecentMove()
+    {
+        var dir = Directory.CreateTempSubdirectory("EditorOrder");
+        var path = Path.Combine(dir.FullName, "db.sqlite");
+        try
+        {
+            const string from = @"C:\root\writing.tmp", to = @"C:\root\note.txt";
+            var db = new SqliteMetadataStore(path);
+            db.Initialize();
+            var queue = new LocalChanges(db);
+            queue.Deleted(@"C:\root\old", "old", 42, false);
+            queue.Renamed(from, to, "writing.tmp", null);
+            var original = queue.Structural().Last();
+            Assert.False(queue.RepeatEditorSave(from, to));
+            for (int i = 0; i < 1000; i++) Assert.True(queue.RepeatEditorSave(from, to, replacement: true));
+            queue.Complete([original]);
+            Assert.Equal(2, db.GetPendingChanges().Count);
+            Assert.Equal(2, queue.Structural().Count);
+            Assert.True(queue.HasChangeFor(to, [original]));
+            Assert.True(queue.StillWriting(to));
+            var replay = new LocalChanges(db);
+            replay.LoadJournal();
+            Assert.False(replay.RepeatEditorSave(from, to, replacement: true));
+            queue.Renamed(to, @"C:\root\away.txt", "note.txt", null);
+            Assert.False(queue.RepeatEditorSave(from, to, replacement: true));
+            queue.Complete(queue.Structural());
+            Assert.Empty(db.GetPendingChanges());
+        }
+        finally
+        {
+            SqliteMetadataStore.Delete(path);
+            dir.Delete(true);
+        }
+    }
+
+    [Fact]
     public void RepeatedEditorMoveKeepsOneDurableEntryAndNeverAcknowledgesALaterSave()
     {
         var dir = Directory.CreateTempSubdirectory("EditorJournal");
@@ -315,6 +372,24 @@ public class KittyLoadTests
             SqliteMetadataStore.Delete(path);
             dir.Delete(true);
         }
+    }
+
+    [Fact]
+    public void ConcurrentEditCannotDrainAChangedOrLargeQueue()
+    {
+        var changes = new LocalChanges(new SqliteMetadataStore(":memory:"));
+        changes.Changed("note");
+        var signal = changes.LastSequence;
+        var sent = Assert.Single(changes.SmallSnapshot(signal)!);
+        changes.RepeatWrite("note");
+        Assert.Null(changes.SmallSnapshot(signal));
+        changes.Complete([sent]);
+        Assert.True(Assert.Single(changes.Pending()).Seq > signal);
+        for (int i = 0; i < 3; i++) changes.Changed($"{i}");
+        Assert.Equal(4, changes.SmallSnapshot(changes.LastSequence)!.Length);
+        changes.Changed("overflow");
+        Assert.Null(changes.SmallSnapshot(changes.LastSequence));
+        Assert.Equal(5, changes.Pending().Count);
     }
 
     [Fact]
@@ -430,7 +505,7 @@ public class KittyLoadTests
     }
 
     [Fact]
-    public void RepeatedWritesOnlyProbeChangedPathUntilInvalidation()
+    public async Task RepeatedWritesOnlyProbeChangedPathUntilInvalidation()
     {
         var db = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".db");
         var store = new SqliteMetadataStore(db);
@@ -441,14 +516,14 @@ public class KittyLoadTests
             cache.Track(store);
             store.UpsertFiles(Enumerable.Range(0, 10000).Select(i =>
                 new FileRow($"doc/f{i}", $"p{i}", "", 0, true, false, 0, null)).ToArray());
-            cache.Read(store, false, _ => false, [], default);
+            await cache.ReadAsync(store, false, _ => false, [], default);
             for (var i = 0; i < 10000; i++) cache.Touch("p1", "doc/f1");
             store.UpsertFiles([new("doc/f1", "p1", "", 0, true, false, 7, null)]);
             int probes = 0;
-            Assert.Contains("doc", cache.Read(store, false, _ => { probes++; return true; }, [], default));
+            Assert.Contains("doc", await cache.ReadAsync(store, false, _ => { probes++; return true; }, [], default));
             Assert.Equal(1, probes);
             cache.Invalidate();
-            cache.Read(store, false, _ => { probes++; return false; }, [], default);
+            await cache.ReadAsync(store, false, _ => { probes++; return false; }, [], default);
             Assert.Equal(10001, probes);
         }
         finally { SqliteMetadataStore.Delete(db); }

@@ -33,7 +33,10 @@ public sealed class UnsettledConflictsTests : IDisposable
         Assert.Equal([b, folder], conflicts.List(10));
         File.Delete(b);
         Directory.Delete(folder);
+        Assert.Equal(2, conflicts.KnownCount);
+        Assert.Throws<OperationCanceledException>(() => conflicts.List(10, new CancellationToken(true)));
         Assert.Equal(0, conflicts.Count);
+        Assert.Equal(0, conflicts.KnownCount);
 
         // One that is there no more when it is found is settled already.
         conflicts.Found(b);

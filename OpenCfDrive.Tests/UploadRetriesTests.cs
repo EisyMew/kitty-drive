@@ -109,6 +109,42 @@ public sealed class UploadRetriesTests
         Assert.Equal(UploadRetries.First, retries.Failed(File, "no").Retry.Wait);
     }
 
+    [Fact]
+    public void InterruptedEditGetsOneEarlyCheckThenRegularBackoff()
+    {
+        var retries = New();
+        retries.RecheckEdit(File);
+        Assert.Equal([File], Due(retries));
+        Assert.False(Assert.Single(retries.Due()).InUse);
+        Assert.Equal(0, retries.HeldOpen);
+        Assert.Equal(UploadRetries.First, retries.Failed(File, "busy").Retry.Wait);
+        retries.RecheckEdit(File);
+        Assert.Empty(retries.Due());
+        _clock.Advance(UploadRetries.First);
+        Assert.Equal([File], Due(retries));
+        retries.Forget(File);
+        Assert.Empty(retries.Due());
+    }
+
+    [Fact]
+    public void OpenCountFollowsConversionAndDirectoryRemoval()
+    {
+        var retries = New();
+        retries.InUse(File);
+        retries.InUse(File.ToUpperInvariant());
+        retries.InUse(@"C:\drive\b");
+        retries.InUse(@"C:\drive2\a");
+        Assert.Equal(3, retries.HeldOpen);
+        retries.Failed(File, "denied");
+        Assert.Equal(2, retries.HeldOpen);
+        retries.InUse(File);
+        retries.ForgetUnder(@"C:\drive");
+        Assert.Equal(1, retries.HeldOpen);
+        retries.Forget(@"C:\drive2\a");
+        retries.Forget(@"C:\drive2\a");
+        Assert.Equal(0, retries.HeldOpen);
+    }
+
     private sealed class Clock : TimeProvider
     {
         private DateTimeOffset _now = new(2026, 11, 30, 12, 0, 0, TimeSpan.Zero);

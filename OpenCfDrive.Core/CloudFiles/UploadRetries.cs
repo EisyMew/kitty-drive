@@ -23,6 +23,7 @@ public sealed partial class UploadRetries(TimeProvider? time = null)
 
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly object _gate = new();
+    private int _heldOpen;
     private readonly Dictionary<string, Retry> _retries = new(StringComparer.OrdinalIgnoreCase);
 
     /// <param name="At">When it is sent again.</param>
@@ -49,6 +50,7 @@ public sealed partial class UploadRetries(TimeProvider? time = null)
 
             wait = wait < First ? First : wait > Longest ? Longest : wait;
             var retry = new Retry(localPath, wait, _time.GetUtcNow() + wait, reason, InUse: false);
+            if (before is { InUse: true }) Interlocked.Decrement(ref _heldOpen);
             _retries[localPath] = retry;
             return (retry, before is null || before.InUse || before.Reason != reason);
         }
@@ -61,20 +63,27 @@ public sealed partial class UploadRetries(TimeProvider? time = null)
         {
             var before = _retries.GetValueOrDefault(localPath);
             _retries[localPath] = new Retry(localPath, TimeSpan.Zero, _time.GetUtcNow(), "", InUse: true);
-            return before is not { InUse: true };
+            if (before is { InUse: true }) return false;
+            Interlocked.Increment(ref _heldOpen);
+            return true;
         }
     }
 
     /// <summary>How many files wait for another program to close them.</summary>
-    public int HeldOpen
+    public int HeldOpen => Volatile.Read(ref _heldOpen);
+
+    // One early recheck for a source that changed in flight. Another
+    // interruption before success follows the normal bounded backoff.
+    internal void RecheckEdit(string path)
     {
-        get
-        {
-            lock (_gate)
-            {
-                return _retries.Values.Count(r => r.InUse);
-            }
-        }
+        lock (_gate)
+            _retries.TryAdd(path, new(path, TimeSpan.Zero, _time.GetUtcNow(), "", InUse: false));
+    }
+
+    private void Remove(string path)
+    {
+        if (_retries.Remove(path, out var previous) && previous.InUse)
+            Interlocked.Decrement(ref _heldOpen);
     }
 
     /// <summary>When a file whose upload failed is sent again; null when it is not to be (or it waits for a program).</summary>
@@ -100,7 +109,7 @@ public sealed partial class UploadRetries(TimeProvider? time = null)
     {
         lock (_gate)
         {
-            _retries.Remove(localPath);
+            Remove(localPath);
         }
     }
 
@@ -111,7 +120,7 @@ public sealed partial class UploadRetries(TimeProvider? time = null)
         {
             foreach (var path in _retries.Keys.Where(p => LocalChanges.IsAtOrUnder(p, localPath)).ToList())
             {
-                _retries.Remove(path);
+                Remove(path);
             }
         }
     }

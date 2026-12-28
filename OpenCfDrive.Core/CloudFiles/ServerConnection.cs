@@ -43,7 +43,9 @@ public sealed class ServerConnection : IDisposable
     private readonly ITimer _timer;
     private readonly object _gate = new();
     private bool _online = true;
-    private bool _checking;
+    private Task? _offlineCheck;
+    private DateTimeOffset _nextAutomaticCheck;
+    private bool _retryScheduled;
     private bool _disposed;
     private int _failedChecks;
     private string? _offlineReason;
@@ -95,16 +97,24 @@ public sealed class ServerConnection : IDisposable
     public event Action<bool>? Changed;
 
     /// <summary>A request reached the server.</summary>
-    public void Succeeded()
+    public void Succeeded() => Succeeded(probe: false);
+
+    private void Succeeded(bool probe)
     {
         lock (_gate)
         {
+            if (probe)
+            {
+                _offlineCheck = null;
+                _nextAutomaticCheck = _time.GetUtcNow() + UploadRetries.First;
+            }
             if (_online || _disposed)
             {
                 return;
             }
 
             _online = true;
+            _retryScheduled = false;
             _failedChecks = 0;
             _offlineReason = null;
             _timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
@@ -134,51 +144,69 @@ public sealed class ServerConnection : IDisposable
         Changed?.Invoke(false);
     }
 
-    /// <summary>While offline, checks the server now, unless a check is already running.</summary>
-    public void CheckNow()
+    /// <summary>Network changes, the retry timer and on-demand access can always reconnect.</summary>
+    public void CheckNow() => _ = StartCheck(automatic: false);
+
+    // A working list request does not prove uploads work. Without this limit
+    // the next failed send ends its pass with a check, which immediately runs
+    // the same upload again. Do not rearm the timer on every watcher event.
+    internal void CheckFromSync() => _ = StartCheck(automatic: true);
+
+    internal Task CheckForUserAsync(CancellationToken wait)
     {
-        lock (_gate)
-        {
-            if (_online || _checking || _disposed)
-            {
-                return;
-            }
-
-            _checking = true;
-        }
-
-        _ = RunCheckAsync();
+        if (wait.IsCancellationRequested) return Task.FromCanceled(wait);
+        return StartCheck(automatic: false).WaitAsync(wait);
     }
 
-    private async Task RunCheckAsync()
+    private Task StartCheck(bool automatic)
+    {
+        TaskCompletionSource done;
+        lock (_gate)
+        {
+            if (_online || _disposed) return Task.CompletedTask;
+            if (_offlineCheck != null) return _offlineCheck;
+            if (automatic)
+            {
+                // A failed health check already has a longer backoff.
+                if (_failedChecks > 0 || _retryScheduled) return Task.CompletedTask;
+                var delay = _nextAutomaticCheck - _time.GetUtcNow();
+                if (delay > TimeSpan.Zero)
+                {
+                    _retryScheduled = true;
+                    _timer.Change(delay > UploadRetries.First ? UploadRetries.First : delay, Timeout.InfiniteTimeSpan);
+                    return Task.CompletedTask;
+                }
+            }
+            _retryScheduled = false;
+            done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _offlineCheck = done.Task;
+        }
+
+        _ = RunCheckAsync(done);
+        return done.Task;
+    }
+
+    private async Task RunCheckAsync(TaskCompletionSource done)
     {
         try
         {
             using var timeout = new CancellationTokenSource(_checkTimeout);
             await _check(timeout.Token).ConfigureAwait(false);
-            lock (_gate)
-            {
-                _checking = false;
-            }
-
-            Succeeded();
+            Succeeded(probe: true);
         }
         catch (Exception ex)
         {
             lock (_gate)
             {
-                _checking = false;
-                if (_online || _disposed)
-                {
-                    return;
-                }
-
+                if (_offlineCheck != done.Task) return;
+                _offlineCheck = null;
+                if (_online || _disposed) return;
                 _failedChecks++;
                 _timer.Change(NextCheckAfter(_failedChecks), Timeout.InfiniteTimeSpan);
             }
-
             _log?.Invoke($"The server still cannot be reached: {Describe(ex)}");
         }
+        finally { done.TrySetResult(); }
     }
 
     /// <summary>

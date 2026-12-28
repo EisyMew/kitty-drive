@@ -51,6 +51,7 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
     protected abstract Task<IReadOnlyList<CloudItem>> ListAsync(string folder, CancellationToken ct);
     protected abstract Task<CloudItem?> FindAsync(string path, CancellationToken ct);
     protected abstract Task<Stream> DownloadAsync(string path, long offset, long length, Action<ServedVersion>? check, CancellationToken ct);
+    protected virtual bool WritesToLocalDisk => true;
     protected abstract Task UploadAsync(string path, FileStream file, LocalFileVersion version, Action<long> progress, CancellationToken ct);
     protected abstract Task MoveAsync(string from, string to, bool directory, CancellationToken ct);
     protected abstract Task TrashAsync(string path, bool directory, bool onlyEmpty, CancellationToken ct);
@@ -217,10 +218,12 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
         string? group = null, Action<LocalFileVersion>? opened = null)
     {
         RequireWritable();
+        cancellationToken.ThrowIfCancellationRequested();
         var relative = Checked(Join(remoteDirectory.TrimEnd('/'), Path.GetFileName(localFilePath)));
         if (new FileInfo(localFilePath).LinkTarget != null) throw new DriveException("BadPath");
         using var lane = new FileInfo(localFilePath).Length <= 256 * 1024
-            ? await BackgroundIo.LimitSmallAsync(cancellationToken).ConfigureAwait(false) : null;
+            ? await BackgroundIo.LimitSmallAsync(WritesToLocalDisk, cancellationToken).ConfigureAwait(false) : null;
+        cancellationToken.ThrowIfCancellationRequested();
         await using var file = new FileStream(localFilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
             65536, FileOptions.Asynchronous | FileOptions.SequentialScan);
         var version = LocalFileVersion.Of(file.SafeFileHandle) ?? throw new IOException("Unable to read the opened file.");
@@ -238,7 +241,7 @@ public abstract class DriveBackend(DrivePolicy rules, bool writable) : IKittyBac
         catch (Exception failure) when (Recovery != null && file.CanRead)
         {
             // Keep the exact bytes opened for upload even if an editor has replaced the path.
-            try { Recovery.Save(localFilePath, file, CopyKind.Unsent); }
+            try { await Recovery.SaveUnsentAsync(localFilePath, file).ConfigureAwait(false); }
             catch (Exception error) { throw new IOException("Recovery failed", new AggregateException(failure, error)); }
             throw;
         }

@@ -48,17 +48,19 @@ public sealed partial class MainWindow
         var drive = model.Profile;
         var issue = ProblemFor(live);
         var pending = model.Companions.Select(f => f.Session).Prepend(live).OfType<DriveSession>()
-            .SelectMany(owner => owner.Policy.Waiting.Select(item => (owner, item))).ToArray();
+            .SelectMany(owner => owner.Policy.DisplayWaiting.Select(item => (owner, item))).ToArray();
         var omissions = model.Companions.Select(f => f.Session).Prepend(live).OfType<DriveSession>()
             .Where(s => s.Backend is KittyDrive.Sync.DriveBackend { OmittedCount: > 0 })
             .Select(s => (s.Options.Label, Server: (KittyDrive.Sync.DriveBackend)s.Backend))
             .Select(x => (x.Label, Count: x.Server.OmittedCount, Folders: string.Join(" · ", x.Server.AffectedFolders))).ToArray();
-        var roots = model.Companions.Select(f => f.Session).Prepend(live).OfType<DriveSession>().ToArray();
-        var conflicts = roots.SelectMany(s => s.Engine.Conflicts().Select(c => c with { Path = Path.Combine(s.Options.Folder, c.Path) })).ToArray();
-        var failed = roots.SelectMany(s => s.Engine.NotSynced().Select(c => c with { Path = Path.Combine(s.Options.Folder, c.Path) })).ToArray();
+        var roots = model.Companions.Select(f => f.Session).Prepend(live).OfType<DriveSession>()
+            .Select(s => (s.Options.Folder, Issues: s.DisplayProblems)).ToArray();
+        var loading = roots.Any(s => s.Issues.Loading);
+        var conflicts = roots.SelectMany(s => s.Issues.Conflicts.Select(c => c with { Path = Path.Combine(s.Folder, c.Path) })).ToArray();
+        var failed = roots.SelectMany(s => s.Issues.Failed.Select(c => c with { Path = Path.Combine(s.Folder, c.Path) })).ToArray();
         AuditFiles.IsEnabled = ProtectFiles.IsEnabled = live != null;
         var key = string.Join('|', pending.Select(pair => pair.owner.Options.Folder + pair.item.Key + pair.item.Protected)) + string.Join('|', conflicts.Select(item => item.Path))
-            + string.Join('|', failed.Select(item => item.Path + item.Time)) + issue + (live != null) + string.Join("|", omissions);
+            + string.Join('|', failed.Select(item => item.Path + item.Time)) + issue + loading + (live != null) + string.Join("|", omissions);
         if (!force && previousSafety == key) return;
         previousSafety = key;
         PendingRows.Children.Clear();
@@ -79,6 +81,7 @@ public sealed partial class MainWindow
         foreach (var file in conflicts) Row(ProblemRows, "\uE8C8", file.Path, T("Conflict"), color: "StatusAmber");
         foreach (var file in failed) Row(ProblemRows, "\uE7BA", file.Path, T("PendingItem"), color: "StatusAmber");
         if (issue != null) Row(ProblemRows, "\uE7BA", T(issue), color: "StatusAmber");
+        if (loading) Row(ProblemRows, "\uE895", T("Checking"));
         if (ProblemRows.Children.Count == 0) Row(ProblemRows, "\uE73E", T("NoIssues"), color: "StatusGreen");
         RulesText.Text = T("Rules") + (drive == null ? "" : "\n\n" + T(drive.DeleteThreshold <= 1 ? "DeleteStrict" : "DeleteThreshold")
             + (drive.Exclusions.Length > 0 ? "\n\n" + string.Join("\n", drive.Exclusions) : ""));

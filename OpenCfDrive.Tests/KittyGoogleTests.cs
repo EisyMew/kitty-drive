@@ -20,6 +20,29 @@ public sealed class KittyGoogleTests : IDisposable
     private const string ClientSecret = "synthetic-secret";
     private const string TestClient = """{"installed":{"client_id":"test.apps.googleusercontent.com","client_secret":"synthetic-secret","token_uri":"https://wrong.invalid"}}""";
     [Fact]
+    public async Task ConcurrentEditsCountTowardTheSameReviewAndCannotConsumeIt()
+    {
+        Assert.False(new DrivePolicy().TryReserveConcurrentEdit("file"));
+        using var drive = Drive();
+        var policy = new DrivePolicy { Server = drive };
+        var paths = Enumerable.Range(0, 32).Select(i => Path.Combine(temp, $"doc{i}.txt")).ToArray();
+        foreach (var path in paths) File.WriteAllText(path, "text");
+        Assert.Equal(GoogleDrive.MultipartLimit, policy.ConcurrentEditLimit);
+        Assert.True(policy.CanSendBatch([], [], paths.Take(30)));
+        Assert.True(policy.TryReserveConcurrentEdit(paths[30]));
+        Assert.True(policy.TryReserveConcurrentEdit(paths[30]));
+        Assert.False(policy.TryReserveConcurrentEdit(paths[31]));
+        Assert.Empty(policy.Waiting);
+        Assert.False(policy.CanSendBatch([], [], paths.TakeLast(1)));
+        var review = Assert.Single(policy.Waiting);
+        Assert.False(policy.TryReserveConcurrentEdit(paths[30]));
+        Assert.True(policy.Approve(await policy.ReviewAsync(review)));
+        Assert.False(policy.TryReserveConcurrentEdit(paths[31]));
+        Assert.Same(review, Assert.Single(policy.Waiting));
+        Assert.True(policy.CanSendBatch([], [], paths.TakeLast(1)));
+    }
+
+    [Fact]
     public async Task NoticeRequiresExplicitAcceptanceAndSurvivesPreferenceChanges()
     {
         var path = Path.Combine(temp, "notice");
@@ -146,7 +169,7 @@ public sealed class KittyGoogleTests : IDisposable
     {
         using var drive = Drive();
         int syncs = 0;
-        var monitor = new ChangeMonitor(drive, () => { syncs++; return Task.CompletedTask; });
+        var monitor = new ChangeMonitor(drive, (_, _) => { syncs++; return Task.CompletedTask; });
         handler = _ => Task.FromResult(Json(new { startPageToken = "100" }));
         await monitor.CheckAsync(false, default);
         var first = monitor.State.LastSuccess;
@@ -242,6 +265,111 @@ public sealed class KittyGoogleTests : IDisposable
             Assert.Equal(data, await File.ReadAllBytesAsync(path));
             Assert.Single(entries);
             Assert.Single(Directory.EnumerateFiles(root));
+        }
+        finally { DrivePolicy.Unregister(root); }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task VerifiedReceiptFollowedBySameTimeSaveRechecksTheLatestBytes(bool replace, bool anotherDevice)
+    {
+        const string name = "draft.txt", id = "doc1";
+        var root = Directory.CreateDirectory(Path.Combine(temp, "Mount")).FullName;
+        var path = Path.Combine(root, name);
+        var options = new SessionOptions(root, "Kitty receipt", Path.Combine(temp, "Data"), [], 1);
+        var before = "draft"u8.ToArray();
+        var after = "saved"u8.ToArray();
+        var other = "cloud"u8.ToArray();
+        var otherSum = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(other));
+        string? conflictName = null;
+        object? remote = null;
+        await File.WriteAllBytesAsync(path, before);
+        var stamp = File.GetLastWriteTimeUtc(path);
+        var uploads = new System.Collections.Concurrent.ConcurrentQueue<byte[]>();
+        using var drive = Drive();
+        handler = async req =>
+        {
+            var uri = req.RequestUri!;
+            if (req.Method == HttpMethod.Get)
+            {
+                if (uri.AbsolutePath == "/drive/v3/files") return Json(new { files = entries.Values });
+                if (uri.AbsolutePath == "/drive/v3/changes/startPageToken") return Json(new { startPageToken = "1" });
+                if (uri.AbsolutePath == "/drive/v3/changes") return Json(new { changes = Array.Empty<object>(), newStartPageToken = "2" });
+                if (uri.AbsolutePath == "/drive/v3/files/conflict" && conflictName != null)
+                    return Json(entries[conflictName]);
+                Assert.Equal("/drive/v3/files/" + id, uri.AbsolutePath);
+                return Json(entries[name]);
+            }
+
+            var parts = Assert.IsType<MultipartContent>(req.Content).ToArray();
+            var metadata = await parts[0].ReadFromJsonAsync<JsonElement>();
+            var bytes = await parts[1].ReadAsByteArrayAsync();
+            var sum = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+            var time = metadata.GetProperty("modifiedTime").GetString();
+            uploads.Enqueue(bytes);
+            if (uploads.Count == 1)
+            {
+                Assert.Equal(HttpMethod.Post, req.Method);
+                Assert.Equal(name, metadata.GetProperty("name").GetString());
+                // The server accepted 'draft'. Hold its reply until the editor
+                // has changed the bytes and put the original timestamp back.
+                var target = replace ? path + ".tmp" : path;
+                await File.WriteAllBytesAsync(target, after);
+                File.SetLastWriteTimeUtc(target, stamp);
+                if (replace) File.Move(target, path, true);
+                var receipt = FileRow(id, name, bytes.Length, digest: sum, time: time, version: "1");
+                remote = anotherDevice
+                    ? FileRow(id, name, other.Length, digest: otherSum, time: time, version: "2")
+                    : receipt;
+                entries[name] = remote;
+                return Json(receipt);
+            }
+            if (anotherDevice)
+            {
+                // A fresh lookup must protect a subsequent remote version
+                // even when size and modification time still match.
+                Assert.Equal(HttpMethod.Post, req.Method);
+                conflictName = metadata.GetProperty("name").GetString()!;
+                Assert.NotEqual(name, conflictName);
+                return Json(entries[conflictName] = FileRow("conflict", conflictName, bytes.Length, digest: sum, time: time));
+            }
+            Assert.Equal(HttpMethod.Patch, req.Method);
+            Assert.Equal("/upload/drive/v3/files/" + id, uri.AbsolutePath);
+            return Json(entries[name] = FileRow(id, name, bytes.Length, digest: sum, time: time, version: "2"));
+        };
+        try
+        {
+            var plan = await Intake.InspectAsync(root, drive, new DrivePolicy());
+            await using var session = await DriveSession.StartAsync(options, drive, plan);
+            var cf = new OpenCfDrive.Core.CloudFiles.CloudPlaceholderService();
+            for (int i = 0; i < 24 && (uploads.Count < 2 || !cf.QueryState(path).InSync); i++)
+            {
+                await session.CheckNowAsync(default).WaitAsync(TimeSpan.FromSeconds(10));
+                await Task.Delay(150);
+            }
+            await session.CheckNowAsync(default).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Collection(uploads, a => Assert.Equal(before, a), b => Assert.Equal(after, b));
+            Assert.Equal(2, writes);
+            Assert.True(cf.QueryState(path).InSync);
+            Assert.Empty(session.Policy.Waiting);
+            if (anotherDevice)
+            {
+                Assert.Equal(2, Directory.GetFiles(root).Length);
+                Assert.Same(remote, entries[name]);
+                Assert.NotNull(conflictName);
+                Assert.Equal(after, await File.ReadAllBytesAsync(Path.Combine(root, conflictName)));
+                Assert.Equal(1, session.Engine.Activity.Conflicts);
+            }
+            else
+            {
+                Assert.Equal(path, Assert.Single(Directory.GetFiles(root)));
+                Assert.Equal(after, await File.ReadAllBytesAsync(path));
+                Assert.Empty(session.RecentErrors);
+                Assert.Equal(0, session.Engine.Activity.Conflicts);
+            }
         }
         finally { DrivePolicy.Unregister(root); }
     }
@@ -787,7 +915,7 @@ public sealed class KittyGoogleTests : IDisposable
                 _ => Json(new { changes = new[] { new { fileId = "same-id" } }, newStartPageToken = "after" })
             });
             await first.ListDirectoryAsync("", "", new("sha256"));
-            var poll = new ChangeMonitor(first, () => throw new HttpRequestException("interrupted"), store);
+            var poll = new ChangeMonitor(first, (_, _) => throw new HttpRequestException("interrupted"), store);
             await poll.CheckAsync(false, default);
             await poll.CheckAsync(false, default);
             Assert.Equal("Offline", poll.State.Error);
@@ -796,7 +924,7 @@ public sealed class KittyGoogleTests : IDisposable
             var reopened = new OpenCfDrive.Core.Storage.SqliteMetadataStore(db);
             second.Bind(reopened);
             int runs = 0;
-            var retry = new ChangeMonitor(second, () => { runs++; return Task.CompletedTask; }, reopened);
+            var retry = new ChangeMonitor(second, (_, _) => { runs++; return Task.CompletedTask; }, reopened);
             entries.Clear();
             handler = req =>
             {
@@ -893,12 +1021,52 @@ public sealed class KittyGoogleTests : IDisposable
     }
 
     [Fact]
+    public async Task CancelledManualWaitNeverAcknowledgesThePendingCursor()
+    {
+        using var drive = Drive();
+        var db = Path.Combine(temp, "checkpoint.db");
+        try
+        {
+            var store = new OpenCfDrive.Core.Storage.SqliteMetadataStore(db);
+            store.Initialize();
+            using var stop = new CancellationTokenSource();
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var running = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int calls = 0;
+            var modes = new List<bool>();
+            var monitor = new ChangeMonitor(drive, (manual, ct) =>
+            {
+                calls++;
+                modes.Add(manual);
+                started.TrySetResult();
+                return running.Task.WaitAsync(ct);
+            }, store);
+            handler = _ => Task.FromResult(Json(new { startPageToken = "12" }));
+            var waiting = monitor.CheckAsync(true, stop.Token);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+            Assert.False(running.Task.IsCompleted);
+            Assert.Null(monitor.State.LastSuccess);
+            Assert.StartsWith("1", store.GetConfig("KittyFeedV1"));
+            running.SetResult();
+            handler = _ => Task.FromResult(Json(new { changes = Array.Empty<object>(), newStartPageToken = "13" }));
+            await monitor.CheckAsync(false, default);
+            Assert.Equal(2, calls);
+            Assert.Equal(new[] { true, false }, modes);
+            Assert.NotNull(monitor.State.LastSuccess);
+            Assert.StartsWith("0", store.GetConfig("KittyFeedV1"));
+        }
+        finally { OpenCfDrive.Core.Storage.SqliteMetadataStore.ReleasePool(db); }
+    }
+
+    [Fact]
     public async Task PollRetriesUnfinishedPassEvenAfterFeedAdvanced()
     {
         using var drive = Drive();
         await drive.DescribeAsync();
         int calls = 0;
-        var monitor = new ChangeMonitor(drive, () =>
+        var monitor = new ChangeMonitor(drive, (_, _) =>
             ++calls == 1 ? Task.FromException(new HttpRequestException("proxy switched")) : Task.CompletedTask);
         handler = req => Task.FromResult(HttpUtility.ParseQueryString(req.RequestUri!.Query)["pageToken"] switch
         {
@@ -968,6 +1136,28 @@ public sealed class KittyGoogleTests : IDisposable
         Assert.Equal(1, writes);
     }
 
+    [Fact]
+    public async Task SameLengthReceiptWithDifferentHashDoesNotProveOurWrite()
+    {
+        using var drive = Drive();
+        drive.Recovery = new RecoveryStore(Path.Combine(temp, "recovery"));
+        const string name = "draft.txt";
+        var path = Path.Combine(temp, name);
+        await File.WriteAllTextAsync(path, "draft");
+        var stamp = File.GetLastWriteTimeUtc(path);
+        handler = async req =>
+        {
+            Assert.IsType<MultipartContent>(req.Content);
+            await File.WriteAllTextAsync(path, "saved");
+            File.SetLastWriteTimeUtc(path, stamp);
+            return Json(FileRow("doc1", name, 5, digest: new string('b', 64)));
+        };
+        var error = await Assert.ThrowsAsync<DriveException>(() => drive.UploadFileAsync("", "", path));
+        Assert.Equal("Changed", error.Code);
+        Assert.Null(new DrivePolicy { Server = drive }.ConfirmedBeforeEdit(error));
+        Assert.Equal("saved", await File.ReadAllTextAsync(path));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -992,6 +1182,11 @@ public sealed class KittyGoogleTests : IDisposable
         };
         var error = await Assert.ThrowsAsync<DriveException>(() => drive.UploadFileAsync("", "", path));
         Assert.Equal("FileBusy", error.Code);
+        var confirmed = new DrivePolicy { Server = drive }.ConfirmedBeforeEdit(error);
+        Assert.Equal(name, confirmed?.Path);
+        Assert.Equal("item", confirmed?.ObjectId);
+        Assert.Equal("sha256:" + checksum, confirmed?.Hash, ignoreCase: true);
+        Assert.Null(new DrivePolicy().ConfirmedBeforeEdit(error));
         Assert.Equal("saved", await File.ReadAllTextAsync(path));
         Assert.Equal(checksum, Assert.Single(recovery.List(kind: CopyKind.Unsent)).Digest);
         Assert.Equal(1, writes);
@@ -1320,8 +1515,8 @@ public sealed class KittyGoogleTests : IDisposable
             using (var edit = File.Open(path, FileMode.Open, FileAccess.Write, FileShare.None))
                 edit.WriteByte((byte)(bytes[0] ^ 1));
             Assert.Equal("FileBusy", Assert.Throws<DriveException>(snapshot.Check).Code);
-            snapshot.Preserve();
-            snapshot.Preserve();
+            await snapshot.PreserveAsync();
+            await snapshot.PreserveAsync();
             Assert.Equal(expected, Assert.Single(recovery.List(kind: CopyKind.Unsent)).Digest);
             Assert.Single(Directory.EnumerateFiles(folder, "*.bin"));
             Assert.Equal(expected, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(snapshot.Data)));
@@ -1342,13 +1537,38 @@ public sealed class KittyGoogleTests : IDisposable
             => ValueTask.FromException<int>(new HttpIOException(HttpRequestError.ResponseEnded));
     }
 
+    private sealed class StuckReceipt : MemoryStream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+    }
+
     [Fact]
-    public async Task ResumeAtPartialChunkThenRecoverTruncatedFinalReceiptWithoutReplaying()
+    public async Task ReceiptDeadlineAndCallerCancellationAreDistinct()
+    {
+        using var first = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new StuckReceipt()) };
+        await Assert.ThrowsAsync<HttpRequestException>(() =>
+            DriveTransport.ParseAsync(first, default, TimeSpan.FromMilliseconds(40)).WaitAsync(TimeSpan.FromSeconds(5)));
+        using var second = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new StuckReceipt()) };
+        using var cancel = new CancellationTokenSource();
+        var reading = DriveTransport.ParseAsync(second, cancel.Token);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reading.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ResumeAtPartialChunkThenRecoverTruncatedFinalReceiptWithoutReplaying(bool inMemory)
     {
         const int accepted = 1024 * 1024;
         const string name = "resume.bin";
         using var drive = Drive();
-        var bytes = new byte[GoogleDrive.ChunkSize + 55];
+        if (inMemory) drive.Recovery = new RecoveryStore(Path.Combine(temp, "resume-recovery"));
+        var bytes = new byte[(inMemory ? 2 * 1024 * 1024 : GoogleDrive.ChunkSize) + 55];
         new Random(39).NextBytes(bytes);
         var file = Path.Combine(temp, name);
         await File.WriteAllBytesAsync(file, bytes);

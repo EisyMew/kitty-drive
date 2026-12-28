@@ -41,6 +41,7 @@ public sealed class SyncScheduler : IDisposable
     private readonly CancellationTokenSource _stopping = new();
     private readonly object _gate = new();
     private Task? _worker;
+    private bool _disposed;
     private bool _wantFull;
     private bool _wantLocal;
     private bool _localChange;
@@ -59,8 +60,15 @@ public sealed class SyncScheduler : IDisposable
         Interval = interval;
         var clock = time ?? TimeProvider.System;
         _timer = clock.CreateTimer(_ => _ = SyncNowAsync(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-        _localTimer = clock.CreateTimer(_ => _ = RequestAsync(full: false), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        _localTimer = clock.CreateTimer(_ =>
+        {
+            _ = RequestAsync(full: false);
+            LocalReady?.Invoke();
+        }, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
     }
+
+    // A hint only. The normal pass stays queued even if a busy pass accepts one edit.
+    internal event Action? LocalReady;
 
     public TimeSpan Interval { get; }
 
@@ -83,6 +91,14 @@ public sealed class SyncScheduler : IDisposable
     /// <summary>A full run that starts after this call; completes when it has finished.</summary>
     public Task SyncNowAsync() => RequestAsync(full: true);
 
+    // Cancel just this caller's wait. A pass is shared by Explorer, the
+    // watcher and other callers and must finish its own commit safely.
+    internal Task SyncNowAsync(CancellationToken wait)
+    {
+        if (wait.IsCancellationRequested) return Task.FromCanceled(wait);
+        return SyncNowAsync().WaitAsync(wait);
+    }
+
     /// <summary>
     /// A local change was made: a local run once <see cref="LocalChangeDelay"/>
     /// has passed without another. Under constant changes the interval's full
@@ -92,7 +108,7 @@ public sealed class SyncScheduler : IDisposable
     {
         lock (_gate)
         {
-            if (!_stopping.IsCancellationRequested)
+            if (!_disposed)
             {
                 _localChange = true;
                 _localTimer.Change(LocalChangeDelay, Timeout.InfiniteTimeSpan);
@@ -119,7 +135,7 @@ public sealed class SyncScheduler : IDisposable
     {
         lock (_gate)
         {
-            if (_stopping.IsCancellationRequested)
+            if (_disposed)
             {
                 return Task.CompletedTask;
             }
@@ -129,22 +145,21 @@ public sealed class SyncScheduler : IDisposable
 
             // Shared by everyone who asks before the next run starts.
             var next = _next ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            _worker ??= WorkAsync();
+            // Task.Yield would post back into a requesting WinUI dispatcher.
+            _worker ??= Task.Run(WorkAsync);
             return next.Task;
         }
     }
 
     private async Task WorkAsync()
     {
-        // Off the caller's thread: a timer callback or a request handler.
-        await Task.Yield();
         while (true)
         {
             bool full;
             TaskCompletionSource done;
             lock (_gate)
             {
-                if (_stopping.IsCancellationRequested || (!_wantFull && !_wantLocal) || _next is null)
+                if (_disposed || (!_wantFull && !_wantLocal) || _next is null)
                 {
                     _worker = null;
                     return;
@@ -181,12 +196,15 @@ public sealed class SyncScheduler : IDisposable
                 }
 
                 done.TrySetException(ex);
+                // A timer or a caller who stopped waiting has no awaiter.
+                // Observe the failure here as well as reporting it above.
+                _ = done.Task.Exception;
             }
             finally
             {
                 lock (_gate)
                 {
-                    if (full && !_stopping.IsCancellationRequested)
+                    if (full && !_disposed)
                     {
                         _timer.Change(Interval, Timeout.InfiniteTimeSpan);
                     }
@@ -204,17 +222,19 @@ public sealed class SyncScheduler : IDisposable
     {
         lock (_gate)
         {
-            if (_stopping.IsCancellationRequested)
+            if (_disposed)
             {
                 return;
             }
 
-            _stopping.Cancel();
+            _disposed = true;
             _next?.TrySetResult();
             _next = null;
         }
 
+        // Do not run arbitrary cancellation callbacks under the scheduler lock.
         _timer.Dispose();
         _localTimer.Dispose();
+        _stopping.Cancel();
     }
 }

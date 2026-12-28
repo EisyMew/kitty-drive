@@ -65,6 +65,43 @@ public class LocalChangePlannerTests
         }).ToList();
 
     [Fact]
+    public void ConcurrentEditIsOnlyOneExistingStableDocument()
+    {
+        const string note = "docs/now.txt", tmp = "docs/.write.tmp", large = "large.zip";
+        var drive = new Drive().File(note).File(large);
+        FileRecord? Lookup(string p) => p != Local(note) ? null :
+            new FileRecord { LocalPath = p, LocalSize = 3, LocalWriteUtc = Now.UtcDateTime };
+        PlannedItem? Plan(params LocalChange[] changes) => ConcurrentEdit.Plan([.. InOrder(changes)],
+            p => p == Local(large), drive, Lookup, Now);
+
+        var save = Renamed(tmp, note);
+        var changed = Changed(note);
+        Assert.Equal(Local(note), Plan(Changed(large), changed)!.LocalPath);
+        var edit = Plan(Changed(large), changed, Changed(tmp), save)!;
+        Assert.Equal(Local(note), edit.LocalPath);
+        Assert.Contains(edit.From, c => c.Kind == LocalChangeKind.Renamed);
+        Assert.DoesNotContain(edit.From, c => c.LocalPath == Local(large));
+        Assert.Null(Plan(Changed(large)));
+        Assert.Null(Plan(Changed(large), Changed("unknown")));
+        foreach (var other in new[] { Deleted(tmp), Deleted("docs/"), Renamed("docs/", "else/"),
+                     Renamed("docs/a", note), Changed("doc2.txt"), Changed(tmp), Changed("docs/NOW.txt") })
+            Assert.Null(Plan(changed, other));
+        Assert.Null(Plan(changed with { RecordedAt = Now }));
+        Assert.Null(Plan(changed, save with { FileId = 3 }));
+        Assert.Null(Plan(changed, save with { BeforeStart = true }));
+        Assert.Null(Plan(changed, save, Renamed("docs/b.tmp", note)));
+        Assert.Null(Plan(changed, Renamed(tmp, large)));
+        drive.OwnWrites.Add(Local(note));
+        Assert.Null(Plan(changed));
+        drive.OwnWrites.Clear();
+        drive.Hydrating.Add(Local(note));
+        Assert.Null(Plan(changed));
+        drive.Hydrating.Clear();
+        drive.File(tmp);
+        Assert.Null(Plan(changed, save));
+    }
+
+    [Fact]
     public void ImmediateSyncDoesNotSplitAnActiveSaveOrDelayUnrelatedFiles()
     {
         var original = "Docs/song.txt";
@@ -79,6 +116,88 @@ public class LocalChangePlannerTests
         Assert.Same(changes, LocalChangePlanner.SettledForPlan(changes, Now));
         var folder = InOrder(Deleted("Docs/"), Renamed("Docs/editor.tmp", original) with { RecordedAt = Now });
         Assert.Same(folder, LocalChangePlanner.SettledForPlan(folder, Now));
+    }
+
+    [Fact]
+    public void ReplaceFileCombinesOnlyACompleteSameDirectoryCycle()
+    {
+        var root = Path.GetTempPath();
+        const string doc = "song.txt", tmp = "writing.tmp", scratch = "song.txt~RF123abc.TMP";
+        FileSystemEventArgs Made(string name) => new(WatcherChangeTypes.Created, root, name);
+        FileSystemEventArgs Gone(string name) => new(WatcherChangeTypes.Deleted, root, name);
+        RenamedEventArgs Move(string from, string to) => new(WatcherChangeTypes.Renamed, root, to, from);
+        FileSystemEventArgs[] cycle = [Made(scratch), Gone(scratch), Move(doc, scratch),
+            new(WatcherChangeTypes.Changed, root, scratch), Move(tmp, doc), Gone(scratch)];
+        List<FileSystemEventArgs> observed = [];
+        int saves = 0, requests = 0;
+        var events = new ReplacementEvents(observed.Add, (input, target, backup) =>
+        {
+            Assert.Equal(Path.Combine(root, tmp), input);
+            Assert.Equal(Path.Combine(root, doc), target);
+            Assert.Equal(Path.Combine(root, scratch), backup);
+            saves++;
+            return true;
+        }, () => requests++);
+        for (int i = 0; i < 100; i++)
+            foreach (var e in cycle) events.Observe(e);
+        Assert.Equal(100, saves);
+        Assert.Equal(100, requests);
+        Assert.Empty(observed);
+
+        // No length of interrupted prefix can hide a real file or deletion.
+        for (int count = 1; count < cycle.Length; count++)
+        {
+            observed.Clear();
+            foreach (var e in cycle.Take(count)) events.Observe(e);
+            events.Flush();
+            Assert.Equal(cycle.Take(count), observed);
+        }
+        foreach (var other in new FileSystemEventArgs[] { Move("elsewhere.tmp", "another.txt"),
+            Move("real.mp3", doc), Move(@"other\writing.tmp", doc), Move(scratch, doc), Gone(doc), Made("real") })
+        {
+            var interrupted = (FileSystemEventArgs[])cycle.Clone();
+            interrupted[4] = other;
+            observed.Clear();
+            foreach (var e in interrupted) events.Observe(e);
+            events.Flush();
+            Assert.Equal(interrupted, observed);
+        }
+        Assert.Equal(100, saves);
+
+        // Even with an exact event sequence a tracked backup/source vetoes it.
+        observed.Clear();
+        var tracked = new ReplacementEvents(observed.Add, (_, _, _) => false, () => { });
+        foreach (var e in cycle) tracked.Observe(e);
+        Assert.Equal(cycle, observed);
+        observed.Clear();
+        var longSequence = cycle.Take(3).Concat(Enumerable.Repeat(cycle[3], 100)).Concat(cycle.Skip(4)).ToArray();
+        foreach (var e in longSequence) events.Observe(e);
+        Assert.Equal(longSequence, observed);
+        Assert.Equal(100, saves);
+    }
+
+    [Fact]
+    public void SharedEditorTemporaryNameRequiresProofForEveryDestination()
+    {
+        const string input = "Docs/writing.tmp", a = "Docs/a.txt", b = "Docs/b.txt";
+        const string x = a + "~RF123.TMP", y = b + "~RF456.TMP";
+        var drive = new Drive().File(a, 23).File(b, 24);
+        FileRecord? Lookup(string path) => path == Local(a) || path == Local(b)
+            ? new FileRecord { LocalPath = path, FileId = path == Local(a) ? 11 : 12 } : null;
+        var group = InOrder(Deleted(x), Renamed(a, x) with { FileId = 11 }, Deleted(x, 11), Renamed(input, a),
+            Deleted(y), Renamed(b, y) with { FileId = 12 }, Deleted(y, 12), Renamed(input, b));
+        var saves = LocalChangePlanner.EditorSaves(group, drive, Lookup, _ => false);
+        Assert.Equal(group.Count, saves.Count);
+        var plan = LocalChangePlanner.Plan(group, drive, Now, saves);
+        Assert.Empty(plan.Steps);
+        Assert.Equal(new[] { Local(a), Local(b) }, plan.Uploads.Select(u => u.LocalPath).OrderBy(p => p));
+        Assert.All(plan.Uploads, u => Assert.Equal(4, u.From.Count));
+        foreach (var extra in new[] { Deleted(input), Renamed(input, "Docs/other.txt"),
+            Renamed(input, b) with { FileId = 45 }, Renamed("Docs/real.tmp", input), Deleted("Docs/") })
+            Assert.Empty(LocalChangePlanner.EditorSaves(InOrder([.. group, extra]), drive, Lookup, _ => false));
+        Assert.Empty(LocalChangePlanner.EditorSaves(group, new Drive().File(a).File(b).File(y), Lookup, _ => false));
+        Assert.Empty(LocalChangePlanner.EditorSaves(group, drive, p => p == Local(input) ?
+            new FileRecord { LocalPath = p } : Lookup(p), _ => false));
     }
 
     [Fact]

@@ -25,8 +25,7 @@ public sealed partial class DrivePolicy
     public void SaveRevision(string path) => SaveLocal(path, CopyKind.Revision);
     public async ValueTask<IDisposable?> PrepareRevisionAsync(string path, CancellationToken ct)
     {
-        if (Server is Google.GoogleDrive or Host.LabBackend && Recovery != null &&
-            new FileInfo(path).Length > Google.GoogleDrive.ChunkSize)
+        if (Server is Google.GoogleDrive or Host.LabBackend && Recovery != null)
         {
             CheckLocal(path);
             return await Recovery.PrepareRevisionAsync(path, ct).ConfigureAwait(false);
@@ -42,6 +41,30 @@ public sealed partial class DrivePolicy
         Recovery.SaveFile(path, kind);
     }
 
+    public long ConcurrentEditLimit => Server is Google.GoogleDrive ? Google.GoogleDrive.MultipartLimit : 0;
+
+    // Called under gate. A partial plan can reserve a normal write, but must
+    // never create, supersede or consume a user review for a larger group.
+    private bool NeedsWriteReview(string[] paths, DateTime now)
+    {
+        foreach (var p in recentlyWritten.Where(x => now - x.Value > TimeSpan.FromMinutes(1)).Select(x => x.Key).ToArray())
+            recentlyWritten.Remove(p);
+        return paths.Length > 0 && (pending.Values.Any(x => x.Overwrites) ||
+            paths.Length + recentlyWritten.Keys.Except(paths, Names).Count() >= 32);
+    }
+
+    public bool TryReserveConcurrentEdit(string path)
+    {
+        if (ConcurrentEditLimit == 0) return false;
+        lock (gate)
+        {
+            var now = clock.GetUtcNow().UtcDateTime;
+            if (pending.Count != 0 || approved.Count != 0 || NeedsWriteReview([path], now)) return false;
+            recentlyWritten[path] = now;
+            return true;
+        }
+    }
+
     // Count distinct replacements, never first uploads. An already held batch cannot
     // escape review by waiting a minute or by changing only part of the batch.
     public bool CanSendBatch(IReadOnlyList<string> deletes, IReadOnlyList<(string From, string To)> moves,
@@ -51,13 +74,7 @@ public sealed partial class DrivePolicy
         var now = clock.GetUtcNow().UtcDateTime;
         var paths = overwrites.Distinct(Names).ToArray();
         bool hold;
-        lock (gate)
-        {
-            foreach (var p in recentlyWritten.Where(x => now - x.Value > TimeSpan.FromMinutes(1)).Select(x => x.Key).ToArray())
-                recentlyWritten.Remove(p);
-            hold = paths.Length > 0 && (pending.Values.Any(x => x.Overwrites) ||
-                paths.Length + recentlyWritten.Keys.Except(paths, Names).Count() >= 32);
-        }
+        lock (gate) hold = NeedsWriteReview(paths, now);
         string? key = null;
         bool unreadable = false;
         if (hold)
@@ -78,14 +95,14 @@ public sealed partial class DrivePolicy
             if (key != null && (unreadable || !approved.ContainsKey(key)))
             {
                 if (!pending.ContainsKey(key))
-                    pending[key] = new(key, true, paths.Select(p => mounted == null ? p : Path.GetRelativePath(mounted, p)).ToArray(),
-                        scope, Protected: unreadable, Overwrites: true);
+                    SetPending(new(key, true, paths.Select(p => mounted == null ? p : Path.GetRelativePath(mounted, p)).ToArray(),
+                        scope, Protected: unreadable, Overwrites: true));
                 return false;
             }
             if (!CanSendChanges(deletes, moves)) return false;
             if (key != null)
             {
-                pending.Remove(key);
+                RemovePending(key);
                 approved.Remove(key);
             }
             else foreach (var path in paths) recentlyWritten[path] = now;

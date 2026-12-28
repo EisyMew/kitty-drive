@@ -28,26 +28,63 @@ public class HoldsLocalFilesTests : IDisposable
     private static bool Edited(string path) => true;
 
     [Fact]
-    public void IdlePollReusesOnlyUnchangedCompletePresence()
+    public async Task IdlePollReusesOnlyUnchangedCompletePresence()
     {
         var cache = new FolderPresenceCache();
         _store.UpsertFiles([new("docs/n", "local", "docs/n", 0, true, false, 1, null)]);
         int calls = 0;
         bool Probe(string path) { calls++; return true; }
-        cache.Read(_store, false, Probe, [], default).Add("pending");
-        Assert.DoesNotContain("pending", cache.Read(_store, false, Probe, [], default));
+        (await cache.ReadAsync(_store, false, Probe, [], default)).Add("pending");
+        Assert.DoesNotContain("pending", await cache.ReadAsync(_store, false, Probe, [], default));
         Assert.Equal(1, calls);
         cache.Invalidate();
-        cache.Read(_store, false, Probe, [], default);
+        await cache.ReadAsync(_store, false, Probe, [], default);
         Assert.Equal(2, calls);
-        cache.Read(_store, true, Probe, ["missing"], default);
-        cache.Read(_store, false, Probe, [], default);
+        await cache.ReadAsync(_store, true, Probe, ["missing"], default);
+        await cache.ReadAsync(_store, false, Probe, [], default);
         Assert.Equal(4, calls);
-        cache.Read(_store, true, _ => { cache.Invalidate(); return true; }, [], default);
-        cache.Read(_store, false, Probe, [], default);
+        await cache.ReadAsync(_store, true, _ => { cache.Invalidate(); return true; }, [], default);
+        await cache.ReadAsync(_store, false, Probe, [], default);
         Assert.Equal(5, calls);
         _store.DeleteByRemotePath("docs/n");
-        Assert.DoesNotContain("docs", cache.Read(_store, false, Probe, [], default));
+        Assert.DoesNotContain("docs", await cache.ReadAsync(_store, false, Probe, [], default));
+    }
+
+    [Fact]
+    public void ParentWalkUsesTheRemotePathAcrossPagesAndDifferentLocalNames()
+    {
+        _store.UpsertFiles(Enumerable.Range(0, 2080).Select(i => new FileRow(
+            ((i % 5) switch { 0 => "音乐/🎵 共同/", 1 => "音乐/🎵 共同长/", 2 => "", _ => "a/" }) + $"track{i}.mp3",
+            $"unrelated{i}", "", 0, true, false, 1, null)).ToArray());
+        var rows = _store.ReadPaths(true).Select(x => (FolderPollSchedule.ParentOf(x.RemotePath), x.LocalPath));
+        Assert.Equal(rows.ToArray(), _store.ReadFileParents(default).ToArray());
+        using var stop = new CancellationTokenSource();
+        using var walk = _store.ReadFileParents(stop.Token).GetEnumerator();
+        Assert.True(walk.MoveNext());
+        stop.Cancel();
+        Assert.ThrowsAny<OperationCanceledException>(() => walk.MoveNext());
+    }
+
+    [Fact]
+    public async Task RenamingAFileOnlyChecksTheTwoNamesButUnknownAndDirectoryMovesStillRebuild()
+    {
+        _store.UpsertFiles(Enumerable.Range(0, 24).Select(i =>
+            new FileRow($"doc/{i}", $"p{i}", "", 0, true, false, 1, null)).ToArray());
+        var cache = new FolderPresenceCache();
+        await cache.ReadAsync(_store, false, OnlineOnly, [], default);
+        for (int i = 0; i < 10_000; i++)
+            cache.Rename("tmp", "src/tmp", "draft", "dest/file", FileAttributes.Normal);
+        int probes = 0;
+        var local = await cache.ReadAsync(_store, false, p => { probes++; return p == "draft"; }, [], default);
+        Assert.Equal(2, probes);
+        Assert.Contains("dest", local);
+        foreach (FileAttributes? attributes in new FileAttributes?[] { null, FileAttributes.Directory })
+        {
+            cache.Rename("old", "old", "new", "new", attributes);
+            probes = 0;
+            await cache.ReadAsync(_store, false, _ => { probes++; return false; }, [], default);
+            Assert.Equal(24, probes);
+        }
     }
 
     [Fact]

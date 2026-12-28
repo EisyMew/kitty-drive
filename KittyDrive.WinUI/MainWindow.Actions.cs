@@ -50,6 +50,8 @@ public sealed partial class MainWindow
         Working.IsActive = showTask && motion.Runs;
         TaskProgress.Visibility = Show(showTask && cancelable);
         TaskProgress.IsIndeterminate = showTask && cancelable && motion.Runs;
+        CancelAction.Content = T(monitorTransfers ? "StopWaiting" : "Cancel");
+        ToolTipService.SetToolTip(CancelAction, monitorTransfers ? T("StopWaitingHint") : null);
         CancelAction.Visibility = Show(cancelable);
         PageHost.IsHitTestVisible = false;
         Scroller.IsTabStop = false;
@@ -124,7 +126,7 @@ public sealed partial class MainWindow
         foreach (var folder in model.Companions)
             if (folder.Session is { } extra) await Task.Run(() => extra.CheckNowAsync(ct), ct);
         await SampleAsync();
-    }, monitorTransfers: true);
+    }, cancelable: true, monitorTransfers: true);
 
     private Task ToggleAsync() => model.Session == null ? ResumeAsync() : RunAsync("PausedAction", async _ =>
     {

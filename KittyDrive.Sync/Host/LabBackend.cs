@@ -305,6 +305,7 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
                         .ConfigureAwait(false);
                 }
             }
+            ct.ThrowIfCancellationRequested();
             File.SetLastWriteTimeUtc(partial, version.WriteUtc);
             using (new NameLease(names, write: true))
             {
@@ -320,7 +321,8 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
             try
             {
                 using var complete = File.OpenRead(partial);
-                Recovery.Save(source, complete, CopyKind.Unsent);
+                await BackgroundDisk.RunAsync(() => Recovery.Save(source, complete, CopyKind.Unsent), CancellationToken.None)
+                    .ConfigureAwait(false);
             }
             catch (Exception error) { throw new IOException("Recovery failed", new AggregateException(failure, error)); }
             throw;

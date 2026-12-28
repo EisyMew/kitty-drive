@@ -62,6 +62,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private IRangeSource? _serve;
     private SyncRootConnection? _connection;
     private FileSystemWatcher? _watcher;
+    private ReplacementEvents? _replacements;
     private readonly FolderPresenceCache _presence = new();
 
     private readonly Guid _syncRootId = new("6f2a1f1e-6a4b-4f5b-9c2a-0d5d5c1b9e10");
@@ -373,15 +374,21 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     public event Action? ActivityChanged;
 
     /// <summary>What the drive is doing now: what it sends, downloads, keeps offline, what failed, and the conflicts.</summary>
-    public SyncActivity Activity => new(
+    public SyncActivity Activity => ActivityWith(_itemStates.Failing, _conflicts.Count, _changes.HasMoveOrDelete);
+
+    /// <summary>Cheap display counters only. Removed paths may still count
+    /// until the background problem list refreshes. Never used for safety checks.</summary>
+    public SyncActivity DisplayActivity => ActivityWith(_itemStates.KnownFailures, _conflicts.KnownCount, _changes.MayHaveMoveOrDelete);
+
+    private SyncActivity ActivityWith(int failing, int conflicts, bool unsent) => new(
         Sending: Math.Max(0, Volatile.Read(ref _sending)),
         Downloading: (_connection?.ActiveDownloads ?? 0) + Math.Max(0, Volatile.Read(ref _newVersionsComing)),
         Waiting: Volatile.Read(ref _waiting),
-        Failing: _itemStates.Failing,
-        Conflicts: _conflicts.Count,
+        Failing: failing,
+        Conflicts: conflicts,
         HeldOpen: _retries.HeldOpen,
         Looking: !_changesCounted,
-        Unsent: _changes.HasMoveOrDelete);
+        Unsent: unsent);
 
     // Whether that was so when it was last told.
     private int _unsent;
@@ -446,8 +453,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         .Where(c => c.Kind == LocalChangeKind.Changed && File.Exists(c.LocalPath))
         .Select(c => c.LocalPath).Distinct(StringComparer.OrdinalIgnoreCase);
 
-    public IReadOnlyList<NotSyncedItem> NotSynced(int most = NotSyncedItem.Most) =>
-        _itemStates.NotSynced(most)
+    public IReadOnlyList<NotSyncedItem> NotSynced(int most = NotSyncedItem.Most) => NotSynced(most, default);
+
+    public IReadOnlyList<NotSyncedItem> NotSynced(int most, CancellationToken ct) =>
+        _itemStates.NotSynced(most, ct)
             .Select(item => new NotSyncedItem(RelativeOf(item.LocalPath), item.Problem, item.Time, _retries.NextTry(item.LocalPath) ?? _stepRetries.NextTry(item.LocalPath)))
             .ToList();
 
@@ -455,8 +464,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// The conflict copies neither renamed nor deleted yet (those
     /// <see cref="Activity"/> counts), at most <paramref name="most"/>.
     /// </summary>
-    public IReadOnlyList<ConflictItem> Conflicts(int most = ConflictItem.Most) =>
-        _conflicts.List(most).Select(localPath => new ConflictItem(RelativeOf(localPath))).ToList();
+    public IReadOnlyList<ConflictItem> Conflicts(int most = ConflictItem.Most) => Conflicts(most, default);
+
+    public IReadOnlyList<ConflictItem> Conflicts(int most, CancellationToken ct) =>
+        _conflicts.List(most, ct).Select(localPath => new ConflictItem(RelativeOf(localPath))).ToList();
 
     /// <summary>A conflict was found, and this PC's version kept as <paramref name="copy"/>: the user is told, and the app lists it.</summary>
     private void ReportConflict(string copy, string message)
@@ -1397,12 +1408,26 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// each was to wait. Completes once all of them were looked at, which
     /// takes several runs where changes are made here meanwhile (<see cref="ListedWhileARunWaits"/>).
     /// </summary>
-    public async Task SyncNowAsync()
+    public Task SyncNowAsync() => SyncNowAsync(CancellationToken.None);
+
+    /// <summary>Stop waiting without interrupting a shared sync pass.</summary>
+    public Task SyncNowAsync(CancellationToken wait) => SyncChangesAsync(manual: true, wait);
+
+    internal async Task SyncChangesAsync(bool manual, CancellationToken wait)
     {
+        wait.ThrowIfCancellationRequested();
+        // A periodic changes-feed reconciliation must not behave like a user
+        // choosing Retry. Preserve per-file and connection backoff.
+        if (manual)
+        {
+            if (_server is { IsOnline: false } server)
+                await server.CheckForUserAsync(wait).ConfigureAwait(false);
+            wait.ThrowIfCancellationRequested();
+            _retries.MakeAllDue();
+            _stepRetries.MakeAllDue();
+            _keptRetries.MakeAllDue();
+        }
         _pollSchedule.MakeAllDue();
-        _retries.MakeAllDue();
-        _stepRetries.MakeAllDue();
-        _keptRetries.MakeAllDue();
         if (_scheduler is not { } scheduler)
         {
             return;
@@ -1413,7 +1438,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         do
         {
             before = _askedForSoFar;
-            await scheduler.SyncNowAsync().ConfigureAwait(false);
+            await scheduler.SyncNowAsync(wait).ConfigureAwait(false);
         }
         while (_askedFor.Count > 0 && _askedForSoFar != before);
     }
@@ -1520,6 +1545,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// </summary>
     private async Task SendLocalChangesAsync(CancellationToken cancellationToken)
     {
+        _replacements?.Flush();
         if (_changes.IsEmpty)
         {
             _policy?.CanSendBatch([], [], []);
@@ -1617,7 +1643,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             ReportKeptOffline(plan);
             ChangesCounted();
-            _server.CheckNow();
+            _server.CheckFromSync();
             return;
         }
 
@@ -1793,12 +1819,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
             noListing?.Dispose();
             // A large extraction must not allocate a suspended task per file.
-            await Parallel.ForEachAsync(uploads, new ParallelOptions
+            var options = new ParallelOptions
             {
                 MaxDegreeOfParallelism = _policy != null && uploads.Count >= 512
                     ? Math.Clamp(_backend?.BulkUploadConcurrency ?? 2, 1, ParallelUploads) : ParallelUploads,
                 CancellationToken = cancellationToken
-            }, async (upload, stop) =>
+            };
+            async ValueTask SendOneAsync(PlannedItem upload, CancellationToken stop)
             {
                 if (IsHeld(upload.LocalPath))
                 {
@@ -1857,7 +1884,29 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 {
                     _beingSent.TryRemove(upload.LocalPath, out _);
                 }
-            }).ConfigureAwait(false);
+            }
+
+            if (_policy is { ConcurrentEditLimit: > 0 } policy && _scheduler is { } scheduler &&
+                uploads.Count is > 0 and < ParallelUploads && batch != null && batch.Snapshot().TotalBytes >= 8 * 1024 * 1024 &&
+                plan.Steps.Count == 0 && plan.Folders.Count == 0 && plan.Later.Count == 0 && held.Count == 0)
+            {
+                PlannedItem? Take(long version)
+                {
+                    if (TryTakeEdit(version, policy) is not { } edit) return null;
+                    TouchFolderOf(edit.LocalPath);
+                    _itemStates.WaitingToUpload(edit.LocalPath);
+                    underWay.Add(edit.LocalPath);
+                    batch.Plan(SizeOf(edit.LocalPath));
+                    AddSending(1);
+                    return edit;
+                }
+                await ConcurrentEdit.SendAsync(uploads, options, SendOneAsync, scheduler,
+                    () => _changes.LastSequence, Take).ConfigureAwait(false);
+            }
+            else
+            {
+                await Parallel.ForEachAsync(uploads, options, SendOneAsync).ConfigureAwait(false);
+            }
         }
         catch (Exception ex) when (_server is not null && ServerConnection.IsUnreachable(ex))
         {
@@ -1873,6 +1922,32 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             lock (_recentUploads) FlushHistory();
             SetSending(0);
             LookForUnsent();
+        }
+    }
+
+    private PlannedItem? TryTakeEdit(long version, ISyncPolicy policy)
+    {
+        if (_server is { IsOnline: false } || _wholeDriveDue || _beingSent.IsEmpty ||
+            _itemStates.KnownFailures != 0 || _conflicts.KnownCount != 0 || _replacements?.Busy == true ||
+            _changes.SmallSnapshot(version) is not { } snapshot) return null;
+
+        try
+        {
+            using var lookup = _store.OpenLocalLookup();
+            var edit = ConcurrentEdit.Plan(snapshot, _beingSent.ContainsKey, this, lookup.Find, DateTimeOffset.UtcNow);
+            if (edit == null) return null;
+            var path = edit.LocalPath;
+            if (IsStateFile(path) || _retries.Has(path) || _stepRetries.Has(path) || _changes.StillWriting(path) ||
+                _inDoubt.ContainsKey(RelativeOf(path)) || new FileInfo(path).Length > policy.ConcurrentEditLimit ||
+                !HasUnsyncedLocalChanges(path, lookup) || _changes.LastSequence != version || _beingSent.IsEmpty ||
+                !policy.TryReserveConcurrentEdit(path) || !_beingSent.TryAdd(path, 0)) return null;
+            return edit;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+            Microsoft.Data.Sqlite.SqliteException { SqliteErrorCode: 5 or 6 })
+        {
+            // A moving file or busy index stays queued for normal reconciliation.
+            return null;
         }
     }
 
@@ -2024,6 +2099,19 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
             ClearStates(from, echo: _policy != null && sent != null && from.Count == 1 &&
                 from[0].Kind == LocalChangeKind.Changed && LocalChanges.Same(from[0].LocalPath, sent));
+        }
+        catch (IOException ex) when (sent != null && _policy?.SourceChangedDuringUpload(ex) == true && !_retries.Has(sent))
+        {
+            // Re-enter normal planning once the editor goes quiet. Do not
+            // resubmit the abandoned snapshot or skip remote preconditions.
+            _retries.RecheckEdit(sent);
+            if (File.Exists(sent))
+            {
+                _itemStates.WaitingToUpload(sent);
+                _transfers.NotSent(RelativeOf(sent), SizeOf(sent), TransferState.Waiting, null, null);
+            }
+            _scheduler?.RequestLocalRun();
+            _log?.Invoke($"'{RelativeOf(sent)}' changed during upload. Checking again after edits settle.");
         }
         catch (IOException ex) when (sent is not null && IsInUse(ex))
         {
@@ -2327,7 +2415,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         if (_server is { IsOnline: false })
         {
-            _server.CheckNow();
+            _server.CheckFromSync();
             return;
         }
 
@@ -2336,7 +2424,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var hints = _backend as IRemoteHints;
         if (hints != null)
             await RefreshHintsAsync(hints.TakeChangedFiles(), cancellationToken).ConfigureAwait(false);
-        var local = LocalDirectories(out var keptNotHere, cancellationToken);
+        var (local, keptNotHere) = await LocalDirectoriesAsync(cancellationToken).ConfigureAwait(false);
         var listed = ListedDirectories().ToList();
         var keptCurrent = listed.Where(directory => local.Contains(directory) || IsPinnedFolder(directory)).ToList();
         var onlineOnly = listed.Except(keptCurrent, StringComparer.Ordinal).ToList();
@@ -2462,8 +2550,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// A pinned folder counts too; that is checked per listed folder
     /// (<see cref="IsPinnedFolder"/>).
     /// </summary>
-    /// <param name="keptNotHere">The kept files found online-only by the same lookups.</param>
-    private HashSet<string> LocalDirectories(out List<string> keptNotHere, CancellationToken cancellationToken)
+    /// <returns>Local folders and the kept files found online-only by the same lookups.</returns>
+    private async Task<(HashSet<string> Local, List<string> KeptNotHere)> LocalDirectoriesAsync(CancellationToken cancellationToken)
     {
         var missing = new List<string>();
         var keptFolders = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
@@ -2471,7 +2559,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         int consecutive = 0;
         Dictionary<string, FileAttributes>? observed = null;
         HashSet<string>? tried = null;
-        var local = _presence.Read(_store, _allAskedFor || _watcher is not { EnableRaisingEvents: true }, path =>
+        var local = await _presence.ReadAsync(_store, _allAskedFor || _watcher is not { EnableRaisingEvents: true }, path =>
         {
             if (_policy != null)
             {
@@ -2503,8 +2591,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
 
             return false;
-        }, missing, cancellationToken);
-        keptNotHere = missing;
+        }, missing, cancellationToken).ConfigureAwait(false);
         foreach (var change in _changes.Pending())
         {
             foreach (var path in change.NewLocalPath is null ? [change.LocalPath] : new[] { change.LocalPath, change.NewLocalPath })
@@ -2518,7 +2605,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             }
         }
 
-        return local;
+        return (local, missing);
     }
 
     /// <summary>
@@ -2533,11 +2620,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         // The root is always kept current: it is what Explorer opens first.
         var local = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { string.Empty };
-        foreach (var row in store.ReadPaths(true, ct))
+        foreach (var row in store.ReadFileParents(ct))
         {
             if (hasLocalData(row.LocalPath))
             {
-                AddWithParents(local, FolderPollSchedule.ParentOf(row.RemotePath));
+                AddWithParents(local, row.Parent);
             }
         }
 
@@ -2695,7 +2782,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         await _lookedAtStart.Task.WaitAsync(cancellationToken).ConfigureAwait(false); // as a run does
         if (_server is not { IsOnline: true } server)
         {
-            _server?.CheckNow();
+            _server?.CheckFromSync();
             return false;
         }
 
@@ -4044,9 +4131,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// again, and the version is not taken for someone else's change. The
     /// file stays as it was last in sync, so it still has a change to send.
     /// </summary>
-    private void RememberOwnUpload(string localPath, string relative, FileRecord? record, PlaceholderState state, CloudItem arrived)
+    private void RememberOwnUpload(string localPath, string relative, FileRecord? record, PlaceholderState state,
+        CloudItem arrived, bool invalidateLocal = false)
     {
-        var synced = record?.SyncedLocalState ?? (Size: NoVersion, WriteUtc: DateTime.UnixEpoch); // never in sync
+        var synced = (invalidateLocal ? null : record?.SyncedLocalState) ?? (Size: NoVersion, WriteUtc: DateTime.UnixEpoch); // never in sync
         _store.UpsertFile(
             remotePath: relative,
             localPath: localPath,
@@ -4247,40 +4335,28 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite |
                            NotifyFilters.Size | NotifyFilters.Attributes,
             InternalBufferSize = 64 * 1024,
-            EnableRaisingEvents = true,
         };
 
-        // Like Nextcloud's folder watcher, it only marks what changed for the
-        // next sync run; the run reads the drive and decides.
-        _watcher.Created += (_, e) => { _presence.Touch(e.FullPath, RelativeOf(e.FullPath)); RecordChanged(e.FullPath); };
-        _watcher.Changed += (_, e) =>
+        // Only Kitty's editor handling recognizes the complete no-backup
+        // ReplaceFile sequence. Every other notification keeps its order.
+        var replacements = _replacements = _policy == null ? null :
+            new ReplacementEvents(RecordWatcherEvent, RecordReplacement, () => _scheduler?.RequestLocalRun());
+        void Observe(object sender, FileSystemEventArgs e)
         {
-            var path = e.FullPath;
-            _presence.Touch(path, RelativeOf(path));
-            var attributes = CloudPlaceholderService.AttributesOf(path);
-            // Only an already queued ordinary write can take the short path.
-            // UploadAsync still rechecks exclusions, links and vaults.
-            if (attributes is { } bits &&
-                (bits & (FileAttributes.Directory | PinnedAttribute | UnpinnedAttribute)) == 0 &&
-                _changes.RepeatWrite(path)) return;
-            if (IsStateFile(path)) return;
-            if (attributes is { } current) ApplyPinChange(path, current);
-            if (attributes is null || (attributes.Value & FileAttributes.Directory) == 0)
-            {
-                RecordIncludedWrite(path);
-            }
-        };
-
-        // Cloud Files reports deletes and renames of placeholders itself; the
-        // watcher covers items that are not placeholders yet.
-        _watcher.Deleted += (_, e) => { _presence.Touch(e.FullPath, RelativeOf(e.FullPath)); RecordWatcherDelete(e.FullPath); };
-        _watcher.Renamed += (_, e) => { _presence.Invalidate(); RecordWatcherRename(e.OldFullPath, e.FullPath); };
+            if (replacements == null) RecordWatcherEvent(e);
+            else replacements.Observe(e);
+        }
+        _watcher.Created += Observe;
+        _watcher.Changed += Observe;
+        _watcher.Deleted += Observe;
+        _watcher.Renamed += Observe;
 
         // More changes at once than its buffer holds (an archive unpacked, a
         // build): what that burst did is lost. The next run reads the whole
         // drive instead, as Nextcloud's client does then.
         _watcher.Error += (_, e) =>
         {
+            replacements?.Flush();
             _log?.Invoke($"The watch of the drive lost changes ({e.GetException().Message}); the next run reads the whole drive.");
             _presence.Invalidate();
             _wholeDriveDue = true;
@@ -4299,6 +4375,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             _scheduler?.RequestLocalRun();
         };
 
+        _watcher.EnableRaisingEvents = true;
         _log?.Invoke($"Watching '{_syncRootPath}' for local changes.");
     }
 
@@ -4552,6 +4629,56 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _changes.Changed(localPath);
     }
 
+    private void RecordWatcherEvent(FileSystemEventArgs e)
+    {
+        var path = e.FullPath;
+        if (e is RenamedEventArgs move)
+        {
+            RecordWatcherRename(move.OldFullPath, path);
+            return;
+        }
+        _presence.Touch(path, RelativeOf(path));
+        if (e.ChangeType == WatcherChangeTypes.Created) { RecordChanged(path); return; }
+        if (e.ChangeType == WatcherChangeTypes.Deleted) { RecordWatcherDelete(path); return; }
+
+        var attributes = CloudPlaceholderService.AttributesOf(path);
+        // Only an already queued ordinary write can take the short path.
+        // UploadAsync still rechecks exclusions, links and vaults.
+        if (attributes is { } bits &&
+            (bits & (FileAttributes.Directory | PinnedAttribute | UnpinnedAttribute)) == 0 &&
+            _changes.RepeatWrite(path)) return;
+        if (IsStateFile(path)) return;
+        if (attributes is { } current) ApplyPinChange(path, current);
+        if (attributes is null || (attributes.Value & FileAttributes.Directory) == 0)
+            RecordIncludedWrite(path);
+    }
+
+    private bool RecordReplacement(string input, string target, string scratch)
+    {
+        // Never assume a .tmp is disposable. Only collapse a complete cycle
+        // over a known file, with both temporary paths outside the catalogue.
+        // A real tracked backup or source follows the usual move/delete path.
+        if (!File.Exists(target) || IsStateFile(input) || IsStateFile(target))
+            return false;
+        using (var lookup = _store.OpenLocalLookup())
+        {
+            if (lookup.Find(target) is not { IsDirectory: false } file || file.LocalPath != target ||
+                lookup.Find(input) != null || lookup.Find(scratch) != null)
+                return false;
+        }
+
+        _presence.Touch(input, RelativeOf(input));
+        _presence.Touch(target, RelativeOf(target));
+        _conflicts.Renamed(input, target);
+        _conflicts.Found(target);
+        if (!_changes.RepeatEditorSave(input, target, replacement: true))
+        {
+            _changes.Renamed(input, target, RelativeOf(input), null);
+            if (!_changes.RepeatWrite(target)) _changes.Changed(target);
+        }
+        return true;
+    }
+
     private void RecordWatcherDelete(string localPath)
     {
         if (IsStateFile(localPath))
@@ -4595,6 +4722,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     {
         if (IsStateFile(oldLocalPath) || IsStateFile(newLocalPath) || _movedAside.TryRemove(newLocalPath, out _))
         {
+            _presence.Invalidate();
             return;
         }
 
@@ -4603,7 +4731,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // placeholders yet are the watcher's.
         // The watcher needs the placeholder tag only. Opening the new file
         // for its ID can race the next ReplaceFile operation on that name.
-        if (_placeholders.QueryState(newLocalPath, includeId: false).IsPlaceholder)
+        var state = _placeholders.QueryState(newLocalPath, includeId: false);
+        _presence.Rename(oldLocalPath, RelativeOf(oldLocalPath), newLocalPath, RelativeOf(newLocalPath),
+            state.RawAttributes == 0 ? null : (FileAttributes)state.RawAttributes);
+        if (state.IsPlaceholder)
         {
             return;
         }
@@ -5533,6 +5664,11 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private async Task<bool> UploadCoreAsync(string localPath, CancellationToken cancellationToken, UploadBatch? batch)
     {
         if (_policy is not null && IsStateFile(localPath)) return false;
+        // Wait before opening files or taking the version used for planning.
+        // A file may be edited, moved or hydrated while another root is busy.
+        using var admission = _policy == null ? null :
+            await _policy.ReserveUploadAsync(localPath, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         _notCopiedAside.TryRemove(localPath, out _);
         _conflicts.Found(localPath); // sent or not, it is one: also in a folder not sent yet that was moved
         if (!File.Exists(localPath))
@@ -5601,7 +5737,10 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var remoteDirectory = remoteFile.Contains('/')
             ? remoteFile[..remoteFile.LastIndexOf('/')]
             : string.Empty;
-        using var quiet = _policy != null && version.Length >= 2 * 1024 * 1024
+        // Revisions and Google snapshots validate NTFS change time even
+        // for a small file. Our own shell property could invalidate it.
+        using var quiet = _policy != null && (_policy.ChecksSmallUploadStamp ||
+            record is { IsDirectory: false } || version.Length >= 2 * 1024 * 1024)
             ? await _itemStates.BeginReadAsync(localPath, cancellationToken).ConfigureAwait(false) : null;
         using var revision = record is { IsDirectory: false } && _policy != null
             ? await _policy.PrepareRevisionAsync(localPath, cancellationToken).ConfigureAwait(false) : null;
@@ -5618,6 +5757,25 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             sent = version;
         }
 
+        CloudItem? committedBeforeEdit = null;
+        async Task SendAsync(CancellationToken ct)
+        {
+            try
+            {
+                await Rc.UploadFileAsync(fs, remoteDirectory, localPath, ct, UploadGroup(transfer), v =>
+                {
+                    (sent, opened) = (v, true);
+                    _inDoubt[relative] = v;
+                }).ConfigureAwait(false);
+            }
+            catch (IOException ex) when (opened && _policy?.ConfirmedBeforeEdit(ex) is
+                { IsDirectory: false, Hash: not null, ObjectId: not null } receipt &&
+                receipt.Path == remoteFile && receipt.Size == sent.Length && File.Exists(localPath))
+            {
+                committedBeforeEdit = receipt;
+            }
+        }
+
         var upload = new ServerChange(
             $"'{relative}'",
             [
@@ -5627,11 +5785,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                         .Or(Expect.Where("the part of it that got there", async (found, ct) => opened && await IsCutOffAsync(localPath, sent, relative, found, ct).ConfigureAwait(false))),
                     After: Expect.Where("this PC's version", (found, _) => HoldsVersionAsync(localPath, sent, opened, record, found))),
             ],
-            ct => Rc.UploadFileAsync(fs, remoteDirectory, localPath, ct, UploadGroup(transfer), v =>
-            {
-                (sent, opened) = (v, true);
-                _inDoubt[relative] = v;
-            }))
+            SendAsync)
         {
             Resends = Resends,
             IsLost = ex => ex is UploadFailedException { Answered: false },
@@ -5647,6 +5801,23 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         {
             result = await Guarded.MakeAsync(upload, cancellationToken).ConfigureAwait(false);
             _inDoubt.TryRemove(relative, out _);
+            if (committedBeforeEdit != null)
+            {
+                // The receipt describes our previous snapshot, never the
+                // current bytes. Persist only that remote baseline. A newer
+                // local sequence survives StepAsync and runs against fresh
+                // server preconditions, even for an identical size and time.
+                RememberOwnUpload(localPath, relative, record, state, committedBeforeEdit, invalidateLocal: true);
+                if (File.Exists(localPath))
+                {
+                    _changes.Changed(localPath);
+                    _itemStates.WaitingToUpload(localPath);
+                }
+                _log?.Invoke($"'{relative}' changed before the receipt. Rechecking the local version.");
+                _transfers.Done(transfer);
+                batch?.Complete(sent.Length);
+                return true;
+            }
             if (result.Outcome == ServerChangeOutcome.Made)
             {
                 (var looked, arrived) = await GetServerMetadataAsync(relative, cancellationToken).ConfigureAwait(false);
@@ -5921,6 +6092,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         _watcher?.Dispose();
         _watcher = null;
+        _replacements?.Flush();
+        _replacements = null;
 
         // No more downloads of kept files; one being put in place is let
         // finish, while the drive can still fill it.

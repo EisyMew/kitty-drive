@@ -40,9 +40,12 @@ public static class ServerNames
     // SQLite visits siblings together in a typical initial import. Remember
     // just one fully checked parent, including the slash boundary. This only
     // caches name syntax, never whether a filesystem path exists or is safe
-    // to follow. Every leaf is still checked by Windows.
+    // to follow. Repeated leaf names (e.g. index.html or cover.jpg) can
+    // reuse a positive result for the exact same spelling in this pass.
     internal sealed class SequentialCheck
     {
+        private const int MaxLeaves = 256;
+        private readonly HashSet<string> leaves = new(StringComparer.Ordinal);
         private string parent = string.Empty;
 
         internal bool Accept(string path)
@@ -54,7 +57,11 @@ public static class ServerNames
                 if (!CheckParts(key[..(start - 1)])) return false;
                 parent = key[..start].ToString();
             }
-            return IsUsable(key[start..]);
+            var leaf = key[start..];
+            if (leaves.GetAlternateLookup<ReadOnlySpan<char>>().Contains(leaf)) return true;
+            if (!IsUsable(leaf)) return false;
+            if (leaves.Count < MaxLeaves) leaves.Add(leaf.ToString());
+            return true;
         }
     }
 }

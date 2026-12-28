@@ -142,6 +142,8 @@
   <data name="Credits" xml:space="preserve"><value>Native WinUI 3 client. Based on OpenCfDrive, licensed under MIT.</value></data>
   <data name="Show" xml:space="preserve"><value>Open Kitty Drive</value></data>
   <data name="Quit" xml:space="preserve"><value>Exit Kitty Drive</value></data>
+  <data name="StopWaiting" xml:space="preserve"><value>Stop waiting</value></data>
+  <data name="StopWaitingHint" xml:space="preserve"><value>Return to the app. A sync already in progress can continue in the background.</value></data>
   <data name="Cancel" xml:space="preserve"><value>Cancel</value></data>
   <data name="Done" xml:space="preserve"><value>Done</value></data>
   <data name="Close" xml:space="preserve"><value>Close</value></data>

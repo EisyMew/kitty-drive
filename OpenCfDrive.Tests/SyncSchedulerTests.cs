@@ -40,6 +40,103 @@ public sealed class SyncSchedulerTests : IDisposable
         }, Interval, _time);
     }
 
+    [Fact]
+    public async Task IdleUploadSlotAcceptsOnlyOneEditAndLeavesTheOrdinaryPassQueued()
+    {
+        var first = _scheduler.SyncNowAsync();
+        var running = await NextRunAsync();
+        var active = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var edit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstHint = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int attempts = 0, uploads = 0, hints = 0;
+        void Signal()
+        {
+            _scheduler.RequestLocalRun();
+            _time.Fire(LocalTimer);
+        }
+
+        var batch = ConcurrentEdit.SendAsync([new PlannedItem("large", [])],
+            new() { MaxDegreeOfParallelism = 2 }, async (file, _) =>
+            {
+                Interlocked.Increment(ref uploads);
+                if (file.LocalPath == "large")
+                {
+                    active.SetResult();
+                    await release.Task.WaitAsync(Timeout);
+                }
+                else edit.SetResult();
+            }, _scheduler, () => ++hints, v =>
+            {
+                attempts++;
+                if (v > 1) return new PlannedItem("note", []);
+                firstHint.SetResult();
+                return null;
+            });
+        await active.Task.WaitAsync(Timeout);
+        Signal();
+        await firstHint.Task.WaitAsync(Timeout);
+        for (int i = 0; i < 256; i++) Signal();
+        await edit.Task.WaitAsync(Timeout);
+        Assert.False(batch.IsCompleted);
+        Assert.True(_scheduler.IsRunWaiting);
+        release.SetResult();
+        await batch.WaitAsync(Timeout);
+        Assert.Equal(2, attempts);
+        Assert.Equal(2, uploads);
+        var previous = hints;
+        Signal();
+        Assert.Equal(previous, hints);
+        running.SetResult();
+        (await NextRunAsync()).SetResult();
+        await Task.WhenAll(first, _scheduler.Drained).WaitAsync(Timeout);
+        Assert.Equal([true, false], Kinds);
+    }
+
+    [Theory]
+    [InlineData("cancel")]
+    [InlineData("finish")]
+    [InlineData("failure")]
+    public async Task IdleSlotNeverKeepsAnUploadAlive(string outcome)
+    {
+        using var stop = new CancellationTokenSource();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var batch = ConcurrentEdit.SendAsync([new PlannedItem("large", [])],
+            new() { MaxDegreeOfParallelism = 2, CancellationToken = stop.Token }, async (_, token) =>
+            {
+                started.SetResult();
+                await release.Task.WaitAsync(Timeout, token);
+                if (outcome == "failure") throw new IOException("offline");
+            }, _scheduler, () => 0, _ => throw new InvalidOperationException("Unexpected poll"));
+        await started.Task.WaitAsync(Timeout);
+        if (outcome == "cancel") stop.Cancel();
+        else release.SetResult();
+        if (outcome == "failure") await Assert.ThrowsAsync<IOException>(() => batch.WaitAsync(Timeout));
+        else if (outcome == "cancel") await Assert.ThrowsAnyAsync<OperationCanceledException>(() => batch.WaitAsync(Timeout));
+        else await batch.WaitAsync(Timeout);
+    }
+
+    [Fact]
+    public async Task HundredsOfCancelledWaitsDoNotStopTheSharedPassOrBuildABacklog()
+    {
+        using var stop = new CancellationTokenSource();
+        var active = _scheduler.SyncNowAsync();
+        var first = await NextRunAsync();
+        var waits = Enumerable.Range(0, 512).Select(_ => _scheduler.SyncNowAsync(stop.Token)).ToArray();
+        var other = _scheduler.SyncNowAsync();
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Task.WhenAll(waits).WaitAsync(Timeout));
+        Assert.All(waits, t => Assert.True(t.IsCanceled));
+        Assert.False(active.IsCompleted);
+        Assert.False(other.IsCompleted);
+        first.SetResult();
+        (await NextRunAsync()).SetResult();
+        await Task.WhenAll(active, other, _scheduler.Drained).WaitAsync(Timeout);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _scheduler.SyncNowAsync(stop.Token));
+        Assert.Equal(2, _runs.Count);
+    }
+
     /// <summary>What a long run asks, to let the next one have its turn.</summary>
     [Fact]
     public async Task ARunIsWaiting_FromTheChangeOrTheRequest_UntilItStarts()

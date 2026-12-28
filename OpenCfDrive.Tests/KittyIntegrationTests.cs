@@ -37,6 +37,34 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
     }
 
     [Fact]
+    public async Task EditorReusingOneTemporaryFileSavesEachDocumentWithoutHoldingFakeMoves()
+    {
+        for (int i = 0; i < 6; ++i) File.WriteAllText(Path.Combine(Root, $"{i}.txt"), "draft");
+        await StartAsync();
+        await Until(() => Directory.GetFiles(Cloud).Length == 6);
+        await UserAction("""
+            for ($n = 0; $n -lt 6; $n++) {
+                $path = "$n.txt"
+                $old = [IO.File]::GetLastWriteTimeUtc($path)
+                for ($i=1; $i -le 5; ++$i) {
+                    [IO.File]::WriteAllBytes('writing.tmp',[Text.Encoding]::ASCII.GetBytes(('{0}-{1:000}' -f $n, $i)))
+                    [IO.File]::SetLastWriteTimeUtc('writing.tmp',$old)
+                    [IO.File]::Replace('writing.tmp',$path,[System.Management.Automation.Language.NullString]::Value)
+                }
+            }
+            [IO.File]::WriteAllText('5.txt~RF1234.TMP', 'keep')
+            """);
+        var db = new SqliteMetadataStore(Options.StateFile);
+        await Until(() => db.GetPendingChanges().Count == 0 && session!.Policy.Waiting.Length == 0 &&
+            File.Exists(Path.Combine(Cloud, "5.txt~RF1234.TMP")) &&
+            Enumerable.Range(0, 6).All(i => File.ReadAllText(Path.Combine(Cloud, $"{i}.txt")) == $"{i}-005"));
+        Assert.Equal("keep", File.ReadAllText(Path.Combine(Cloud, "5.txt~RF1234.TMP")));
+        Assert.Equal(7, Directory.GetFiles(Cloud).Length);
+        Assert.Equal(7, Directory.GetFiles(Root).Length);
+        Assert.Empty(session!.Policy.Waiting);
+    }
+
+    [Fact]
     public async Task EditorReplacementWithSameSizeAndTimeUploadsOnlyTheNewDocument()
     {
         for (int i = 0; i < 48; ++i) File.WriteAllText(Path.Combine(Root, $"{i}.txt"), "draft");

@@ -117,11 +117,11 @@ internal static class BackgroundHost
                 Bytes(q.Used), Bytes(q.Total.Value), Bytes(q.Remaining!.Value)) : "";
             ExplorerSnapshot Snapshot(string root, DriveSession? session)
             {
-                var a = session?.Engine.Activity;
+                var a = session?.DisplayActivity;
                 var (state, label) = session == null
                     ? failed ? (StorageProviderState.Error, "NeedsHelp") :
                         busy ? (StorageProviderState.Syncing, "Starting") : (StorageProviderState.Paused, "Paused")
-                    : session.Policy.Waiting.Length > 0 ? (StorageProviderState.Warning, "ReviewNeeded")
+                    : session.Policy.DisplayWaiting.Count > 0 ? (StorageProviderState.Warning, "ReviewNeeded")
                     : !session.Engine.IsOnline ? (StorageProviderState.Offline, "Offline")
                     : session.HasSyncErrors || session.CheckError != null || a!.Failing + a.Conflicts > 0 ? (StorageProviderState.Error, "NeedsHelp")
                     : a.Busy || a.Unsent || a.Looking || busy ? (StorageProviderState.Syncing, "Syncing")

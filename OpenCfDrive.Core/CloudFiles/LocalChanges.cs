@@ -69,10 +69,12 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     // completed move in a long editor or directory rename queue.
     private readonly Dictionary<long, int> _journalReferences = new();
     private long _seq;
+    private long _lastStructural;
 
     private void AddStructural(LocalChange change)
     {
         _structural.Add(change.Seq, _changes.AddLast(change));
+        _lastStructural = change.Seq;
         if (change.JournalId != 0)
             _journalReferences[change.JournalId] = _journalReferences.GetValueOrDefault(change.JournalId) + 1;
         Count(change.LocalPath);
@@ -110,6 +112,18 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
             {
                 return _changes.Count != _written.Count;
             }
+        }
+    }
+
+    // If a large rename is being recorded, keep the UI responsive and
+    // conservatively defer handoff instead of waiting for the journal lock.
+    internal bool MayHaveMoveOrDelete
+    {
+        get
+        {
+            if (!Monitor.TryEnter(_gate)) return true;
+            try { return _changes.Count != _written.Count; }
+            finally { Monitor.Exit(_gate); }
         }
     }
 
@@ -301,13 +315,16 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     // An editor can replace the same file hundreds of times during one
     // transfer. The watcher already shares a durable row for identical moves.
     // Reuse it only when no other move or delete could depend on the order.
-    internal bool RepeatEditorSave(string from, string to)
+    internal bool RepeatEditorSave(string from, string to, bool replacement = false)
     {
         lock (_gate)
         {
-            if (_structural.Count != 1 || !from.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
+            if ((!replacement && _structural.Count != 1) || !from.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
                 Path.GetDirectoryName(from) != Path.GetDirectoryName(to) || Same(from, to)) return false;
-            var node = _structural.Values.First();
+            // A witnessed ReplaceFile may follow earlier independent changes.
+            // Reuse only the latest structural entry, never moving past another
+            // rename or deletion. No search over the pending change list.
+            if (!_structural.TryGetValue(_lastStructural, out var node)) return false;
             var last = node.Value;
             if (last is not { FileId: 0, Kind: LocalChangeKind.Renamed, BeforeStart: false, IsDirectory: false, Source: null } ||
                 last.LocalPath != from || last.NewLocalPath != to) return false;
@@ -315,10 +332,22 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
             _changes.Remove(node);
             node.Value = last with { Seq = ++_seq, RecordedAt = _time.GetUtcNow() };
             _structural.Add(node.Value.Seq, node);
+            _lastStructural = node.Value.Seq;
             _changes.AddLast(node);
         }
         if (!RepeatWrite(to)) Changed(to);
         return true;
+    }
+
+    internal long LastSequence => Volatile.Read(ref _seq);
+
+    // An idle upload slot may inspect a tiny quiet queue. Never enumerate a
+    // large journal or wait on an outstanding journal transaction for this.
+    internal LocalChange[]? SmallSnapshot(long version)
+    {
+        if (!Monitor.TryEnter(_gate)) return null;
+        try { return version == _seq && _changes.Count is > 0 and <= 4 ? _changes.ToArray() : null; }
+        finally { Monitor.Exit(_gate); }
     }
 
     /// <summary>What is waiting, oldest first.</summary>
@@ -870,7 +899,7 @@ public static class LocalChangePlanner
         return left.OrderByDescending(c => c.LocalPath.Length).ToList();
     }
 
-    private static string? BackupTarget(string path)
+    internal static string? BackupTarget(string path)
     {
         if (!path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) return null;
         int marker = path.LastIndexOf("~RF", StringComparison.OrdinalIgnoreCase);
@@ -940,6 +969,10 @@ public static class LocalChangePlanner
     {
         var replacements = new Dictionary<long, string>();
         var confirmedSaves = new HashSet<string>(StringComparer.Ordinal);
+        // Some editors reuse one temporary name for unrelated documents.
+        // Accept a shared name only when every move out of it belongs to an
+        // independently verified replacement, with no other source or use.
+        var sharedInputs = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         var names = new Dictionary<string, List<LocalChange>>(StringComparer.OrdinalIgnoreCase);
         var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         void Index(string name, LocalChange change)
@@ -998,7 +1031,7 @@ public static class LocalChangePlanner
             if (!group.All(PartOfSave) ||
                 (inputs.Count == 0 && group.Any(c => c.FileId != 0)) ||
                 inputs.Overlaps(backups) ||
-                inputs.Any(p => !Gone(p) || names[p].Any(c => c.NewLocalPath != target)) ||
+                inputs.Any(p => !Gone(p)) ||
                 backups.Any(p => !Gone(p) || !names[p].Any(c => c.Kind == LocalChangeKind.Deleted) ||
                     names[p].Any(c => c.IsDirectory || (c.Kind != LocalChangeKind.Deleted && c.LocalPath != target))))
                 continue;
@@ -1011,11 +1044,33 @@ public static class LocalChangePlanner
                 if (group.All(c => c.BeforeStart)) verifyOnReopen?.Add(target);
                 continue;
             }
+            if (inputs.Any(p => names[p].Any(c => c.NewLocalPath != target)))
+            {
+                if (inputs.Count != 1 || backups.Count == 0) continue;
+                string input = inputs.Single();
+                if (!sharedInputs.TryGetValue(input, out var targets))
+                    sharedInputs.Add(input, targets = new(StringComparer.Ordinal));
+                targets.Add(target);
+            }
             if (backups.Count > 0) confirmedSaves.Add(target);
             foreach (var c in group) replacements[c.Seq] = target;
             foreach (var p in backups)
                 foreach (var c in names[p]) replacements[c.Seq] = target;
         }
+        if (sharedInputs.Count > 0)
+        {
+            var rejected = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (input, targets) in sharedInputs)
+                if (names[input].Any(c => c is not { Kind: LocalChangeKind.Renamed, FileId: 0, IsDirectory: false } ||
+                    c.LocalPath != input || c.NewLocalPath == null || !targets.Contains(c.NewLocalPath)))
+                    rejected.UnionWith(targets);
+
+            confirmedSaves.ExceptWith(rejected);
+            if (rejected.Count != 0)
+                foreach (var (seq, target) in replacements)
+                    if (rejected.Contains(target)) replacements.Remove(seq);
+        }
+
         // A failed ReplaceFile may clean up a scratch name without ever
         // moving the document there. Never ask the provider to delete that
         // untracked, absent name as part of a subsequent successful save.

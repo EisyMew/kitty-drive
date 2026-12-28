@@ -49,7 +49,7 @@ public sealed partial class MainWindow
             transfers = snapshot.Rows;
             currentTransfers = snapshot.Count;
             uploadSpeed = snapshot.Speed;
-            var states = roots.Select(s => s.Engine.Activity).ToArray();
+            var states = roots.Select(s => s.DisplayActivity).ToArray();
             var batches = roots.Select(s => s.Engine.Uploads).ToArray();
             uploadBatch = new(batches.Sum(b => b.Files), batches.Sum(b => b.TotalFiles),
                 batches.Sum(b => b.Bytes), batches.Sum(b => b.TotalBytes));
@@ -127,8 +127,8 @@ public sealed partial class MainWindow
         var drive = model.Profile;
         var live = model.Session;
         var issue = ProblemFor(live);
-        var activity = live?.Engine.Activity ?? SyncActivity.None;
-        bool pending = live?.Policy.Waiting.Length > 0;
+        var activity = live?.DisplayActivity ?? SyncActivity.None;
+        bool pending = live?.Policy.DisplayWaiting.Count > 0;
         bool busy = operation != null;
         bool working = live != null && (activity.Busy || activity.Looking || busy);
         var status = drive == null ? "Welcome"
@@ -219,8 +219,8 @@ public sealed partial class MainWindow
             {
                 var root = folder.Root;
                 var extra = folder.Session;
-                var work = extra?.Engine.Activity ?? SyncActivity.None;
-                var reviewPending = extra?.Policy.Waiting.Length > 0;
+                var work = extra?.DisplayActivity ?? SyncActivity.None;
+                var reviewPending = extra?.Policy.DisplayWaiting.Count > 0;
                 var error = extra?.CheckError != null || extra?.HasSyncErrors == true || work.Failing + work.Conflicts > 0;
                 var (state, label) = extra == null
                     ? live == null ? (StorageProviderState.Paused, "Paused") : (StorageProviderState.Error, "NeedsHelp")

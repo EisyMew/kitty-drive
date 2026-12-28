@@ -122,6 +122,8 @@ public sealed partial class GoogleDrive
         ContentStamp? Stamp = null, string? Sha256 = null);
     internal long ReusedHashBytes { get; private set; }
 
+    protected override bool WritesToLocalDisk => false;
+
     protected override async Task UploadAsync(string path, FileStream file, LocalFileVersion version,
         Action<long> progress, CancellationToken ct)
     {
@@ -138,7 +140,7 @@ public sealed partial class GoogleDrive
         }
         catch (Exception failure)
         {
-            try { snapshot.Preserve(); }
+            try { await snapshot.PreserveAsync().ConfigureAwait(false); }
             catch (Exception error) { throw new IOException("Recovery failed", new AggregateException(failure, error)); }
             throw;
         }
@@ -187,7 +189,7 @@ public sealed partial class GoogleDrive
                 index!.RememberObjects([(path, current.Id)]);
                 index.RemoveConfig(slot);
                 observed[path] = new(current.Id, current.Version);
-                snapshot?.Check();
+                CheckAfterReceipt(current);
                 progress(version.Length);
                 return;
             }
@@ -212,12 +214,18 @@ public sealed partial class GoogleDrive
             CheckSource();
         }
 
+        // A small frozen image is already exact, immutable and privately
+        // owned for the request lifetime. Never rent HTTP payloads from a
+        // shared pool that could be reused before the transport is done.
+        byte[]? frozen = snapshot != null && file is MemoryStream memory &&
+            memory.TryGetBuffer(out var dataBuffer) && dataBuffer.Offset == 0 &&
+            dataBuffer.Array?.LongLength == version.Length ? dataBuffer.Array : null;
         if (version.Length <= MultipartLimit)
         {
             // Small uploads fit in one bounded request. Re-create the body on
             // token renewal, never replay an ambiguous write after a timeout.
-            var bytes = new byte[(int)version.Length];
-            await file.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
+            var bytes = frozen ?? new byte[(int)version.Length];
+            if (frozen == null) await file.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
             await CheckTargetAsync().ConfigureAwait(false);
             digest.AppendData(bytes);
             hashed = bytes.Length;
@@ -282,7 +290,7 @@ public sealed partial class GoogleDrive
 
         bool restored = location != null;
         location ??= await BeginAsync();
-        byte[] chunk = new byte[Math.Min(version.Length, ChunkSize)];
+        byte[] chunk = frozen ?? new byte[Math.Min(version.Length, ChunkSize)];
         long offset = 0;
         bool probe = restored;
         long sentThrough = 0;
@@ -295,15 +303,18 @@ public sealed partial class GoogleDrive
             if (!probe)
             {
                 sentThrough = Math.Max(sentThrough, offset + count);
-                file.Position = offset;
-                await file.ReadExactlyAsync(chunk.AsMemory(0, count), ct).ConfigureAwait(false);
+                if (frozen == null)
+                {
+                    file.Position = offset;
+                    await file.ReadExactlyAsync(chunk.AsMemory(0, count), ct).ConfigureAwait(false);
+                }
                 // A partial acknowledgement may rewind the next chunk. Hash
                 // only the new suffix, never bytes sent twice after a retry.
                 if (offset > hashed) throw new DriveException("Range");
                 if (offset + count > hashed)
                 {
                     int skip = (int)(hashed - offset);
-                    digest.AppendData(chunk, skip, count - skip);
+                    digest.AppendData(chunk, (frozen != null ? (int)offset : 0) + skip, count - skip);
                     hashed = offset + count;
                 }
             }
@@ -316,7 +327,7 @@ public sealed partial class GoogleDrive
                 reply = await api.SendAsync(() =>
                 {
                     if (!probe && offset + count == version.Length) CheckSource();
-                    var body = new ByteArrayContent(chunk, 0, count);
+                    var body = new ByteArrayContent(chunk, frozen != null ? (int)offset : 0, count);
                     body.Headers.ContentType = new("application/octet-stream");
                     body.Headers.ContentRange = probe ? new(version.Length) : new(offset, offset + count - 1, version.Length);
                     return new HttpRequestMessage(HttpMethod.Put, location) { Content = body };
@@ -343,7 +354,7 @@ public sealed partial class GoogleDrive
                 // query warrants publishing a recovery copy.
                 if (probe && failures > 0 && checksum != null && snapshot != null)
                 {
-                    snapshot.Preserve();
+                    await snapshot.PreserveAsync().ConfigureAwait(false);
                     file = snapshot.Data;
                 }
                 await Task.Delay(ProbeDelay(failures++), ct).ConfigureAwait(false);
@@ -389,8 +400,23 @@ public sealed partial class GoogleDrive
             if (index != null && (checksum != null || ticket != null)) index.RemoveConfig(slot);
             Remember(path, sent);
             observed[path] = new(sent.Id, sent.Version);
-            snapshot?.Check();
+            CheckAfterReceipt(sent);
             progress(sent.Size);
+        }
+
+        void CheckAfterReceipt(Node sent)
+        {
+            if (snapshot == null) return;
+            try { snapshot.Check(); }
+            catch (DriveException e) when (e.Code == "FileBusy" && !sent.Folder &&
+                sent.Name == Path.GetFileName(path) && sent.ParentId == parent.Id && sent.Size == version.Length &&
+                sent.Sha256 != null && snapshot.Digest.Equals(sent.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                // Keep FileBusy for direct callers and preserve the frozen
+                // recovery copy. The engine can now distinguish this commit
+                // from a conflicting edit made on a different machine.
+                throw new DriveException("FileBusy", e) { ConfirmedUpload = sent.Item(path) };
+            }
         }
     }
 }

@@ -206,8 +206,8 @@ public sealed partial class MainWindow : Window
     {
         if (closing || operation != null || dialogOpen || sampling || review != null || !model.NoticeAccepted) return false;
         var sessions = model.Companions.Select(f => f.Session).Prepend(model.Session).OfType<DriveSession>();
-        if (sessions.Any(s => s.Engine.Activity is { Busy: true } or { Looking: true } or { Unsent: true } ||
-            s.Engine.Activity.Waiting > 0 || s.Policy.Waiting.Length > 0)) return false;
+        if (sessions.Any(s => s.Engine.DisplayActivity is { Busy: true } or { Looking: true } or { Unsent: true } or { Waiting: > 0 } ||
+            !s.Policy.CanHandOff)) return false;
         handoffPending = false;
         if (!BackgroundHost.StartAfterExit("--background")) return false;
         _ = QuitAsync();

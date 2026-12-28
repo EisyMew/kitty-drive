@@ -54,6 +54,18 @@ public sealed partial class MainWindow
             Navigation.IsPaneOpen = true;
             Check(TitleText.Text == "概览" && (string)HomeTab.Content == "概览", "Overview zh");
             await CheckOnboardingAsync();
+            var background = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var waiting = RunAsync("Checking", ct => background.Task.WaitAsync(ct), cancelable: true, monitorTransfers: true);
+            await Task.Delay(80);
+            Check(CancelAction.Visibility == Visibility.Visible && (string)CancelAction.Content == T("StopWaiting"),
+                "Manual sync offers a separate stop-wait action");
+            var unblocked = System.Diagnostics.Stopwatch.StartNew();
+            CancelClick(this, new RoutedEventArgs());
+            await waiting.WaitAsync(TimeSpan.FromSeconds(5));
+            Check(PageHost.IsHitTestVisible && Scroller.IsTabStop && operation == null &&
+                CancelAction.Visibility == Visibility.Collapsed && !background.Task.IsCompleted, "Stop waiting releases controls");
+            TraceTest($"Stop waiting released controls in {unblocked.Elapsed.TotalMilliseconds:F2} ms, background still running");
+            background.SetResult();
             await CaptureAsync("welcome");
             Navigation.SelectedItem = DriveTab;
             await CaptureAsync("connection");

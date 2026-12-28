@@ -20,4 +20,5 @@ public interface IKittyBackend : ICloudBackend
 public sealed class DriveException(string code, Exception? inner = null) : IOException(code, inner)
 {
     public string Code { get; } = code;
+    internal OpenCfDrive.Core.Models.CloudItem? ConfirmedUpload { get; init; }
 }

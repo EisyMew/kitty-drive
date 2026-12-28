@@ -1015,7 +1015,9 @@ public sealed class SyncRootConnection : IDisposable
     {
         if (_server is { IsOnline: false })
         {
-            _server.CheckNow();
+            // Explorer can enumerate hundreds of folders as their state changes.
+            // Coalesce background checks. Opening file contents still probes now.
+            _server.CheckFromSync();
             return ([], false, "offline", IsWholeOnDisk(directory));
         }
 

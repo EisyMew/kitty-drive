@@ -12,6 +12,8 @@ namespace OpenCfDrive.Core.CloudFiles;
 internal sealed class UnsettledConflicts
 {
     private readonly object _gate = new();
+    private int _knownCount;
+    internal int KnownCount => Volatile.Read(ref _knownCount);
 
     // By path; and where a rename told of takes it, for one that may be
     // there by now.
@@ -65,30 +67,26 @@ internal sealed class UnsettledConflicts
     {
         get
         {
-            lock (_gate)
-            {
-                ForgetSettled();
-                return _copies.Count;
-            }
+            ForgetSettled();
+            return KnownCount;
         }
     }
 
     /// <summary>Their local paths, in order: at most <paramref name="most"/>.</summary>
-    public IReadOnlyList<string> List(int most)
+    public IReadOnlyList<string> List(int most, CancellationToken ct = default)
     {
-        lock (_gate)
-        {
-            ForgetSettled();
-            return _copies.Keys.Order(StringComparer.OrdinalIgnoreCase).Take(most).ToList();
-        }
+        ForgetSettled(ct);
+        string[] paths;
+        lock (_gate) paths = _copies.Keys.ToArray();
+        return paths.Order(StringComparer.OrdinalIgnoreCase).Take(most).ToList();
     }
 
-    // All below must be called under _gate.
+    // Add and Follow must be called under _gate.
     private void Add(string localPath)
     {
         if (ConflictCopies.IsConflictCopy(Path.GetFileName(localPath)))
         {
-            _copies.TryAdd(localPath, null);
+            if (_copies.TryAdd(localPath, null)) Volatile.Write(ref _knownCount, _copies.Count);
         }
     }
 
@@ -105,19 +103,23 @@ internal sealed class UnsettledConflicts
         }
     }
 
-    private void ForgetSettled()
+    private void ForgetSettled(CancellationToken ct = default)
     {
-        foreach (var (path, renamedTo) in _copies.ToList())
+        if (KnownCount == 0) return;
+        KeyValuePair<string, string?>[] recorded;
+        lock (_gate) recorded = _copies.ToArray();
+        foreach (var (path, renamedTo) in recorded)
         {
-            if (IsThere(path))
+            ct.ThrowIfCancellationRequested();
+            if (IsThere(path)) continue;
+            bool moved = renamedTo != null && IsThere(renamedTo);
+            lock (_gate)
             {
-                continue;
-            }
-
-            _copies.Remove(path);
-            if (renamedTo is not null && IsThere(renamedTo))
-            {
-                Add(renamedTo); // unless its new name is no conflict copy's
+                // Never discard a newer rename reported during a slow probe.
+                if (!_copies.TryGetValue(path, out var current) || current != renamedTo) continue;
+                _copies.Remove(path);
+                if (moved) Add(renamedTo!);
+                Volatile.Write(ref _knownCount, _copies.Count);
             }
         }
     }

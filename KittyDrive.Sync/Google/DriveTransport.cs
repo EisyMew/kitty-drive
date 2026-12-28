@@ -56,11 +56,23 @@ internal sealed class DriveTransport(HttpClient http, Func<string?, Cancellation
         }
     }
 
-    internal static async Task<JsonElement> ParseAsync(HttpResponseMessage response, CancellationToken ct)
+    // ResponseHeadersRead ends HttpClient's timeout before the body arrives.
+    // A proxy may keep the socket open indefinitely after forwarding headers.
+    internal static async Task<JsonElement> ParseAsync(HttpResponseMessage response, CancellationToken ct,
+        TimeSpan? bodyTimeout = null)
     {
-        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        using var json = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
-        return json.RootElement.Clone();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(bodyTimeout ?? TimeSpan.FromSeconds(90));
+        try
+        {
+            await using var stream = await response.Content.ReadAsStreamAsync(deadline.Token).ConfigureAwait(false);
+            using var json = await JsonDocument.ParseAsync(stream, cancellationToken: deadline.Token).ConfigureAwait(false);
+            return json.RootElement.Clone();
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested)
+        {
+            throw new HttpRequestException("Drive response timed out");
+        }
     }
 
     internal async Task<JsonElement> GetAsync(string path, CancellationToken ct)

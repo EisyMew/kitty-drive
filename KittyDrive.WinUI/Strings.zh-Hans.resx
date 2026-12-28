@@ -142,6 +142,8 @@
   <data name="Credits" xml:space="preserve"><value>原生 WinUI 3 客户端。基于 OpenCfDrive 开发，沿用 MIT 许可证。</value></data>
   <data name="Show" xml:space="preserve"><value>打开 Kitty Drive</value></data>
   <data name="Quit" xml:space="preserve"><value>退出 Kitty Drive</value></data>
+  <data name="StopWaiting" xml:space="preserve"><value>停止等待</value></data>
+  <data name="StopWaitingHint" xml:space="preserve"><value>返回操作界面，已经开始的同步可以在后台继续。</value></data>
   <data name="Cancel" xml:space="preserve"><value>取消</value></data>
   <data name="Done" xml:space="preserve"><value>完成</value></data>
   <data name="Close" xml:space="preserve"><value>关闭</value></data>

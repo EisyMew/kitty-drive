@@ -720,16 +720,30 @@ public sealed class SqliteMetadataStore
         return true;
     }
 
+    internal IEnumerable<(string RemotePath, string LocalPath)> ReadPaths(bool filesOnly, CancellationToken ct = default)
+        => ScanPaths(filesOnly, parentsOnly: false, ct);
+
+    internal IEnumerable<(string Parent, string LocalPath)> ReadFileParents(CancellationToken ct)
+        => ScanPaths(filesOnly: true, parentsOnly: true, ct);
+
     // Drop the read lock before touching the filesystem. Bound the walk by the
     // starting high water mark so continuous uploads cannot extend it forever.
-    internal IEnumerable<(string RemotePath, string LocalPath)> ReadPaths(bool filesOnly, CancellationToken ct = default)
+    private IEnumerable<(string, string)> ScanPaths(bool filesOnly, bool parentsOnly, CancellationToken ct)
     {
         const int batch = 1024;
         long last = 0;
         long high;
+        bool utf8 = false;
+        byte[] previous = [];
+        string parent = "";
         using (var db = Open())
         using (var max = db.CreateCommand())
         {
+            if (parentsOnly)
+            {
+                max.CommandText = "PRAGMA encoding;";
+                utf8 = max.ExecuteScalar() is "UTF-8";
+            }
             max.CommandText = "SELECT IFNULL(MAX(Id),0) FROM Files;";
             high = (long)max.ExecuteScalar()!;
         }
@@ -750,7 +764,9 @@ public sealed class SqliteMetadataStore
                 while (reader.Read())
                 {
                     last = reader.GetInt64(0);
-                    page.Add((reader.GetString(1), reader.GetString(2)));
+                    string remote = !parentsOnly ? reader.GetString(1) :
+                        utf8 ? ReadParent(reader, ref previous, ref parent) : FolderPollSchedule.ParentOf(reader.GetString(1));
+                    page.Add((remote, reader.GetString(2)));
                 }
             }
             foreach (var row in page)
@@ -760,6 +776,24 @@ public sealed class SqliteMetadataStore
             }
             if (page.Count < batch) yield break;
         }
+    }
+
+    // The scheduling pass needs the remote parent, never the file name.
+    // Use the current SQLite row only here. Copy the prefix when it changes,
+    // before reading another column or advancing the reader. No native memory
+    // escapes the row, and a different local path cannot affect the result.
+    private static string ReadParent(SqliteDataReader reader, ref byte[] previous, ref string parent)
+    {
+        var path = SQLitePCL.raw.sqlite3_column_blob(reader.Handle, 1).TrimEnd((byte)'/');
+        int slash = path.LastIndexOf((byte)'/');
+        if (slash <= 0) return string.Empty;
+        var prefix = path[..slash];
+        if (!prefix.SequenceEqual(previous))
+        {
+            previous = prefix.ToArray();
+            parent = System.Text.Encoding.UTF8.GetString(prefix);
+        }
+        return parent;
     }
 
     private static SqliteCommand TreeQuery(SqliteConnection connection, string directory, string projection)

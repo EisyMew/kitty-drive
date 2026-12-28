@@ -75,6 +75,18 @@ public sealed class ServerNamesTests : IDisposable
     }
 
     [Fact]
+    public void ARepeatedLeafNeverApprovesADifferentOrInvalidParent()
+    {
+        var checker = new ServerNames.SequentialCheck();
+        for (int i = 0; i < 600; ++i)
+        {
+            foreach (var path in new[] { $"f{i}/封面.jpg", $"f{i}/file{i}", $"f{i}/封面.jpg.",
+                $"f{i} /封面.jpg", $"f{i}///封面.jpg", $"f{i}/./封面.jpg", $"f{i}/目录/封面.jpg" })
+                Assert.Equal(ServerNames.AreUsable(path), checker.Accept(path));
+        }
+    }
+
+    [Fact]
     public void ANameLongerThanWindowsAllows_IsNotUsable()
     {
         Assert.True(ServerNames.IsUsable(new string('x', 255)));

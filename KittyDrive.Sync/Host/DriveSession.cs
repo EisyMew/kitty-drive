@@ -23,6 +23,7 @@ public sealed class DriveSession : IAsyncDisposable
     private readonly ConcurrentQueue<string> errors = new();
     private readonly CancellationTokenSource stop = new();
     private readonly ChangeMonitor monitor;
+    private readonly ProblemPreviewCache problems;
     private Task? changeReader;
     private bool disposed;
     private volatile string? protectionError;
@@ -56,6 +57,16 @@ public sealed class DriveSession : IAsyncDisposable
         await monitor.CheckAsync(manual, ct).ConfigureAwait(false);
     }
     public int Tracked => Engine.TrackedCount();
+    public SyncActivity DisplayActivity
+    {
+        get
+        {
+            var activity = Engine.DisplayActivity;
+            problems.Read(activity);
+            return activity;
+        }
+    }
+    public ProblemPreview DisplayProblems => problems.Read(Engine.DisplayActivity);
 
     private DriveSession(SessionOptions options, IKittyBackend backend, FileStream lease, DrivePolicy policy, Action<string>? log)
     {
@@ -65,12 +76,13 @@ public sealed class DriveSession : IAsyncDisposable
         singleton = lease;
         Engine = new CloudSyncEngine(options.Folder, backend.RemoteKey, null, options.StateFile, log, driveName: options.Label,
             windows: new ExplorerWindows(log), reads: new FolderReads(log), backend: backend, policy: policy);
+        problems = new(ct => new(Engine.Conflicts(ConflictItem.Most, ct), Engine.NotSynced(NotSyncedItem.Most, ct)), stop.Token);
         shutdown = new(() => Engine.DisposeAsync().AsTask());
         var journal = new SqliteMetadataStore(options.StateFile);
         if (backend is Google.GoogleDrive drive) drive.Bind(journal);
-        monitor = new ChangeMonitor(backend, async () =>
+        monitor = new ChangeMonitor(backend, async (manual, wait) =>
         {
-            await Engine.SyncNowAsync().ConfigureAwait(false);
+            await Engine.SyncChangesAsync(manual, wait).ConfigureAwait(false);
             // A scheduler pass can return normally after the server went offline.
             if (!Engine.IsOnline) throw new DriveException("Offline");
         }, journal);
@@ -174,6 +186,9 @@ public sealed class DriveSession : IAsyncDisposable
         stop.Cancel();
         try
         {
+            // A blocked path probe owns no backend handles and must not hold up shutdown.
+            try { await problems.Pending.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+            catch (TimeoutException) { }
             if (changeReader != null)
                 try { await changeReader.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
                 catch (Exception) { /* A failed poll must not leave a Cloud Files connection behind. */ }

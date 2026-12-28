@@ -12,6 +12,16 @@ public sealed record PendingDeletion(string Key, bool OnServer, IReadOnlyList<st
 public sealed partial class DrivePolicy : ISyncPolicy
 {
     public const string Provider = "KittyDrive";
+    public bool ChecksSmallUploadStamp => Server is Google.GoogleDrive;
+    public ValueTask<IDisposable?> ReserveUploadAsync(string path, CancellationToken ct)
+    {
+        if (Server is not Google.GoogleDrive) return default;
+        var info = new FileInfo(path);
+        return BackgroundIo.ReserveUploadAsync(info.Exists && info.Length <= Google.GoogleDrive.MultipartLimit, ct);
+    }
+    public bool SourceChangedDuringUpload(IOException error) => error is DriveException { Code: "FileBusy" };
+    public OpenCfDrive.Core.Models.CloudItem? ConfirmedBeforeEdit(IOException error) =>
+        Server is Google.GoogleDrive && error is DriveException { Code: "FileBusy" } busy ? busy.ConfirmedUpload : null;
     private readonly string[] exclusions;
     private string? mounted;
     public Func<string, string>? Translate { get; init; }
@@ -140,6 +150,50 @@ public sealed partial class DrivePolicy : ISyncPolicy
 
     public PendingDeletion[] Waiting { get { lock (gate) return pending.Values.ToArray(); } }
 
+    // A review can recheck a whole directory under gate. Presentation may
+    // reuse the previous list, but neither approval nor handoff may assume
+    // that list is authoritative while the review is in progress.
+    private IReadOnlyList<PendingDeletion> preview = Array.Empty<PendingDeletion>();
+    private bool previewDirty;
+    public IReadOnlyList<PendingDeletion> DisplayWaiting
+    {
+        get
+        {
+            if (!Monitor.TryEnter(gate)) return Volatile.Read(ref preview);
+            try
+            {
+                if (previewDirty)
+                {
+                    Volatile.Write(ref preview, Array.AsReadOnly(pending.Values.ToArray()));
+                    previewDirty = false;
+                }
+                return preview;
+            }
+            finally { Monitor.Exit(gate); }
+        }
+    }
+
+    public bool CanHandOff
+    {
+        get
+        {
+            if (!Monitor.TryEnter(gate)) return false;
+            try { return pending.Count == 0; }
+            finally { Monitor.Exit(gate); }
+        }
+    }
+
+    private void SetPending(PendingDeletion item)
+    {
+        pending[item.Key] = item;
+        previewDirty = true;
+    }
+
+    private void RemovePending(string key)
+    {
+        if (pending.Remove(key)) previewDirty = true;
+    }
+
     public async Task<RemovalReview> ReviewAsync(PendingDeletion batch, CancellationToken ct = default)
     {
         lock (gate)
@@ -200,7 +254,7 @@ public sealed partial class DrivePolicy : ISyncPolicy
                 if (!approved.ContainsKey(key))
                 {
                     if (!pending.ContainsKey(key))
-                        pending[key] = new(key, true, moves.Select(m => m.From + " → " + m.To).ToArray(), scope, Renames: true);
+                        SetPending(new(key, true, moves.Select(m => m.From + " → " + m.To).ToArray(), scope, Renames: true));
                     return false;
                 }
             }
@@ -208,7 +262,7 @@ public sealed partial class DrivePolicy : ISyncPolicy
             if (!CanApplyDeletes(true, deletes)) return false;
             if (key != null)
             {
-                pending.Remove(key);
+                RemovePending(key);
                 approved.Remove(key);
             }
             else foreach (var move in moves) recentMoves.Enqueue((now, move.From.EndsWith('/'), Extension(move)));
@@ -234,10 +288,10 @@ public sealed partial class DrivePolicy : ISyncPolicy
             if (blocked)
             {
                 approved.Remove(id);
-                pending[id] = new(id, onServer, names, scope, true);
+                SetPending(new(id, onServer, names, scope, true));
                 return false;
             }
-            if (pending.TryGetValue(id, out var previous) && previous.Protected) pending.Remove(id);
+            if (pending.TryGetValue(id, out var previous) && previous.Protected) RemovePending(id);
             if (approved.Remove(id, out var confirmation))
             {
                 if (onServer) Server?.SetRemovalReview(confirmation);
@@ -251,7 +305,7 @@ public sealed partial class DrivePolicy : ISyncPolicy
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
                 }
-                pending.Remove(id);
+                RemovePending(id);
                 return true;
             }
             if (pending.ContainsKey(id)) return false;
@@ -259,7 +313,7 @@ public sealed partial class DrivePolicy : ISyncPolicy
             while (recent.TryPeek(out var at) && now - at > TimeSpan.FromSeconds(60)) recent.Dequeue();
             if (names.Length + recent.Count >= threshold || names.Any(p => p.EndsWith('/')))
             {
-                pending[id] = new(id, onServer, names, scope);
+                SetPending(new(id, onServer, names, scope));
                 return false;
             }
             foreach (var _ in names) recent.Enqueue(now);
@@ -272,7 +326,7 @@ public sealed partial class DrivePolicy : ISyncPolicy
         foreach (var (key, plan) in pending.ToArray())
         {
             if (plan.OnServer != server || plan.Scope != scope || key == keep) continue;
-            pending.Remove(key);
+            RemovePending(key);
             approved.Remove(key);
         }
     }

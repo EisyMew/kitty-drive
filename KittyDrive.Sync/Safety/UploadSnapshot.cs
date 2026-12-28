@@ -15,9 +15,9 @@ public sealed partial class RecoveryStore
     private const int MemoryLimit = 4 * 1024 * 1024;
     private readonly Dictionary<string, UploadSnapshot> revisions = new(StringComparer.OrdinalIgnoreCase);
 
-    // A revision is made before the remote preconditions are evaluated. Pin it
-    // until the guarded operation ends so that retries share the same bytes.
-    internal async ValueTask<IDisposable> PrepareRevisionAsync(string path, CancellationToken ct)
+    // A revision is made before the remote preconditions are evaluated.
+    // Never wait for a catalogue write while holding a user's file open.
+    internal async ValueTask<IDisposable?> PrepareRevisionAsync(string path, CancellationToken ct)
     {
         if (CloudPlaceholderService.IsLink(path) || OnlineOnly(path)) throw new DriveException("Protected");
         await using var source = OpenSource(path);
@@ -26,7 +26,17 @@ public sealed partial class RecoveryStore
         try
         {
             ct.ThrowIfCancellationRequested();
-            frozen.Preserve(CopyKind.Revision);
+            await frozen.PreserveAsync(CopyKind.Revision, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (frozen.Data is MemoryStream)
+            {
+                // The editor may have saved again during a slow commit. Keep
+                // the old revision, then replan, including the remote guards.
+                frozen.Check();
+                frozen.Dispose();
+                return null;
+            }
+            // Only large images are pinned and reused for the transfer.
             lock (revisions)
             {
                 if (!revisions.TryAdd(path, frozen)) throw new DriveException("FileBusy");
@@ -35,6 +45,27 @@ public sealed partial class RecoveryStore
             return frozen;
         }
         catch { frozen.Dispose(); throw; }
+    }
+
+    // On an early failure the open handle can still refer to a version
+    // which the editor has since replaced. Never reopen it by name. A small
+    // image can release that handle before waiting for durable publication.
+    internal async ValueTask SaveUnsentAsync(string path, FileStream source)
+    {
+        CheckInput(path, source);
+        if (source.Length > MemoryLimit)
+        {
+            await BackgroundDisk.RunAsync(() => SaveChecked(path, source, CopyKind.Unsent), default)
+                .ConfigureAwait(false);
+            return;
+        }
+        source.Position = 0;
+        byte[] bytes = new byte[checked((int)source.Length)];
+        await source.ReadExactlyAsync(bytes).ConfigureAwait(false);
+        source.Dispose();
+        using var image = new MemoryStream(bytes, writable: false);
+        await BackgroundDisk.RunAsync(() => SaveChecked(path, image, CopyKind.Unsent), default)
+            .ConfigureAwait(false);
     }
 
     internal sealed class UploadSnapshot(RecoveryStore store, string source, Stream data, string? temp,
@@ -57,7 +88,10 @@ public sealed partial class RecoveryStore
             return new(store, source, File.OpenRead(store.Blob(digest)), null, initial, stamp, digest);
         }
 
-        internal void Preserve(CopyKind kind = CopyKind.Unsent)
+        internal ValueTask PreserveAsync(CopyKind kind = CopyKind.Unsent, CancellationToken ct = default) =>
+            saved ? ValueTask.CompletedTask : BackgroundDisk.RunAsync(() => Preserve(kind), ct);
+
+        private void Preserve(CopyKind kind)
         {
             if (saved) return;
             if (Data is MemoryStream)
@@ -72,7 +106,8 @@ public sealed partial class RecoveryStore
                     if (temp != null)
                     {
                         var file = (FileStream)Data;
-                        file.Flush(true);
+                        // WriteBlockAsync drained the final bytes to disk before
+                        // validation. No writes occur after it returns.
                         if (file.Length != initial.Version.Length) throw new IOException("Short upload snapshot");
                         SetDelete(file.SafeFileHandle, false);
                         file.Dispose();
@@ -176,13 +211,16 @@ public sealed partial class RecoveryStore
         }
 
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var block = ArrayPool<byte>.Shared.Rent(BackgroundIo.CopyBlock);
+        // Hash-only reads have no dependency on the write queue.
+        var readBuffer = output == null ? ArrayPool<byte>.Shared.Rent(BackgroundIo.CopyBlock) : null;
         try
         {
             long started = Environment.TickCount64;
             for (long offset = 0; offset < initial.Version.Length; offset += BackgroundIo.CopyBlock)
             {
                 ct.ThrowIfCancellationRequested();
+                using var slot = output == null ? null :
+                    await BackgroundIo.ReserveImageBufferAsync(ct).ConfigureAwait(false);
                 if (output != null)
                     await BackgroundIo.ReserveCopyAsync(ct).ConfigureAwait(false);
                 else if (offset > 0 && offset % (8 * 1024 * 1024) == 0)
@@ -191,20 +229,29 @@ public sealed partial class RecoveryStore
                     started = Environment.TickCount64;
                 }
                 int count = (int)Math.Min(BackgroundIo.CopyBlock, initial.Version.Length - offset);
-                // Do not hold a source handle across hashing, writing or a
-                // throttle delay. An edit between blocks invalidates the whole
-                // image, including same-size, same-timestamp replacements.
-                using (var part = OpenSource(path))
+                var block = readBuffer ?? ArrayPool<byte>.Shared.Rent(BackgroundIo.CopyBlock);
+                try
                 {
-                    Verify(part);
-                    BackgroundIo.LowerPriority(part);
-                    part.Position = offset;
-                    await part.ReadExactlyAsync(block.AsMemory(0, count), ct).ConfigureAwait(false);
+                    // Do not hold a source handle across hashing, writing or a
+                    // throttle delay. An edit between blocks invalidates the whole
+                    // image, including same-size, same-timestamp replacements.
+                    using (var part = OpenSource(path))
+                    {
+                        Verify(part);
+                        BackgroundIo.LowerPriority(part);
+                        part.Position = offset;
+                        await part.ReadExactlyAsync(block.AsMemory(0, count), ct).ConfigureAwait(false);
+                    }
+                    hash.AppendData(block, 0, count);
+                    if (output != null)
+                        await BackgroundIo.WriteBlockAsync(output, block.AsMemory(0, count), offset, initial.Version.Length, ct)
+                            .ConfigureAwait(false);
                 }
-                hash.AppendData(block, 0, count);
-                if (output != null)
-                    await BackgroundIo.WriteBlockAsync(output, block.AsMemory(0, count), offset, initial.Version.Length, ct)
-                        .ConfigureAwait(false);
+                finally
+                {
+                    if (readBuffer == null) ArrayPool<byte>.Shared.Return(block, true);
+                }
+                ct.ThrowIfCancellationRequested();
                 progress?.Invoke(offset + count);
             }
             using var last = OpenSource(path);
@@ -213,7 +260,7 @@ public sealed partial class RecoveryStore
                 throw new DriveException("FileBusy");
             return hash.GetHashAndReset();
         }
-        finally { ArrayPool<byte>.Shared.Return(block, true); }
+        finally { if (readBuffer != null) ArrayPool<byte>.Shared.Return(readBuffer, true); }
     }
 
     // FILE_FLAG_DELETE_ON_CLOSE cannot be cancelled. A disposition on our

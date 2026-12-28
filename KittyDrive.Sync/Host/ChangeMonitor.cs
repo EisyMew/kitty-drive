@@ -17,12 +17,12 @@ internal sealed class ChangeMonitor
     private bool pending;
 
     private readonly IKittyBackend backend;
-    private readonly Func<Task> synchronize;
+    private readonly Func<bool, CancellationToken, Task> synchronize;
     private readonly SqliteMetadataStore? journal;
     private string checkpoint = "";
     private const string Slot = "KittyFeedV1";
 
-    internal ChangeMonitor(IKittyBackend backend, Func<Task> synchronize, SqliteMetadataStore? journal = null)
+    internal ChangeMonitor(IKittyBackend backend, Func<bool, CancellationToken, Task> synchronize, SqliteMetadataStore? journal = null)
     {
         this.backend = backend;
         this.synchronize = synchronize;
@@ -61,7 +61,7 @@ internal sealed class ChangeMonitor
             if (pending)
             {
                 Save(true);
-                await synchronize().ConfigureAwait(false);
+                await synchronize(manual, ct).ConfigureAwait(false);
             }
             ct.ThrowIfCancellationRequested();
             Save(false);
