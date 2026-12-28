@@ -197,6 +197,22 @@ public sealed partial class MainWindow
             var companion = model.Companions.Single(x => x.Root == companionRoot);
             var companionSession = companion.Session!;
             await companionSession.CheckNowAsync(default);
+            Render(true);
+            var localSource = explorer.ActivateForTest(DrivePolicy.ShellId(companionRoot));
+            Check(localSource.GetStatusUI().QuotaUI == null && statusSource.GetStatusUI().QuotaUI != null,
+                "Local companion cannot inherit primary quota");
+            var previousQuota = quota;
+            CapacityFailed(new System.Net.Http.HttpRequestException(), true);
+            Render(true);
+            Check(quota == null && SpaceDetail.Text == T("Unavailable") &&
+                ProblemFor(model.Session) == null && currentLabel != T("Offline") &&
+                statusSource.GetStatusUI().ProviderState != Windows.Storage.Provider.StorageProviderState.Offline &&
+                statusSource.GetStatusUI().QuotaUI == null, "Quota failure isolated from lab sync");
+            quota = previousQuota;
+            Render(true);
+            Check(localSource.GetStatusUI().QuotaUI == null && statusSource.GetStatusUI().QuotaUI != null,
+                "Primary quota recovery remains scoped");
+            TraceTest("Companion quota isolation and lab quota failure recovery OK");
             // Simulate a pending local removal without deleting a real file.
             Check(!companionSession.Policy.CanApplyDeletes(false, ["pending.txt"]), "Hold companion removal");
             Render(true);

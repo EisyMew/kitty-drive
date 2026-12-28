@@ -498,6 +498,36 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
         Assert.Empty(session.Policy.Waiting);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [InlineData(false, "École 中文.TXT", "école 中文.txt")]
+    [InlineData(true, "École 中文.TXT", "école 中文.txt")]
+    public async Task OfflineCaseOnlyRenameHasNoPhantomDeletion(bool edit,
+        string before = "Mixed Case.TXT", string after = "mixed case.txt")
+    {
+        var old = Path.Combine(Root, before);
+        File.WriteAllText(old, "before");
+        await StartAsync();
+        var cf = new CloudPlaceholderService();
+        await Until(() => File.Exists(Path.Combine(Cloud, before)) && cf.QueryState(old).InSync);
+        await session!.DisposeAsync();
+        if (edit) File.WriteAllText(old, "updated");
+        File.Move(old, Path.Combine(Root, after));
+        await StartAsync(reopen: true);
+        for (int i = 0; i < 3; i++) await Sync();
+        Assert.Empty(session!.Policy.Waiting);
+        Assert.Equal(after, Path.GetFileName(Assert.Single(Directory.GetFiles(Cloud, "*.txt"))));
+        Assert.Equal(after, cf.ServerPathOf(Path.Combine(Root, after)));
+        Assert.Equal(edit ? "updated" : "before", File.ReadAllText(Path.Combine(Cloud, after)));
+        Assert.True(session.Policy.CanHandOff);
+        await session.DisposeAsync();
+        await StartAsync(reopen: true);
+        await Sync();
+        Assert.Empty(session!.Policy.Waiting);
+        Assert.Equal(after, cf.ServerPathOf(Path.Combine(Root, after)));
+    }
+
     [Fact]
     public async Task OfflineCopyDoesNotMoveTheOriginal()
     {
@@ -1371,6 +1401,52 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
         Assert.Equal(reason, Assert.Throws<FolderOverlapException>(() =>
             Workspace.CheckOverlap(candidate, [existing])).Code);
         Workspace.CheckOverlap(@"D:\Example\Documents2", [existing]);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task PausedCompanionDetachRequiresCleanStop(bool pending, bool restart)
+    {
+        var location = Path.Combine(home, "Desktop");
+        var root = Directory.CreateDirectory(Path.Combine(home, "Detach")).FullName;
+        string? primary = null;
+        try
+        {
+            await using var first = new Workspace(location);
+            await first.StartLabAsync(true, default);
+            primary = first.Profile!.Root;
+            File.WriteAllText(Path.Combine(root, "keep.txt"), "keep");
+            await first.AddFolderAsync(await first.PreviewFolderAsync(root, default), default);
+            var live = Assert.Single(first.Companions).Session!;
+            await live.CheckNowAsync(default);
+            if (pending) Assert.False(live.Policy.CanApplyDeletes(false, ["pending.txt"]));
+            await first.PauseAsync();
+            await using var second = restart ? new Workspace(location) : null;
+            var current = second ?? first;
+            var folder = Assert.Single(current.Companions);
+            if (pending)
+            {
+                Assert.Equal("Pending", (await Assert.ThrowsAsync<DriveException>(
+                    () => current.DetachCompanionAsync(folder))).Code);
+                Assert.True(DrivePolicy.Registered(root));
+            }
+            else
+            {
+                await current.DetachCompanionAsync(folder);
+                Assert.False(DrivePolicy.Registered(root));
+                Assert.Empty(current.Companions);
+            }
+            Assert.Null(current.Session);
+            Assert.True(current.Profile!.Paused);
+            Assert.Equal("keep", File.ReadAllText(Path.Combine(root, "keep.txt")));
+        }
+        finally
+        {
+            DrivePolicy.Unregister(root);
+            if (primary != null) DrivePolicy.Unregister(primary);
+        }
     }
 
     [Fact]

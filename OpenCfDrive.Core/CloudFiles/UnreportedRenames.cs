@@ -47,13 +47,16 @@ public static class UnreportedRenames
             }
 
             items.Add(item);
-            places.Add(LocalChanges.Same(place, item.Path) ? item.Path : place);
+            places.Add(place);
         }
 
         var renames = new List<Rename>();
         while (true)
         {
-            var moved = Enumerable.Range(0, items.Count).Where(i => !LocalChanges.Same(places[i], items[i].Path)).ToList();
+            // Compare the leaf exactly. A change to the parent's spelling alone is
+            // covered by the parent move and must not rename every child.
+            var moved = Enumerable.Range(0, items.Count).Where(i => !LocalChanges.Same(places[i], items[i].Path) ||
+                (places[i] != items[i].Path && !Path.GetFileName(places[i].AsSpan()).SequenceEqual(Path.GetFileName(items[i].Path.AsSpan())))).ToList();
             if (moved.Count == 0)
             {
                 return (renames, null);
@@ -66,7 +69,8 @@ public static class UnreportedRenames
                 AtAndAbove(item.Path).LastOrDefault(at => Before(steps, at) is { } known && rowAt(known) is { } row &&
                     (at == item.Path ? row.IsDirectory || item.Row.IsDirectory : !row.IsDirectory)); // a file goes over a file, and a folder is any folder's
 
-            var next = moved.FindIndex(i => !AtAndAbove(items[i].Path).Skip(1).Any(toMove.Contains) && TakenFor(items[i]) is null);
+            var next = moved.FindIndex(i => !AtAndAbove(items[i].Path).Skip(1).Any(toMove.Contains) &&
+                (LocalChanges.Same(places[i], items[i].Path) || TakenFor(items[i]) is null));
             if (next < 0)
             {
                 return (renames, TakenFor(items[moved[0]]));

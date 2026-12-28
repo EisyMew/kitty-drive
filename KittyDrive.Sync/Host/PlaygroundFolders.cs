@@ -13,6 +13,11 @@ public sealed class PlaygroundFolder
     public string Root { get; }
     internal string Home { get; }
     internal string Marker => Path.Combine(Home, "root.txt");
+    internal string CleanPause => Path.Combine(Home, "paused-clean.txt");
+
+    internal static bool CanDetach(DriveSession live) =>
+        live.Engine.Activity is { Busy: false, Unsent: false, Failing: 0, Conflicts: 0 } &&
+        live.CheckError == null && live.Policy.Waiting.Length == 0;
     internal string Simulator => Path.Combine(Home, "Simulator");
     public string Cloud => Path.Combine(Simulator, "Cloud");
     public DriveSession? Session { get; internal set; }
@@ -150,6 +155,7 @@ public sealed partial class Workspace
     private async Task StartCompanionAsync(PlaygroundFolder folder, IntakePlan? plan, CancellationToken ct)
     {
         var root = folder.Root;
+        File.Delete(folder.CleanPause);
         CheckFolder(root, plan == null ? folder : null);
         if (!Directory.Exists(folder.Cloud)) throw new DriveException("RemoteMissing");
         var options = new SessionOptions(root, "Kitty Drive · " + Path.GetFileName(root),
@@ -181,8 +187,13 @@ public sealed partial class Workspace
         {
             if (!Companions.Contains(folder)) return;
             var root = folder.Root;
-            if (folder.Session is not { } live || live.Engine.Activity.Busy || live.Engine.Activity.Unsent ||
-                live.Engine.Activity.Failing > 0 || live.Policy.Waiting.Length > 0) throw new DriveException("Pending");
+            var live = folder.Session;
+            if (live != null ? !PlaygroundFolder.CanDetach(live) :
+                Profile is not { Paused: true } || !File.Exists(folder.CleanPause) ||
+                File.ReadAllText(folder.CleanPause) != root)
+                throw new DriveException("Pending");
+            if (!Directory.Exists(root)) throw new DriveException("BadRoot");
+            OtherProviders.Check(root, true);
             void CheckLocal(string path)
             {
                 foreach (var file in new DirectoryInfo(path).EnumerateFileSystemInfos())
@@ -195,7 +206,7 @@ public sealed partial class Workspace
             }
             CheckLocal(root);
             folder.Session = null;
-            await live.DisposeAsync().ConfigureAwait(false);
+            if (live != null) await live.DisposeAsync().ConfigureAwait(false);
             CheckLocal(root);
             DrivePolicy.Unregister(root);
             File.Delete(folder.Marker);

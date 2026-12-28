@@ -100,18 +100,26 @@ public sealed partial class MainWindow
         catch (Exception ex)
         {
             if (model.Session != live || closing || request != quotaRequest) return;
-            quota = null;
-            nextQuota = DateTimeOffset.Now.AddSeconds(30);
-            problem = ex switch
-            {
-                DriveException d => d.Code,
-                HttpRequestException => "Offline",
-                OperationCanceledException or TimeoutException => "Timeout",
-                _ => "DriveRequest"
-            };
-            if (manual) Report(ex);
+            CapacityFailed(ex, manual);
         }
         Render();
+    }
+
+    private void CapacityFailed(Exception ex, bool manual)
+    {
+        quota = null;
+        nextQuota = DateTimeOffset.Now.AddSeconds(30);
+        // A lab account preview is optional. Report its failure only in the
+        // capacity card. The local session still reports its own sync errors.
+        if (model.Profile is { Demo: true }) return;
+        problem = ex switch
+        {
+            DriveException d => d.Code,
+            HttpRequestException => "Offline",
+            OperationCanceledException or TimeoutException => "Timeout",
+            _ => "DriveRequest"
+        };
+        if (manual) Report(ex);
     }
 
     private string? ProblemFor(DriveSession? live)
@@ -230,7 +238,7 @@ public sealed partial class MainWindow
                     : !extra.Engine.IsOnline ? (StorageProviderState.Offline, "Offline")
                     : work.Busy || work.Unsent || work.Looking ? (StorageProviderState.Syncing, "Syncing")
                     : (StorageProviderState.InSync, "Ready");
-                snapshots.Add(main with { RootId = DrivePolicy.ShellId(root), State = state, Label = T(label) });
+                snapshots.Add(ExplorerSnapshot.LocalFolder(DrivePolicy.ShellId(root), state, T(label), main.ActionLabel));
                 var reason = extra?.CheckError is "ForeignRoot" or "ProviderMarker" or "RootCheckFailed"
                     ? T(extra.CheckError) : T(label);
                 titles.Add(root + "  ·  " + reason);

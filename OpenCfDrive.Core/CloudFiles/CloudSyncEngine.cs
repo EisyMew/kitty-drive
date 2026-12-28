@@ -5547,7 +5547,17 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                             stamps = _store.ReadChildStamps(parent == _syncRootPath ? "" : RelativeOf(parent), _stopping.Token);
                         if (stamps != null && stamps.TryGetValue(path, out var stamp) &&
                             stamp == (entry.Size, entry.WriteTime)) continue;
-                        if (lookup.Find(path) is { SyncedLocalState: { } synced } row &&
+                        var tracked = lookup.Find(path);
+                        if (atStart && tracked == null && _placeholders.ServerPathOf(path) is { } original)
+                            tracked = _store.GetByRemotePath(original);
+                        if (atStart && tracked != null && LocalChanges.Same(tracked.LocalPath, path) &&
+                            Path.GetFileName(tracked.LocalPath) != Path.GetFileName(path))
+                        {
+                            unsynced.Add(path);
+                            if (HasUnsyncedLocalChanges(path, lookup)) _changes.Changed(path);
+                            continue;
+                        }
+                        if (tracked is { SyncedLocalState: { } synced } row &&
                             row.LocalPath.Equals(path, StringComparison.Ordinal) && synced.Size == entry.Size &&
                             synced.WriteUtc.ToFileTimeUtc() == entry.WriteTime) continue;
                     }
@@ -5627,9 +5637,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             if (_placeholders.ServerPathOf(path) is { } known) return _store.GetByRemotePath(known);
             // Truncation can strip the CF identity while preserving the NTFS file reference.
             // A copy, an editor replacement or an ambiguous link must never move the old object.
-            if (_policy == null || !File.Exists(path) || _store.GetByLocalPath(path) != null) return null;
+            if (_policy == null || !File.Exists(path)) return null;
+            var previous = _store.GetByLocalPath(path);
+            if (previous?.LocalPath == path) return null;
             long id = LocalFileVersion.SingleLinkFileId(path);
-            if (_store.UniqueFileById(id) is not { } row || Path.Exists(row.LocalPath) ||
+            // SQLite NOCASE misses non-ASCII pairs. On Windows the old spelling
+            // still resolves for a case-only move. Require a unique, single-link ID.
+            if (_store.UniqueFileById(id) is not { } row ||
+                (previous != null && previous.RemotePath != row.RemotePath) ||
+                (Path.Exists(row.LocalPath) && !LocalChanges.Same(row.LocalPath, path)) ||
                 !LocalChanges.IsUnder(row.LocalPath, _syncRootPath) ||
                 LocalFileVersion.FindIn(_syncRootPath, id) is not { } actual || !LocalChanges.Same(actual, path))
                 return null;

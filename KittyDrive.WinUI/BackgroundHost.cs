@@ -94,7 +94,11 @@ internal static class BackgroundHost
                     : await live.Backend.CapacityAsync(timeout.Token);
                 if (model.Session == live) space = value;
             }
-            catch { next = DateTimeOffset.Now.AddSeconds(30); }
+            catch
+            {
+                if (model.Session == live) space = null;
+                next = DateTimeOffset.Now.AddSeconds(30);
+            }
             finally { readingSpace = false; }
         }
         void Refresh()
@@ -116,7 +120,7 @@ internal static class BackgroundHost
                 T(model.UsePreviewQuota ? "ExplorerPreviewQuota" : "ExplorerQuota"),
                 Bytes(q.Used), Bytes(q.Total.Value), Bytes(q.Remaining!.Value)) : "";
             string primary = "NotConnected";
-            ExplorerSnapshot Snapshot(string root, DriveSession? session)
+            ExplorerSnapshot Snapshot(string root, DriveSession? session, bool primaryRoot)
             {
                 var a = session?.DisplayActivity;
                 var (state, label) = session == null
@@ -128,11 +132,13 @@ internal static class BackgroundHost
                     : a.Busy || a.Unsent || a.Looking || busy ? (StorageProviderState.Syncing, "Syncing")
                     : (StorageProviderState.InSync, "Ready");
                 if (root == model.Profile?.Root) primary = label;
-                return new(DrivePolicy.ShellId(root), state, T(label), T("Show"), space, detail);
+                var id = DrivePolicy.ShellId(root);
+                return primaryRoot ? new(id, state, T(label), T("Show"), space, detail)
+                    : ExplorerSnapshot.LocalFolder(id, state, T(label), T("Show"));
             }
             var snapshots = new List<ExplorerSnapshot>();
-            if (model.Profile != null) snapshots.Add(Snapshot(model.Profile.Root, model.Session));
-            foreach (var folder in model.Companions) snapshots.Add(Snapshot(folder.Root, folder.Session));
+            if (model.Profile != null) snapshots.Add(Snapshot(model.Profile.Root, model.Session, true));
+            foreach (var folder in model.Companions) snapshots.Add(Snapshot(folder.Root, folder.Session, false));
             explorer.Update(snapshots.ToArray());
             var overall = DashboardStatus.Overall(primary, model.Companions);
             tray.Update(T(overall), detail, model.Profile != null, model.Session != null, busy);

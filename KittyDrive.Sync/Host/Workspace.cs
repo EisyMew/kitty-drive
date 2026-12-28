@@ -267,7 +267,16 @@ public sealed partial class Workspace : IAsyncDisposable
         try
         {
             if (Profile is { } p) SetProfile(p with { Paused = true });
+            // Pending reviews are in memory. Only a known clean session can authorize
+            // offline detach, even if the app is restarted while paused.
+            var clean = Companions.Where(f => f.Session is { } live && PlaygroundFolder.CanDetach(live)).ToArray();
             await StopAsync().ConfigureAwait(false);
+            foreach (var folder in clean)
+            {
+                try { File.WriteAllText(folder.CleanPause, folder.Root); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                { /* Remain paused. Resume to verify the folder before detaching. */ }
+            }
         }
         finally { changes.Release(); }
     }

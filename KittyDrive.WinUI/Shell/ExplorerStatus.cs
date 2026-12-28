@@ -7,7 +7,12 @@ using WinRT;
 namespace KittyDrive.WinUI.Desktop;
 
 internal sealed record ExplorerSnapshot(string RootId, StorageProviderState State, string Label, string ActionLabel,
-    CloudCapacity? Space, string SpaceText);
+    CloudCapacity? Space, string SpaceText)
+{
+    // Companion simulators do not share the primary account's storage quota.
+    internal static ExplorerSnapshot LocalFolder(string id, StorageProviderState state, string label, string action) =>
+        new(id, state, label, action, null, "");
+}
 
 /// <summary>Registered with the packaged cloudFiles extension. Explorer receives an immutable copy and never waits for Google.</summary>
 public sealed partial class ExplorerStatus(Action open) : IStorageProviderStatusUISourceFactory, IDisposable
