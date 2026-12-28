@@ -139,13 +139,14 @@ public sealed class MetadataScaleTests(ITestOutputHelper output)
         {
             process.PriorityClass = ProcessPriorityClass.Idle;
             store.Initialize();
+            long fileId = 0;
             Measure("Insert", 5_040_402, () =>
             {
                 for (int b = 0; b < 5000; b++)
                 {
                     var batch = new List<FileRow>(1012);
                     void Add(string key, bool dir = false) => batch.Add(new(key, @"D:\simulated\" + key.Replace('/', '\\'),
-                        Guid.NewGuid().ToString("N"), 0, true, dir, dir ? 0 : random.NextInt64(1, 1L << random.Next(10, 35)), stamp, true));
+                        Guid.NewGuid().ToString("N"), dir ? 0 : ++fileId, true, dir, dir ? 0 : random.NextInt64(1, 1L << random.Next(10, 35)), stamp, true));
                     if (b == 0)
                     {
                         Add("nested/", true);
@@ -170,6 +171,7 @@ public sealed class MetadataScaleTests(ITestOutputHelper output)
                 }
                 return store.Count();
             });
+            Measure("Offline file ID", 1, () => store.UniqueFileById(5_000_000)?.RemotePath == "flat/item4999999.dat" ? 1 : 0, 30);
             Measure("Leaf", 100, () => store.GetChildren("nested/g000/sub00000").Count, 30);
             Measure("Top level", 400, () => store.GetChildren("nested").Count, 30);
             Measure("First 500", 500, () => store.ReadChildren("flat").Take(500).Count(), 10);

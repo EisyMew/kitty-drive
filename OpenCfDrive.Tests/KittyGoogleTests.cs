@@ -810,6 +810,71 @@ public sealed class KittyGoogleTests : IDisposable
         Assert.Equal(changeChild ? 0 : 1, writes);
     }
 
+    [Theory]
+    [InlineData("trashed")]
+    [InlineData("moved")]
+    [InlineData("replaced")]
+    [InlineData("revoked")]
+    [InlineData("childMoved")]
+    public async Task DeletedParentRecoveryOnlyWritesAfterConfirmedTrash(string scenario)
+    {
+        using var drive = Drive();
+        var db = Path.Combine(temp, "parents.db");
+        var store = new OpenCfDrive.Core.Storage.SqliteMetadataStore(db);
+        store.Initialize();
+        drive.Bind(store);
+        store.RememberObjects([("album", "oldAlbum"), ("album/edit.txt", "oldEdit")]);
+        if (scenario == "replaced") entries["album"] = FileRow("replacement", "album", folder: true);
+        var local = Path.Combine(temp, "edit.txt");
+        await File.WriteAllTextAsync(local, "local bytes");
+        var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(local)));
+        handler = req =>
+        {
+            string url = req.RequestUri!.AbsolutePath;
+            if (req.Method == HttpMethod.Get)
+            {
+                if (url.EndsWith("/oldAlbum"))
+                {
+                    if (scenario == "revoked") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+                    return Task.FromResult(Json(new { id = "oldAlbum", name = "album", parents = new[] { Root },
+                        trashed = scenario is "trashed" or "childMoved", mimeType = "application/vnd.google-apps.folder" }));
+                }
+                if (url.EndsWith("/oldEdit")) return Task.FromResult(Json(new { id = "oldEdit", name = "edit.txt",
+                    parents = new[] { scenario == "childMoved" ? "elsewhere" : "oldAlbum" },
+                    trashed = scenario != "childMoved", mimeType = "text/plain" }));
+                return Task.FromResult(Json(new { files = Array.Empty<object>() }));
+            }
+            Assert.Equal("trashed", scenario);
+            Assert.Equal(HttpMethod.Post, req.Method);
+            if (url == "/drive/v3/files")
+            {
+                var folder = FileRow("newAlbum", "album", folder: true);
+                entries["album"] = folder;
+                return Task.FromResult(Json(folder));
+            }
+            Assert.Equal("/upload/drive/v3/files", url);
+            return Task.FromResult(Json(FileRow("newEdit", "edit.txt", 11, parent: "newAlbum", digest: digest)));
+        };
+        try
+        {
+            if (scenario == "trashed")
+            {
+                await drive.UploadFileAsync("", "album", local);
+                Assert.Equal(2, writes);
+                Assert.Equal("newAlbum", store.ObjectAt("album"));
+                Assert.Equal("newEdit", store.ObjectAt("album/edit.txt"));
+            }
+            else
+            {
+                await Assert.ThrowsAsync<DriveException>(() => drive.UploadFileAsync("", "album", local));
+                Assert.Equal(0, writes);
+                Assert.Equal("oldAlbum", store.ObjectAt("album"));
+                Assert.Equal("oldEdit", store.ObjectAt("album/edit.txt"));
+            }
+        }
+        finally { OpenCfDrive.Core.Storage.SqliteMetadataStore.Delete(db); }
+    }
+
     [Fact]
     public async Task TwoDevicesRenamingAfterLostResponseKeepOneObject()
     {

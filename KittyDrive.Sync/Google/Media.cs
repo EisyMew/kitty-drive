@@ -149,7 +149,14 @@ public sealed partial class GoogleDrive
     private async Task TransferAsync(string path, Stream file, LocalFileVersion version,
         Action<long> progress, CancellationToken ct, RecoveryStore.UploadSnapshot? snapshot)
     {
-        var current = await BeforeWriteAsync(path, ct).ConfigureAwait(false);
+        Node? current;
+        try { current = await BeforeWriteAsync(path, ct).ConfigureAwait(false); }
+        catch (DriveException ex) when (index != null && Parent(path).Length > 0 &&
+            ex.Code is "MovedElsewhere" or "Changed")
+        {
+            if (!await RecoverUploadPathAsync(path, ct).ConfigureAwait(false)) throw;
+            current = await BeforeWriteAsync(path, ct).ConfigureAwait(false);
+        }
         if (current is { Folder: true } or { CanEdit: false }) throw new DriveException("Permission");
         var parent = await FolderAsync(Parent(path), ct).ConfigureAwait(false);
         if (current == null && !parent.CanAdd) throw new DriveException("Permission");

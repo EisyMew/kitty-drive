@@ -5622,9 +5622,23 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var plan = LocalChangePlanner.Plan(waiting, this, DateTimeOffset.UtcNow + LocalChangePlanner.LeaveTimeout);
         var refused = plan.Dropped.Where(d => d.Reason is not null).SelectMany(d => d.Changes).Concat(plan.Later).ToHashSet();
 
+        FileRecord? PreviousLocation(string path)
+        {
+            if (_placeholders.ServerPathOf(path) is { } known) return _store.GetByRemotePath(known);
+            // Truncation can strip the CF identity while preserving the NTFS file reference.
+            // A copy, an editor replacement or an ambiguous link must never move the old object.
+            if (_policy == null || !File.Exists(path) || _store.GetByLocalPath(path) != null) return null;
+            long id = LocalFileVersion.SingleLinkFileId(path);
+            if (_store.UniqueFileById(id) is not { } row || Path.Exists(row.LocalPath) ||
+                !LocalChanges.IsUnder(row.LocalPath, _syncRootPath) ||
+                LocalFileVersion.FindIn(_syncRootPath, id) is not { } actual || !LocalChanges.Same(actual, path))
+                return null;
+            return row;
+        }
+
         var (renames, taken) = UnreportedRenames.Find(
             localPaths
-                .Select(path => (Path: path, Row: _placeholders.ServerPathOf(path) is { } known ? _store.GetByRemotePath(known) : null))
+                .Select(path => (Path: path, Row: PreviousLocation(path)))
                 .Where(item => item.Row is not null)
                 .Select(item => new UnreportedRenames.Item(item.Path, item.Row!)),
             waiting.Where(c => !refused.Contains(c)).ToList(),

@@ -131,7 +131,7 @@ public sealed partial class MainWindow
         bool pending = live?.Policy.DisplayWaiting.Count > 0;
         bool busy = operation != null;
         bool working = live != null && (activity.Busy || activity.Looking || busy);
-        var status = drive == null ? "Welcome"
+        var primaryStatus = drive == null ? "Welcome"
             : live == null ? busy ? "Starting" : "Paused"
             : pending ? "ReviewNeeded"
             : issue == "RenewGrant" ? "NeedsHelp"
@@ -139,6 +139,7 @@ public sealed partial class MainWindow
             : activity.Conflicts + activity.Failing > 0 || issue != null ? "NeedsHelp"
             : activity.Busy || activity.Unsent ? "Syncing"
             : working ? "Checking" : "Ready";
+        var status = DashboardStatus.Overall(primaryStatus, model.Companions);
 
         TitleText.Text = T(headings[page]);
         if (!busy) TopNote.Text = drive != null && lastSync is { } time ? T("Checked", time.LocalDateTime) : "";
@@ -197,7 +198,7 @@ public sealed partial class MainWindow
             SpaceFree.Text = quota == null ? "" : T("NoLimit");
         }
 
-        var providerState = status switch
+        var providerState = primaryStatus switch
         {
             "Paused" => StorageProviderState.Paused, "Offline" => StorageProviderState.Offline,
             "ReviewNeeded" => StorageProviderState.Warning, "NeedsHelp" => StorageProviderState.Error,
@@ -212,7 +213,7 @@ public sealed partial class MainWindow
         else
         {
             var main = new ExplorerSnapshot(DrivePolicy.ShellId(drive.Root),
-                providerState, currentLabel, T("Show"), quota, storage);
+                providerState, T(primaryStatus), T("Show"), quota, storage);
             var snapshots = new List<ExplorerSnapshot> { main };
             var titles = new List<string>();
             foreach (var folder in model.Companions)

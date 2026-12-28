@@ -87,6 +87,13 @@ public readonly record struct LocalFileVersion(long FileId, long Length, DateTim
             ? (version, basic.Changed) : null;
     }
 
+    internal static long SingleLinkFileId(string path)
+    {
+        using var handle = OpenForIntake(path, false, out var version);
+        return version.HasValue && GetFileInformationByHandle(handle, out var info) && info.NumberOfLinks == 1
+            ? version.Value.FileId : 0;
+    }
+
     private static SafeFileHandle Look(string path) =>
         CreateFileW(
             path,

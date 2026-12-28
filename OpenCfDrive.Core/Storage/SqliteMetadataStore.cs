@@ -8,6 +8,22 @@ namespace OpenCfDrive.Core.Storage;
 public sealed class SqliteMetadataStore
 {
     private readonly string _dbPath;
+    private readonly string _connectionString;
+
+    private static string ConnectionString(string path)
+    {
+        var options = new SqliteConnectionStringBuilder { DataSource = path };
+        // Leave space for WAL, SHM and journal suffixes. Use the same VFS for pool release.
+        if (OperatingSystem.IsWindows() && Path.IsPathFullyQualified(path) && path.Length >= 248)
+        {
+            options.Vfs = "win32-longpath";
+            var full = Path.GetFullPath(path);
+            if (!full.StartsWith(@"\\?\", StringComparison.Ordinal))
+                options.DataSource = full.StartsWith(@"\\", StringComparison.Ordinal)
+                    ? @"\\?\UNC\" + full[2..] : @"\\?\" + full;
+        }
+        return options.ToString();
+    }
 
     // Strip a directory marker, then trim every non-slash character from the right.
     // SQLite rtrim takes a set of characters. This leaves exactly "parent/" or "".
@@ -30,6 +46,7 @@ public sealed class SqliteMetadataStore
     public SqliteMetadataStore(string dbPath)
     {
         _dbPath = dbPath;
+        _connectionString = ConnectionString(dbPath);
     }
 
     public string DbPath => _dbPath;
@@ -126,7 +143,7 @@ public sealed class SqliteMetadataStore
     /// <summary>Release only this drive's file handles when its session is closed.</summary>
     public static void ReleasePool(string dbPath)
     {
-        using var connection = new SqliteConnection($"Data Source={dbPath}");
+        using var connection = new SqliteConnection(ConnectionString(dbPath));
         SqliteConnection.ClearPool(connection);
     }
 
@@ -188,6 +205,7 @@ public sealed class SqliteMetadataStore
             DROP INDEX IF EXISTS idx_files_local_path;
             DROP INDEX IF EXISTS idx_files_file_identity;
             DROP INDEX IF EXISTS idx_files_file_id;
+            CREATE INDEX IF NOT EXISTS idx_synced_file_id ON Files(FileId) WHERE FileId <> 0 AND IsDirectory = 0;
             -- Local paths are looked up ignoring case, as Windows names them: this
             -- index serves that (one that minds case cannot), else each lookup
             -- reads every row, and a scan of the drive takes minutes.
@@ -315,7 +333,7 @@ public sealed class SqliteMetadataStore
 
     private SqliteConnection Open()
     {
-        var connection = new SqliteConnection($"Data Source={_dbPath}");
+        var connection = new SqliteConnection(_connectionString);
         connection.Open();
         if (_wal)
         {
@@ -425,6 +443,19 @@ public sealed class SqliteMetadataStore
         if (FileWritten is { } notify)
             foreach (var row in rows)
                 if (!row.IsDirectory) notify(row.LocalPath, row.RemotePath);
+    }
+
+    internal FileRecord? UniqueFileById(long id)
+    {
+        if (id == 0) return null;
+        using var db = Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "SELECT * FROM Files WHERE FileId = $id AND FileId <> 0 AND IsDirectory = 0 LIMIT 2";
+        command.Parameters.AddWithValue("$id", id);
+        using var reader = command.ExecuteReader();
+        if (!reader.Read()) return null;
+        var row = FileRecord.FromReader(reader);
+        return reader.Read() ? null : row;
     }
 
     public FileRecord? GetByRemotePath(string remotePath)

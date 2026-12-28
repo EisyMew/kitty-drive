@@ -310,7 +310,20 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
             using (new NameLease(names, write: true))
             {
                 if (File.Exists(dest)) File.Replace(partial, dest, BackupPath());
-                else File.Move(partial, dest);
+                else
+                {
+                    // A remote folder may have disappeared while a local edit was waiting.
+                    // Rebuild only the ancestors of this verified upload, never the lab root.
+                    var parent = Path.GetDirectoryName(dest)!;
+                    if (!Directory.Exists(parent))
+                    {
+                        if (!Directory.Exists(server) || new DirectoryInfo(server).LinkTarget != null)
+                            throw new DirectoryNotFoundException();
+                        Directory.CreateDirectory(Resolve(Parent(path)));
+                        dest = Resolve(path);
+                    }
+                    File.Move(partial, dest);
+                }
             }
             if (stamp != null && digest != null) RememberUpload(stamp, Convert.ToHexString(digest));
         }

@@ -467,6 +467,101 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
         Assert.Equal("ProviderMarker", Assert.Throws<DriveException>(() => OtherProviders.Check(Root, true)).Code);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OfflineTruncateThenRenamePreservesIdentityAndLatestBytes(bool restoreTimestamp)
+    {
+        var old = Path.Combine(Root, "doc.txt");
+        var next = Path.Combine(Root, "doc renamed.txt");
+        File.WriteAllText(old, "v1 original");
+        await StartAsync();
+        var cf = new CloudPlaceholderService();
+        await Until(() => File.Exists(Path.Combine(Cloud, "doc.txt")) && cf.QueryState(old).InSync);
+        var id = LocalFileVersion.At(old)!.Value.FileId;
+        var originalRow = new SqliteMetadataStore(Options.StateFile).GetByRemotePath("doc.txt");
+        Assert.Equal(id, originalRow?.FileId);
+        var stamp = File.GetLastWriteTimeUtc(old);
+        var updated = restoreTimestamp ? "v2 modified" : "v2 saved while paused";
+        await session!.DisposeAsync();
+        File.WriteAllText(old, updated);
+        if (restoreTimestamp) File.SetLastWriteTimeUtc(old, stamp);
+        await UserAction("Rename-Item -LiteralPath 'doc.txt' -NewName 'doc renamed.txt'");
+        await StartAsync(reopen: true);
+        Assert.Equal(id, LocalFileVersion.At(next)!.Value.FileId);
+        var remote = Path.Combine(Cloud, Path.GetFileName(next));
+        await Until(() => File.Exists(remote) && File.ReadAllText(remote) == updated);
+        await Sync();
+        Assert.False(File.Exists(Path.Combine(Cloud, "doc.txt")));
+        Assert.False(File.Exists(old));
+        Assert.Equal(updated, File.ReadAllText(next));
+        Assert.Empty(session.Policy.Waiting);
+    }
+
+    [Fact]
+    public async Task OfflineCopyDoesNotMoveTheOriginal()
+    {
+        var old = Path.Combine(Root, "original.txt");
+        File.WriteAllText(old, "same bytes");
+        await StartAsync();
+        await Until(() => File.Exists(Path.Combine(Cloud, "original.txt")));
+        // Populate the parent before disconnecting. An uncached directory may
+        // otherwise require its provider merely to resolve a new child name.
+        await UserAction("Get-ChildItem -Force | Out-Null");
+        await Sync();
+        await session!.DisposeAsync();
+        await UserAction("[IO.File]::WriteAllText('copy.txt','same bytes')");
+        await StartAsync(reopen: true);
+        await Until(() => File.Exists(Path.Combine(Cloud, "copy.txt")));
+        Assert.Equal("same bytes", File.ReadAllText(Path.Combine(Cloud, "original.txt")));
+        Assert.Equal("same bytes", File.ReadAllText(Path.Combine(Cloud, "copy.txt")));
+        Assert.Empty(session.Policy.Waiting);
+    }
+
+    [Theory]
+    [InlineData("album")]
+    [InlineData("album/disc")]
+    public async Task RemoteFolderDeletionRecoversOnlyEditedFile(string parent)
+    {
+        var remote = Path.Combine(Cloud, parent, "a.txt");
+        var local = Path.Combine(Root, parent, "a.txt");
+        Directory.CreateDirectory(Path.GetDirectoryName(remote)!);
+        File.WriteAllText(remote, "base");
+        File.WriteAllText(Path.Combine(Cloud, parent, "b.txt"), "unchanged");
+        await StartAsync();
+        await Until(() => Directory.Exists(Path.Combine(Root, "album")));
+        await UserAction($"[void][IO.File]::ReadAllBytes('{parent}/a.txt')");
+        File.WriteAllText(local, "unsent edit");
+        Directory.Delete(Path.Combine(Cloud, "album"), recursive: true);
+        await Sync();
+        await Until(() => File.Exists(remote) && File.ReadAllText(remote) == "unsent edit");
+        await session!.DisposeAsync();
+        await StartAsync(reopen: true);
+        await Sync();
+        Assert.Equal("unsent edit", File.ReadAllText(local));
+        Assert.Equal("unsent edit", File.ReadAllText(remote));
+        Assert.False(File.Exists(Path.Combine(Cloud, parent, "b.txt")));
+        Assert.Equal(0, session.Engine.Activity.Failing);
+    }
+
+    [Theory]
+    [InlineData(ConnectionKind.OriginalFolder)]
+    [InlineData(ConnectionKind.DedicatedDrive)]
+    public async Task DashboardStatusIncludesPendingCompanionAndClearsAfterRecovery(ConnectionKind kind)
+    {
+        await StartAsync();
+        var folder = new PlaygroundFolder(Root, home, kind) { Session = session };
+        Assert.False(session!.Policy.CanApplyDeletes(true, ["one.txt", "two.txt"], ""));
+        Assert.Equal("ReviewNeeded", DashboardStatus.Overall("Ready", [folder]));
+        Assert.Equal("ReviewNeeded", DashboardStatus.Overall("Syncing", [folder]));
+        Assert.Equal("Ready", DashboardStatus.Overall("Ready", []));
+        Assert.True(session.Policy.CanApplyDeletes(true, [], ""));
+        Assert.NotEqual("ReviewNeeded", DashboardStatus.Overall("Ready", [folder]));
+        folder.Session = null;
+        Assert.Equal("NeedsHelp", DashboardStatus.Overall("Ready", [folder]));
+        Assert.Equal("Paused", DashboardStatus.Overall("Paused", [folder]));
+    }
+
     private async Task StartAsync(bool reopen = false)
     {
         var backend = new LabBackend(Lab, policy);

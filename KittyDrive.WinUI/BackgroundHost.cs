@@ -115,6 +115,7 @@ internal static class BackgroundHost
             string detail = space is { Total: > 0 } q ? string.Format(culture,
                 T(model.UsePreviewQuota ? "ExplorerPreviewQuota" : "ExplorerQuota"),
                 Bytes(q.Used), Bytes(q.Total.Value), Bytes(q.Remaining!.Value)) : "";
+            string primary = "NotConnected";
             ExplorerSnapshot Snapshot(string root, DriveSession? session)
             {
                 var a = session?.DisplayActivity;
@@ -126,13 +127,15 @@ internal static class BackgroundHost
                     : session.HasSyncErrors || session.CheckError != null || a!.Failing + a.Conflicts > 0 ? (StorageProviderState.Error, "NeedsHelp")
                     : a.Busy || a.Unsent || a.Looking || busy ? (StorageProviderState.Syncing, "Syncing")
                     : (StorageProviderState.InSync, "Ready");
+                if (root == model.Profile?.Root) primary = label;
                 return new(DrivePolicy.ShellId(root), state, T(label), T("Show"), space, detail);
             }
             var snapshots = new List<ExplorerSnapshot>();
             if (model.Profile != null) snapshots.Add(Snapshot(model.Profile.Root, model.Session));
             foreach (var folder in model.Companions) snapshots.Add(Snapshot(folder.Root, folder.Session));
             explorer.Update(snapshots.ToArray());
-            tray.Update(snapshots.FirstOrDefault()?.Label ?? T("NotConnected"), detail, model.Profile != null, model.Session != null, busy);
+            var overall = DashboardStatus.Overall(primary, model.Companions);
+            tray.Update(T(overall), detail, model.Profile != null, model.Session != null, busy);
         }
         async void Execute(TrayAction action)
         {

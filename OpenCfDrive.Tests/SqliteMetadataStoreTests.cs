@@ -5,6 +5,24 @@ namespace OpenCfDrive.Tests;
 
 public class SqliteMetadataStoreTests
 {
+    [Fact]
+    public void LongCompanionPathReopensTheSameDatabase()
+    {
+        var dir = Path.GetDirectoryName(TempDbPath())!;
+        while (dir.Length < 290) dir = Path.Combine(dir, "long folder; 中文 0123456789");
+        var path = Path.Combine(dir, "state.db");
+        try
+        {
+            var initial = new SqliteMetadataStore(path);
+            initial.Initialize();
+            initial.SetConfig("sample", "persisted");
+            SqliteMetadataStore.ReleasePool(path);
+            Assert.True(File.Exists(path));
+            Assert.Equal("persisted", new SqliteMetadataStore(path).GetConfig("sample"));
+        }
+        finally { SqliteMetadataStore.Delete(path); }
+    }
+
     private static string TempDbPath()
     {
         var dir = Path.Combine(Path.GetTempPath(), "opencfdrive-db", Guid.NewGuid().ToString("N"));
@@ -607,6 +625,11 @@ public class SqliteMetadataStoreTests
             names.Add(reader.GetString(0));
         }
 
-        Assert.Equal(["idx_files_conflict_copies", "idx_files_directories", "idx_files_local_path_nocase", "idx_files_parent"], names);
+        Assert.Equal(["idx_files_conflict_copies", "idx_files_directories", "idx_files_local_path_nocase",
+            "idx_files_parent", "idx_synced_file_id"], names);
+        Assert.Equal("a.txt", store.UniqueFileById(7)?.RemotePath);
+        Assert.Null(store.UniqueFileById(0));
+        store.UpsertFile("copy.txt", @"C:\drive\copy.txt", "copy.txt", 7, true, false, 10, null, true);
+        Assert.Null(store.UniqueFileById(7));
     }
 }

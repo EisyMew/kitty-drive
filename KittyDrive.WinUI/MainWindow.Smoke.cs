@@ -190,6 +190,25 @@ public sealed partial class MainWindow
             catch (ArgumentException) { }
             TraceTest("Independent Explorer sources, reorder and detach OK");
             TraceTest("COM status source activation and quota OK");
+            var companionRoot = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(model.Home)!,
+                "Status-" + Guid.NewGuid().ToString("N"))).FullName;
+            var review = await model.PreviewFolderAsync(companionRoot, default);
+            using (review.Plan) await model.AddFolderAsync(review, default);
+            var companion = model.Companions.Single(x => x.Root == companionRoot);
+            var companionSession = companion.Session!;
+            await companionSession.CheckNowAsync(default);
+            // Simulate a pending local removal without deleting a real file.
+            Check(!companionSession.Policy.CanApplyDeletes(false, ["pending.txt"]), "Hold companion removal");
+            Render(true);
+            Check(StatusTitle.Text == T("ReviewNeeded") && currentLabel == T("ReviewNeeded"),
+                "Overview and tray must include companion review");
+            Check(statusSource.GetStatusUI().ProviderStateLabel != T("ReviewNeeded"),
+                "Primary Explorer status stays independent");
+            Check(companionSession.Policy.CanApplyDeletes(false, []), "Clear companion removal");
+            Render(true);
+            Check(StatusTitle.Text != T("ReviewNeeded"), "Overview review cleared");
+            await model.DetachCompanionAsync(companion);
+            TraceTest("Companion review visible on dashboard and tray, primary Explorer status independent OK");
             if (Environment.GetCommandLineArgs().Contains("--motion-preview")) await RecordPreviewAsync();
             await CaptureAsync("drive");
             Navigation.SelectedItem = ActivityTab;
@@ -356,7 +375,12 @@ public sealed partial class MainWindow
         {
             try
             {
+                var extraRoots = model.Companions.Select(c => c.Root).ToArray();
                 await Task.Run(async () => await model.DisposeAsync());
+                foreach (var extraRoot in extraRoots)
+                    if (Path.GetFileName(extraRoot).StartsWith("Status-", StringComparison.Ordinal) &&
+                        Path.GetDirectoryName(extraRoot) == Path.GetDirectoryName(model.Home))
+                        DrivePolicy.Unregister(extraRoot);
                 if (model.Profile is { Demo: true } demo && Intake.Under(demo.Root, model.Home))
                 {
                     DrivePolicy.Unregister(demo.Root);

@@ -10,6 +10,11 @@ public sealed partial class GoogleDrive
         if (target is { Folder: true }) return;
         if (target != null) throw new DriveException("Changed");
         var parent = await FolderAsync(Parent(path), ct).ConfigureAwait(false);
+        await CreateChildAsync(path, parent, ct).ConfigureAwait(false);
+    }
+
+    private async Task<Node> CreateChildAsync(string path, Node parent, CancellationToken ct)
+    {
         if (!parent.CanAdd) throw new DriveException("Permission");
         var data = await api.WriteAsync(HttpMethod.Post, "files?" + Query,
             new { name = Path.GetFileName(path), mimeType = FolderMime, parents = new[] { parent.Id } }, ct).ConfigureAwait(false);
@@ -19,6 +24,7 @@ public sealed partial class GoogleDrive
         index?.RememberObjects([(path, created.Id)]);
         Remember(path, created);
         observed[path] = new(created.Id, created.Version);
+        return created;
     }
 
     protected override async Task MoveAsync(string from, string to, bool directory, CancellationToken ct)
