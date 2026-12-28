@@ -932,6 +932,31 @@ public sealed class KittyGoogleTests : IDisposable
         Assert.Equal(0, writes);
     }
 
+    [Theory]
+    [InlineData("version", true)]
+    [InlineData("changed", false)]
+    [InlineData("older", false)]
+    [InlineData("timestamp", false)]
+    public async Task RenameRequiresSameRevisionAfterVersionBump(string change, bool allowed)
+    {
+        using var drive = Drive();
+        entries["old"] = FileRow("abc", "old");
+        await drive.StatAsync("", "old", new());
+        entries["old"] = FileRow("abc", "old", version: change == "older" ? "1" : "3",
+            digest: change == "changed" ? new string('b', 64) : null,
+            time: change == "timestamp" ? "2026-05-03T14:35:45.003Z" : null);
+        handler = req =>
+        {
+            Assert.Equal(HttpMethod.Patch, req.Method);
+            entries.TryRemove("old", out _);
+            return Task.FromResult(Json(entries["target"] = FileRow("abc", "target", version: "4")));
+        };
+        if (allowed) await drive.MoveFileAsync("", "old", "target");
+        else Assert.Equal("Changed", (await Assert.ThrowsAsync<DriveException>(() =>
+            drive.MoveFileAsync("", "old", "target"))).Code);
+        Assert.Equal(allowed ? 1 : 0, writes);
+    }
+
     [Fact]
     public async Task RefusesToTrashChangedIdOrVersion()
     {

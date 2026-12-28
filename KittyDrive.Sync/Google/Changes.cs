@@ -32,7 +32,7 @@ public sealed partial class GoogleDrive
         RequireWritable();
         var target = await BeforeWriteAsync(to, ct).ConfigureAwait(false);
         if (target != null) throw new DriveException("Changed");
-        var source = await BeforeWriteAsync(from, ct).ConfigureAwait(false) ?? throw new DriveException("RemoteMissing");
+        var source = await BeforeWriteAsync(from, ct, renameSource: !directory).ConfigureAwait(false) ?? throw new DriveException("RemoteMissing");
         if (source.Folder != directory || !source.CanRename) throw new DriveException("Permission");
         if (directory)
         {
@@ -77,7 +77,7 @@ public sealed partial class GoogleDrive
         index?.RememberObjects([(to, result.Id)], from, directory ? to : null);
         Forget(from);
         Remember(to, result);
-        observed[to] = new(result.Id, result.Version);
+        observed[to] = new(result.Id, result.Version, result);
     }
 
     // A single Drive API call affects every child, including branches never expanded in Explorer.

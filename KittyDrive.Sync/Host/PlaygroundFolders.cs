@@ -1,5 +1,6 @@
 using KittyDrive.Sync.Safety;
 using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Interop;
 
 namespace KittyDrive.Sync.Host;
 
@@ -13,11 +14,12 @@ public sealed class PlaygroundFolder
     public string Root { get; }
     internal string Home { get; }
     internal string Marker => Path.Combine(Home, "root.txt");
-    internal string CleanPause => Path.Combine(Home, "paused-clean.txt");
+    // A v1 marker may have been issued while a write was still queued.
+    internal string CleanPause => Path.Combine(Home, "paused-clean-v2.txt");
 
     internal static bool CanDetach(DriveSession live) =>
         live.Engine.Activity is { Busy: false, Unsent: false, Failing: 0, Conflicts: 0 } &&
-        live.CheckError == null && live.Policy.Waiting.Length == 0;
+        !live.Engine.HasQueuedChanges && live.CheckError == null && live.Policy.Waiting.Length == 0;
     internal string Simulator => Path.Combine(Home, "Simulator");
     public string Cloud => Path.Combine(Simulator, "Cloud");
     public DriveSession? Session { get; internal set; }
@@ -204,10 +206,25 @@ public sealed partial class Workspace
                     if (file is DirectoryInfo child) CheckLocal(child.FullName);
                 }
             }
-            CheckLocal(root);
-            folder.Session = null;
-            if (live != null) await live.DisposeAsync().ConfigureAwait(false);
-            CheckLocal(root);
+            if (live != null)
+            {
+                CheckLocal(root);
+                if (!PlaygroundFolder.CanDetach(live)) throw new DriveException("Pending");
+                folder.Session = null;
+                await live.DisposeAsync().ConfigureAwait(false);
+            }
+            try { CheckLocal(root); }
+            catch (IOException ex) when (ex.HResult == unchecked((int)0x8007016A) && DrivePolicy.Registered(root))
+            {
+                // A cold sync root needs a connected provider even to list local
+                // entries. Do not start a session, fetch remote data or skip checks.
+                if (!CfApi.Succeeded(CfApi.CfConnectSyncRoot(root,
+                    [new CF_CALLBACK_REGISTRATION { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NONE }],
+                    IntPtr.Zero, 0, out var key))) throw new DriveException("KeepCompanion");
+                try { CheckLocal(root); }
+                catch (IOException) { throw new DriveException("KeepCompanion"); }
+                finally { CfApi.CfDisconnectSyncRoot(key); }
+            }
             DrivePolicy.Unregister(root);
             File.Delete(folder.Marker);
             Companions = Companions.Where(other => other != folder).ToArray();

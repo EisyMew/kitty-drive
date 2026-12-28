@@ -71,11 +71,11 @@ public sealed partial class GoogleDrive
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
-    private async Task<Node?> BeforeWriteAsync(string path, CancellationToken ct)
+    private async Task<Node?> BeforeWriteAsync(string path, CancellationToken ct, bool renameSource = false)
     {
         RequireWritable();
         if (!observed.TryGetValue(path, out var expected) && paths.TryGetValue(path, out var listed))
-            expected = new(listed.Id, listed.Version);
+            expected = new(listed.Id, listed.Version, listed);
         var node = await ResolveAsync(path, ct, true).ConfigureAwait(false);
         if (index != null)
         {
@@ -101,7 +101,15 @@ public sealed partial class GoogleDrive
             }
         }
         if (expected != null && (expected.Id != node?.Id || expected.Version != node?.Version))
-            throw new DriveException("Changed");
+        {
+            // A post-upload metadata update can advance version without changing
+            // the revision. Only a rename may proceed, with all other fields equal.
+            if (!renameSource || expected.File is not { Folder: false, Revision.Length: > 0, Sha256.Length: 64 } prior ||
+                node == null || !long.TryParse(node.Version, out var next) ||
+                !long.TryParse(prior.Version, out var old) || next <= old ||
+                (prior with { Version = node.Version }) != node)
+                throw new DriveException("Changed");
+        }
         return node;
     }
 
@@ -406,7 +414,7 @@ public sealed partial class GoogleDrive
             index?.RememberObjects([(path, sent.Id)]);
             if (index != null && (checksum != null || ticket != null)) index.RemoveConfig(slot);
             Remember(path, sent);
-            observed[path] = new(sent.Id, sent.Version);
+            observed[path] = new(sent.Id, sent.Version, sent);
             CheckAfterReceipt(sent);
             progress(sent.Size);
         }

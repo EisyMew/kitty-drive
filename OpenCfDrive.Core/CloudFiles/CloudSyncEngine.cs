@@ -449,6 +449,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <see cref="Activity"/> counts as failing), newest first, at most
     /// <paramref name="most"/>: what went wrong, and when one is sent again.
     /// </summary>
+    internal bool HasQueuedChanges => !_changes.IsEmpty;
+
     internal IEnumerable<string> QueuedFiles() => _changes.Pending()
         .Where(c => c.Kind == LocalChangeKind.Changed && File.Exists(c.LocalPath))
         .Select(c => c.LocalPath).Distinct(StringComparer.OrdinalIgnoreCase);
@@ -5718,8 +5720,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         var info = new FileInfo(localPath);
         var version = LocalFileVersion.At(localPath) ?? new LocalFileVersion(0, info.Length, info.LastWriteTimeUtc);
+        // A write queued before a case-only rename can retain the old spelling.
+        // Resolve the name on disk before looking up the renamed row (NOCASE is ASCII-only).
         var record = _store.GetByLocalPath(localPath);
-        var relative = record?.RemotePath.TrimEnd('/') ?? ServerPathFor(localPath, LocalFileVersion.NameAt(localPath));
+        var actualName = record == null || (_policy != null && record.LocalPath != localPath)
+            ? LocalFileVersion.NameAt(localPath) : null;
+        if (_policy != null && actualName is { } actual && actual != info.Name)
+        {
+            localPath = Path.Combine(info.DirectoryName!, actual);
+            info = new FileInfo(localPath);
+            record = _store.GetByLocalPath(localPath);
+        }
+        var relative = record?.RemotePath.TrimEnd('/') ?? ServerPathFor(localPath, actualName);
 
         // Nothing new to send? Size alone cannot tell (a same-size edit is
         // still an edit).

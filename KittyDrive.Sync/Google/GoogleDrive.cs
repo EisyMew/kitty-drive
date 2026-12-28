@@ -56,7 +56,7 @@ public sealed partial class GoogleDrive : DriveBackend, OpenCfDrive.Core.CloudFi
             MimeType = Mime, ModifiedTime = Modified
         };
     }
-    private sealed record Snapshot(string? Id, string? Version);
+    private sealed record Snapshot(string? Id, string? Version, Node? File = null);
     public override string RemoteKey { get; }
 
     public GoogleDrive(GoogleLogin login, string id, DrivePolicy rules, bool write)
@@ -226,7 +226,7 @@ public sealed partial class GoogleDrive : DriveBackend, OpenCfDrive.Core.CloudFi
     protected override async Task<CloudItem?> FindAsync(string path, CancellationToken ct)
     {
         var node = await ResolveAsync(path, ct, true).ConfigureAwait(false);
-        observed[path] = new(node?.Id, node?.Version);
+        observed[path] = new(node?.Id, node?.Version, node);
         return node?.Item(path);
     }
 

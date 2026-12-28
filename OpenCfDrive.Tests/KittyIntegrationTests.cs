@@ -528,6 +528,31 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
         Assert.Equal(after, cf.ServerPathOf(Path.Combine(Root, after)));
     }
 
+    [Theory]
+    [InlineData("École 中文.TXT", "école 中文.txt")]
+    [InlineData("Mixed Case.TXT", "mixed case.txt")]
+    public async Task OnlineCaseEditKeepsLatestBytes(string before, string after)
+    {
+        var old = Path.Combine(Root, before);
+        File.WriteAllText(old, "original");
+        await StartAsync();
+        var cf = new CloudPlaceholderService();
+        await Until(() => File.Exists(Path.Combine(Cloud, before)) && cf.QueryState(old).InSync);
+        await UserAction($"[IO.File]::WriteAllText((Join-Path (Get-Location) '{before}'),'updated!'); Rename-Item -LiteralPath '{before}' -NewName '{after}'");
+        await Task.Delay(1600);
+        await Sync();
+        await Sync();
+        lock (log) foreach (var line in log.TakeLast(24)) output.WriteLine(line);
+        foreach (var folder in new[] { Root, Cloud })
+        {
+            output.WriteLine(Path.GetFileName(folder) + " " + string.Join(",", Directory.GetFiles(folder).Select(Path.GetFileName)));
+            Assert.Equal("updated!", File.ReadAllText(Path.Combine(folder, after)));
+            Assert.Equal(after, Path.GetFileName(Assert.Single(Directory.GetFiles(folder, "*.txt"))));
+        }
+        Assert.Empty(session!.Policy.Waiting);
+        Assert.Equal(0, session.Engine.Activity.Conflicts);
+    }
+
     [Fact]
     public async Task OfflineCopyDoesNotMoveTheOriginal()
     {
@@ -1407,7 +1432,9 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, true)]
-    public async Task PausedCompanionDetachRequiresCleanStop(bool pending, bool restart)
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    public async Task PausedCompanionDetachRequiresCleanStop(bool pending, bool restart, bool dedicated = false)
     {
         var location = Path.Combine(home, "Desktop");
         var root = Directory.CreateDirectory(Path.Combine(home, "Detach")).FullName;
@@ -1417,8 +1444,9 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
             await using var first = new Workspace(location);
             await first.StartLabAsync(true, default);
             primary = first.Profile!.Root;
-            File.WriteAllText(Path.Combine(root, "keep.txt"), "keep");
-            await first.AddFolderAsync(await first.PreviewFolderAsync(root, default), default);
+            if (!dedicated) File.WriteAllText(Path.Combine(root, "keep.txt"), "keep");
+            await first.AddFolderAsync(await first.PreviewFolderAsync(root, default,
+                dedicated ? ConnectionKind.DedicatedDrive : ConnectionKind.OriginalFolder), default);
             var live = Assert.Single(first.Companions).Session!;
             await live.CheckNowAsync(default);
             if (pending) Assert.False(live.Policy.CanApplyDeletes(false, ["pending.txt"]));
@@ -1440,7 +1468,41 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
             }
             Assert.Null(current.Session);
             Assert.True(current.Profile!.Paused);
-            Assert.Equal("keep", File.ReadAllText(Path.Combine(root, "keep.txt")));
+            if (!dedicated) Assert.Equal("keep", File.ReadAllText(Path.Combine(root, "keep.txt")));
+            Assert.True(Directory.Exists(root));
+        }
+        finally
+        {
+            DrivePolicy.Unregister(root);
+            if (primary != null) DrivePolicy.Unregister(primary);
+        }
+    }
+
+    [Theory]
+    [InlineData("keep.txt")]
+    [InlineData("new.txt")]
+    public async Task QueuedWriteBlocksPausedDetach(string name)
+    {
+        var root = Directory.CreateDirectory(Path.Combine(home, "Queued")).FullName;
+        string? primary = null;
+        try
+        {
+            await using var ws = new Workspace(Path.Combine(home, "Desktop"));
+            await ws.StartLabAsync(false, default);
+            primary = ws.Profile!.Root;
+            File.WriteAllText(Path.Combine(root, "keep.txt"), "keep");
+            await ws.AddFolderAsync(await ws.PreviewFolderAsync(root, default), default);
+            var folder = Assert.Single(ws.Companions);
+            var live = folder.Session!;
+            await live.CheckNowAsync(default);
+            var path = Path.Combine(root, name);
+            File.WriteAllText(path, "changed before pause");
+            Assert.True(SpinWait.SpinUntil(() => live.Engine.QueuedFiles().Contains(path), 2500));
+            await ws.PauseAsync();
+            Assert.False(File.Exists(folder.CleanPause));
+            Assert.Equal("Pending", (await Assert.ThrowsAsync<DriveException>(() => ws.DetachCompanionAsync(folder))).Code);
+            Assert.True(DrivePolicy.Registered(root));
+            Assert.Equal("changed before pause", File.ReadAllText(path));
         }
         finally
         {
