@@ -1479,6 +1479,76 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task HeldEditBlocksDetachUntilUploaded(bool primary, bool pause)
+    {
+        var location = Path.Combine(home, "Held");
+        string? main = null, extra = null;
+        try
+        {
+            await using var ws = new Workspace(location);
+            await ws.StartLabAsync(false, default);
+            main = ws.Profile!.Root;
+            if (!primary)
+            {
+                extra = Directory.CreateDirectory(Path.Combine(home, "Extra")).FullName;
+                File.WriteAllText(Path.Combine(extra, "keep.txt"), "keep");
+                await ws.AddFolderAsync(await ws.PreviewFolderAsync(extra, default), default);
+            }
+            var folder = ws.Companions.SingleOrDefault();
+            var root = extra ?? main;
+            string name = primary ? "My notes.txt" : "keep.txt";
+            var local = Path.Combine(root, name);
+            var remote = Path.Combine(folder?.Cloud ?? ws.LabCloud!, name);
+            var live = folder?.Session ?? ws.Session!;
+            await live.CheckNowAsync(default);
+            string original = File.ReadAllText(remote);
+            Task Detach(Workspace app) => primary ? app.DetachAsync() : app.DetachCompanionAsync(Assert.Single(app.Companions));
+            const string updated = "held-open unsent edit";
+            using (var file = new FileStream(local, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                file.SetLength(0);
+                file.Write(System.Text.Encoding.UTF8.GetBytes(updated));
+                file.Flush(true);
+                for (int i = 0; i < 60 && live.Engine.Activity.HeldOpen == 0; i++) await Task.Delay(150);
+                Assert.True(live.Engine.Activity.HeldOpen > 0);
+                Assert.True(DashboardStatus.IsSyncing(live.DisplayActivity));
+                Assert.Equal(original, File.ReadAllText(remote));
+                if (pause) await ws.PauseAsync();
+                Assert.Equal("Pending", (await Assert.ThrowsAsync<DriveException>(() => Detach(ws))).Code);
+                Assert.True(DrivePolicy.Registered(root));
+                if (pause)
+                {
+                    await using var reopened = new Workspace(location);
+                    Assert.Equal("Pending", (await Assert.ThrowsAsync<DriveException>(() => Detach(reopened))).Code);
+                }
+            }
+            if (pause) await ws.ResumeAsync(default);
+            live = folder?.Session ?? ws.Session!;
+            for (int i = 0; i < 10; i++)
+            {
+                await live.CheckNowAsync(default);
+                if (File.ReadAllText(remote) == updated && live.CanDetach) break;
+                await Task.Delay(250);
+            }
+            Assert.Equal(updated, File.ReadAllText(remote));
+            Assert.True(live.CanDetach, live.Engine.Activity + " pending=" + live.Engine.HasPendingLocalWork);
+            await ws.PauseAsync();
+            await Detach(ws);
+            Assert.False(DrivePolicy.Registered(root));
+            Assert.Equal(updated, File.ReadAllText(local));
+        }
+        finally
+        {
+            if (extra != null) DrivePolicy.Unregister(extra);
+            if (main != null) DrivePolicy.Unregister(main);
+        }
+    }
+
+    [Theory]
     [InlineData("keep.txt")]
     [InlineData("new.txt")]
     public async Task QueuedWriteBlocksPausedDetach(string name)

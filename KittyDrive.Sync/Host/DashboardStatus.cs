@@ -3,6 +3,9 @@ namespace KittyDrive.Sync.Host;
 /// <summary>Aggregate only the app-wide surfaces. Each Explorer root keeps its own status.</summary>
 public static class DashboardStatus
 {
+    public static bool IsSyncing(OpenCfDrive.Core.Control.SyncActivity work) =>
+        work.Busy || work.Unsent || work.Waiting > 0 || work.HeldOpen > 0;
+
     public static string Overall(string primary, IReadOnlyList<PlaygroundFolder> companions)
     {
         if (primary is "Welcome" or "Paused" or "Starting") return primary;
@@ -17,7 +20,7 @@ public static class DashboardStatus
                 var state = live.Policy.DisplayWaiting.Count > 0 ? "ReviewNeeded"
                     : live.CheckError != null || live.HasSyncErrors || work.Failing + work.Conflicts > 0 ? "NeedsHelp"
                     : !live.Engine.IsOnline ? "Offline"
-                    : work.Busy || work.Unsent ? "Syncing"
+                    : IsSyncing(work) ? "Syncing"
                     : work.Looking ? "Checking" : "Ready";
                 result = Combine(result, state);
             }

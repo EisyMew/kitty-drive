@@ -209,7 +209,7 @@
   <data name="Incomplete" xml:space="preserve"><value>目录清单或传输不完整，不会据此推断删除。</value></data>
   <data name="NativeDocument" xml:space="preserve"><value>存在 Google 原生文档或快捷方式。请将其排除，或选择其他目录。</value></data>
   <data name="ChooseFolder" xml:space="preserve"><value>请选择具体的文件夹，避免关联整个账号。</value></data>
-  <data name="Pending" xml:space="preserve"><value>请等传输完成并处理待确认的更改后再操作。</value></data>
+  <data name="Pending" xml:space="preserve"><value>请关闭占用文件的程序，如已暂停请先恢复同步。等待传输完成并处理冲突和待确认的更改后再试。</value></data>
   <data name="Interrupted" xml:space="preserve"><value>同步需要处理。请前往“连接”检查账号和授权。</value></data>
   <data name="Older" xml:space="preserve"><value>当前显示前 {0} 项，共 {1:N0} 项。</value></data>
   <data name="Dismiss" xml:space="preserve"><value>暂不处理</value></data>

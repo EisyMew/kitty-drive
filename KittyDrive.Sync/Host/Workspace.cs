@@ -6,7 +6,7 @@ using OpenCfDrive.Core.CloudFiles;
 namespace KittyDrive.Sync.Host;
 
 public sealed record DriveProfile(string Key, string Root, string Label, string[] Exclusions, string FolderId,
-    string AccountId, bool Demo, bool Paused = false, int DeleteThreshold = 1, bool PreviewQuota = false);
+    string AccountId, bool Demo, bool Paused = false, int DeleteThreshold = 1, bool PreviewQuota = false, bool CleanPause = false);
 public sealed record Preferences(string Language = "system", string Theme = "system", bool Motion = true,
     bool ToTray = true, DriveProfile? Drive = null, string Backdrop = "mica-alt", int NoticeVersion = 0, ProxySettings? Proxy = null);
 public sealed record Review(DriveProfile Profile, IntakePlan Plan, CloudCapacity? Capacity);
@@ -38,7 +38,7 @@ public sealed partial class Workspace : IAsyncDisposable
                     try { await Task.Run(() => ProtectQueue(live, default)).ConfigureAwait(false); }
                     catch (Exception ex) { copyError = ex; }
                 }
-                SetProfile(profile with { Paused = true });
+                SetProfile(profile with { Paused = true, CleanPause = false });
                 await StopAsync().ConfigureAwait(false);
             }
             await Google.SignOutAsync().ConfigureAwait(false);
@@ -207,7 +207,7 @@ public sealed partial class Workspace : IAsyncDisposable
             var profile = review.Profile;
             Validate(profile);
             if (DrivePolicy.Registered(profile.Root)) throw new DriveException("ForeignRoot");
-            SetProfile(profile with { Paused = true });
+            SetProfile(profile with { Paused = true, CleanPause = false });
             try { await StartAsync(profile, review.Plan, ct).ConfigureAwait(false); }
             catch
             {
@@ -225,7 +225,7 @@ public sealed partial class Workspace : IAsyncDisposable
         {
             Session = await DriveSession.StartAsync(new(profile.Root, "Kitty Drive · " + profile.Label,
                 State(profile.Key), profile.Exclusions, profile.DeleteThreshold) { Translate = Translate, RecoveryHome = Path.Combine(Home, "Recovery") }, backend, plan, ct: ct).ConfigureAwait(false);
-            SetProfile(profile with { Paused = false });
+            SetProfile(profile with { Paused = false, CleanPause = false });
         }
         catch
         {
@@ -266,13 +266,18 @@ public sealed partial class Workspace : IAsyncDisposable
         await changes.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (Profile is { } p) SetProfile(p with { Paused = true });
+            if (Profile is not { } p || (p.Paused && Session == null)) return;
+            var primary = Session is { CanDetach: true } live ? live : null;
+            SetProfile(p with { Paused = true, CleanPause = false });
             // Pending reviews are in memory. Only a known clean session can authorize
             // offline detach, even if the app is restarted while paused.
-            var clean = Companions.Where(f => f.Session is { } live && PlaygroundFolder.CanDetach(live)).ToArray();
+            var clean = Companions.Where(f => f.Session?.CanDetach == true)
+                .Select(f => (Folder: f, Live: f.Session!)).ToArray();
             await StopAsync().ConfigureAwait(false);
-            foreach (var folder in clean)
+            if (primary?.CanDetach == true) SetProfile(p with { Paused = true, CleanPause = true });
+            foreach (var (folder, stopped) in clean)
             {
+                if (!stopped.CanDetach) continue;
                 try { File.WriteAllText(folder.CleanPause, folder.Root); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 { /* Remain paused. Resume to verify the folder before detaching. */ }
@@ -288,9 +293,9 @@ public sealed partial class Workspace : IAsyncDisposable
         {
             if (Profile is not { } p) return;
             if (Companions.Count != 0) throw new DriveException("DetachCompanionFirst");
-            if (Session is { } live && (live.Engine.Activity.Busy || live.Engine.Activity.Unsent ||
-                live.Engine.Activity.Failing > 0 || live.Policy.Waiting.Length > 0)) throw new DriveException("Pending");
-            SetProfile(p with { Paused = true });
+            if (Session is { } live ? !live.CanDetach : !p.Paused || !p.CleanPause)
+                throw new DriveException("Pending");
+            SetProfile(p with { Paused = true, CleanPause = false });
             await StopAsync().ConfigureAwait(false);
             DrivePolicy.Unregister(p.Root);
             SetProfile(null);

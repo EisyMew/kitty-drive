@@ -14,12 +14,8 @@ public sealed class PlaygroundFolder
     public string Root { get; }
     internal string Home { get; }
     internal string Marker => Path.Combine(Home, "root.txt");
-    // A v1 marker may have been issued while a write was still queued.
-    internal string CleanPause => Path.Combine(Home, "paused-clean-v2.txt");
-
-    internal static bool CanDetach(DriveSession live) =>
-        live.Engine.Activity is { Busy: false, Unsent: false, Failing: 0, Conflicts: 0 } &&
-        !live.Engine.HasQueuedChanges && live.CheckError == null && live.Policy.Waiting.Length == 0;
+    // Older markers did not rule out queued writes and retries.
+    internal string CleanPause => Path.Combine(Home, "paused-clean-v3.txt");
     internal string Simulator => Path.Combine(Home, "Simulator");
     public string Cloud => Path.Combine(Simulator, "Cloud");
     public DriveSession? Session { get; internal set; }
@@ -190,7 +186,7 @@ public sealed partial class Workspace
             if (!Companions.Contains(folder)) return;
             var root = folder.Root;
             var live = folder.Session;
-            if (live != null ? !PlaygroundFolder.CanDetach(live) :
+            if (live != null ? !live.CanDetach :
                 Profile is not { Paused: true } || !File.Exists(folder.CleanPause) ||
                 File.ReadAllText(folder.CleanPause) != root)
                 throw new DriveException("Pending");
@@ -209,7 +205,7 @@ public sealed partial class Workspace
             if (live != null)
             {
                 CheckLocal(root);
-                if (!PlaygroundFolder.CanDetach(live)) throw new DriveException("Pending");
+                if (!live.CanDetach) throw new DriveException("Pending");
                 folder.Session = null;
                 await live.DisposeAsync().ConfigureAwait(false);
             }

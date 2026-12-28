@@ -145,7 +145,7 @@ public sealed partial class MainWindow
             : issue == "RenewGrant" ? "NeedsHelp"
             : !live.Engine.IsOnline || issue == "Offline" ? "Offline"
             : activity.Conflicts + activity.Failing > 0 || issue != null ? "NeedsHelp"
-            : activity.Busy || activity.Unsent ? "Syncing"
+            : DashboardStatus.IsSyncing(activity) ? "Syncing"
             : working ? "Checking" : "Ready";
         var status = DashboardStatus.Overall(primaryStatus, model.Companions);
 
@@ -236,7 +236,7 @@ public sealed partial class MainWindow
                     : reviewPending ? (StorageProviderState.Warning, "ReviewNeeded")
                     : error ? (StorageProviderState.Error, "NeedsHelp")
                     : !extra.Engine.IsOnline ? (StorageProviderState.Offline, "Offline")
-                    : work.Busy || work.Unsent || work.Looking ? (StorageProviderState.Syncing, "Syncing")
+                    : DashboardStatus.IsSyncing(work) || work.Looking ? (StorageProviderState.Syncing, "Syncing")
                     : (StorageProviderState.InSync, "Ready");
                 snapshots.Add(ExplorerSnapshot.LocalFolder(DrivePolicy.ShellId(root), state, T(label), main.ActionLabel));
                 var reason = extra?.CheckError is "ForeignRoot" or "ProviderMarker" or "RootCheckFailed"

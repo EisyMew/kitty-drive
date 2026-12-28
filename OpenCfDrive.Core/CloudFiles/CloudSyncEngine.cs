@@ -449,7 +449,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <see cref="Activity"/> counts as failing), newest first, at most
     /// <paramref name="most"/>: what went wrong, and when one is sent again.
     /// </summary>
-    internal bool HasQueuedChanges => !_changes.IsEmpty;
+    internal bool HasPendingLocalWork => !_changes.IsEmpty || _retries.HasPending ||
+        _stepRetries.HasPending || !_beingSent.IsEmpty || _replacements?.Busy == true;
 
     internal IEnumerable<string> QueuedFiles() => _changes.Pending()
         .Where(c => c.Kind == LocalChangeKind.Changed && File.Exists(c.LocalPath))

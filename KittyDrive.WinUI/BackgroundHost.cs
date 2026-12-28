@@ -129,7 +129,7 @@ internal static class BackgroundHost
                     : session.Policy.DisplayWaiting.Count > 0 ? (StorageProviderState.Warning, "ReviewNeeded")
                     : !session.Engine.IsOnline ? (StorageProviderState.Offline, "Offline")
                     : session.HasSyncErrors || session.CheckError != null || a!.Failing + a.Conflicts > 0 ? (StorageProviderState.Error, "NeedsHelp")
-                    : a.Busy || a.Unsent || a.Looking || busy ? (StorageProviderState.Syncing, "Syncing")
+                    : DashboardStatus.IsSyncing(a) || a.Looking || busy ? (StorageProviderState.Syncing, "Syncing")
                     : (StorageProviderState.InSync, "Ready");
                 if (root == model.Profile?.Root) primary = label;
                 var id = DrivePolicy.ShellId(root);

@@ -34,6 +34,11 @@ public sealed class DriveSession : IAsyncDisposable
     public DrivePolicy Policy { get; }
     public string[] RecentErrors => errors.ToArray();
     public DateTimeOffset? LastCheck => monitor.State.LastSuccess;
+    // A held upload can leave the change queue before the next retry.
+    internal bool CanDetach => !Engine.HasPendingLocalWork &&
+        Engine.Activity is { Busy: false, Waiting: 0, HeldOpen: 0, Unsent: false, Failing: 0, Conflicts: 0 } &&
+        CheckError == null && Policy.Waiting.Length == 0;
+
     public string? CheckError => protectionError ?? monitor.State.Error;
     public bool HasSyncErrors => monitor.HasSyncErrors;
     public Task CheckNowAsync(CancellationToken ct) => CheckProtectedAsync(true, ct);
