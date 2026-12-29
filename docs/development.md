@@ -1,5 +1,7 @@
 # Development
 
+> This page covers OpenCfDrive's original WinForms app, service and rclone backend. To build the WinUI 3 client, see [Kitty Drive](README.en.md#build-and-run).
+
 How to build, run and package OpenCfDrive from source. Tests have their own
 page, [Testing](testing.md), and so does the design:
 [Architecture](architecture.md).
@@ -185,7 +187,7 @@ answer is one line of JSON.
 | `scripts\assets` | `Build-Icon.ps1`, which rebuilds the icons from `logo.svg` |
 | `assets` | `logo.svg` (the source), `opencfdrive.ico` (the app's and service's icon, which Explorer also shows for the drive), and `logo-64.png` (the `.exe` installer's logo) |
 | `installer` | `Build-Installer.ps1`, the WiX projects for the MSI (`msi`) and the `.exe` bootstrapper (`bundle`), and the third-party notices installed with the app |
-| `.github` | The Test and Release workflows and their shared setup step |
+| `.github` | Issue and pull request templates, NuGet update configuration |
 
 ## Checking a running drive
 
@@ -282,37 +284,14 @@ update.
 
 ## CI and releases
 
-Two GitHub Actions workflows run on Windows runners:
+The [upstream Test and Release workflows](https://github.com/dkgs2000/OpenCfDrive/tree/7bfb12a960725190b4a903ed2abc67ff77218549/.github/workflows)
+target OpenCfDrive's rclone integration and installers. This repository does
+not run them or publish a release when a tag is pushed. Run the
+[Kitty Drive checks](../CONTRIBUTING.md) locally and use
+[`Publish.ps1`](../installer/kitty/Publish.ps1) for the portable build.
 
-- **Test** (`.github/workflows/test.yml`) runs on every push to `main`, every
-  pull request, and by hand. It runs the unit and contract tests, and the E2E
-  suite on every server its `e2e` job names, one job each, with the
-  servers as local processes. Each job keeps its logs and its code coverage
-  report as an artifact, and a last job shows the coverage of all of them
-  together on the run's page ([Testing](testing.md#code-coverage)). Every
-  push to `main` is tested to the end, even when another push follows it, so
-  each change there has a run of its own. On a pull request, a new push
-  cancels the run for the one before.
-- **Release** (`.github/workflows/release.yml`) runs when a version tag is
-  pushed, or by hand with a version. It runs every test first, then builds both
-  64-bit installers, set to update from this repository's releases, and
-  publishes a GitHub release with them attached.
-
-`.github/actions/setup` installs the .NET SDK and rclone's current release for
-both: the one the app downloads, so a new rclone release is tested on the next
-run.
-
-Dependabot (`.github/dependabot.yml`) checks the NuGet packages (the .NET tool
-in `.config/dotnet-tools.json` with them) and the actions every week, and proposes each kind's updates in one pull request, once
-a release is a week old. WiX is updated by hand.
-
-To make a release, push a version tag. Installed copies find the new release
-within 10 hours, or within a minute of waking if their PC slept meanwhile.
-
-```powershell
-git tag v1.2.3
-git push origin v1.2.3
-```
+[Dependabot](../.github/dependabot.yml) checks for NuGet updates weekly
+with a seven-day cooldown. WiX is updated by hand.
 
 ## Third-party software
 

@@ -13,6 +13,10 @@ rclone.exe
 *.db-shm
 *.db-wal
 *.db-journal
+*.db.snapshot
+*.db.snapshot.json
+*.db.lock
+*.dmp
 *.log
 
 # Editors
@@ -25,6 +29,10 @@ rclone.exe
 # Private OAuth and lab state
 *.dpapi
 *.url.txt
+*.pfx
+*.p12
+*.pem
+*.key
 .env
 .env.*
 client_secret*.json
@@ -33,10 +41,4 @@ token*.json
 rclone.conf
 __pycache__/
 *.pyc
-/experiments/kitty-drive/*
-!/experiments/kitty-drive/README.md
-!/experiments/kitty-drive/lab.ps1
-!/experiments/kitty-drive/merged.ps1
-!/experiments/kitty-drive/mergedshell.ps1
-!/experiments/kitty-drive/mergedfetch.py
-!/experiments/kitty-drive/readtest.py
+/experiments/kitty-drive/

@@ -1,5 +1,7 @@
 # Architecture
 
+> This is the OpenCfDrive architecture reference. For Kitty Drive's Google Drive backend, recovery and retry behavior, see the [Kitty Drive engineering notes](kitty-drive.md).
+
 How OpenCfDrive turns an rclone remote into a cloud drive, and the rules the
 code relies on. Many of them come from bugs, so read this before changing the
 sync engine.

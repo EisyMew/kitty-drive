@@ -1,58 +1,67 @@
-name: Bug report
-description: Something doesn't sync or doesn't work as it should.
+name: "报告 Bug / Bug report"
+description: "报告 Kitty Drive 的同步、文件管理或界面问题。English is welcome."
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting. Most sync problems depend on the server, so the server details matter most.
-
-        For a security problem, please don't use this form: report it privately from the **Security** tab.
+        每个新问题单独提交，复测已有问题请在原 Issue 留言。**安全漏洞请勿公开报告。**
+        请移除账号、真实路径、文件名、对象 ID 和链接。不要上传授权文件、令牌、完整日志、数据库或转储。
+        Use sample names. Never include credentials, personal data, Drive links, raw logs or private security reports.
   - type: input
-    id: opencfdrive-version
+    id: version
     attributes:
-      label: OpenCfDrive version
-      description: Shown at the top of the app's About page.
-      placeholder: "0.4.0"
-    validations:
-      required: true
-  - type: input
-    id: rclone-version
-    attributes:
-      label: rclone version
-      description: Shown on the app's About page, under Credits.
-      placeholder: "v1.75.2"
+      label: "Kitty Drive 版本或提交 / Version or commit"
+      placeholder: "0.2.55"
     validations:
       required: true
   - type: input
-    id: windows-version
+    id: windows
     attributes:
-      label: Windows version
-      placeholder: "Windows 11 25H2"
-  - type: textarea
-    id: server
+      label: "Windows 版本与运行方式 / Windows and build type"
+      placeholder: "Windows 11 x64 · ZIP / MSIX / source"
+    validations:
+      required: true
+  - type: dropdown
+    id: context
     attributes:
-      label: Server
-      description: |
-        - The server software and its version (for example Nextcloud, `rclone serve webdav`, MinIO, or a cloud service). For `rclone serve`, the full command line.
-        - The storage behind it, if any.
-        - Anything between OpenCfDrive and the server: a reverse proxy, a CDN, a load balancer.
-        - The rclone remote's type (webdav, s3...) and options such as `vendor` or `provider`.
-
-        Leave out passwords, keys and tokens.
+      label: "发生场景 / Environment"
+      options:
+        - "真实 Google Drive / Live Google Drive"
+        - "本机体验盘 / Local playground"
+        - "界面、构建或安装 / UI, build or setup"
+        - "代码检查，待复现 / Code review only"
+        - "其他 / Other"
     validations:
       required: true
   - type: textarea
-    id: what-happened
+    id: steps
     attributes:
-      label: What happened
-      description: What you did, what happened, and what you expected. Steps that make it happen again help most.
+      label: "最小复现步骤 / Steps to reproduce"
+      description: "请用样例名称说明从哪一端开始，执行过哪些操作。Use sample files and identify which side changed first."
+      placeholder: |
+        1. 在本机新建 sample.txt 并等上传完成。
+        2. 在 Google Drive 网页上将它改名为 notes.txt。
+        3. …
     validations:
       required: true
   - type: textarea
-    id: log
+    id: expected
     attributes:
-      label: Log
-      description: |
-        The lines of the sync service log around the problem (the app's Troubleshooting page opens it). Remove any names you don't want public.
-      render: text
+      label: "预期结果 / Expected behavior"
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: "实际结果 / Actual behavior"
+      description: "可附关键错误或脱敏截图。Only include redacted screenshots or short error excerpts."
+    validations:
+      required: true
+  - type: input
+    id: frequency
+    attributes:
+      label: "复现次数 / Attempts"
+      placeholder: "2/3，或 0/0 待复现 / not run"
+    validations:
+      required: true

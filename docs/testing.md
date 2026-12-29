@@ -1,5 +1,7 @@
 # Testing
 
+> This page describes the upstream OpenCfDrive suite and its CI. For Kitty Drive, see the [local checks](../CONTRIBUTING.md) and the [opt-in live Google Drive tests](kitty-drive.md#在真实-google-drive-上回归).
+
 OpenCfDrive has two kinds of tests: unit and contract tests, run by
 `dotnet test`, and an end-to-end suite of PowerShell scripts. Both need only
 the .NET SDK and rclone, on a developer machine or on CI. None of them needs an
@@ -411,9 +413,9 @@ Artifacts (the service log, rclone log and summary, and with `-Coverage` the
 coverage report) stay in that `%TEMP%` folder. The harness only stops rclone processes it started itself, matched by
 that folder, never another rclone running on the machine.
 
-On CI, the Test workflow runs the suite on every server its `e2e` job names
-(`.github/workflows/test.yml`) and keeps each
-job's logs as an artifact (see [Development](development.md#ci-and-releases)).
+The [upstream Test workflow](https://github.com/dkgs2000/OpenCfDrive/blob/7bfb12a960725190b4a903ed2abc67ff77218549/.github/workflows/test.yml) runs the suite on every server its `e2e` job names
+and keeps each job's logs as an artifact. That workflow is not enabled here
+(see [Development](development.md#ci-and-releases)).
 
 If the service or the unit tests' host crashes on CI, the job keeps a
 full dump of it (`scripts\tests\CI-CrashDumps.ps1`, through Windows Error

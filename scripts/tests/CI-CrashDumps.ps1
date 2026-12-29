@@ -1,5 +1,5 @@
-# Keeps a dump of a program when it crashes on a CI machine
-# (.github/workflows/test.yml), to find out why the service now and then dies
+# Keeps a dump of a program when it crashes in upstream OpenCfDrive CI,
+# to find out why the service now and then dies
 # without a word: no exception in its log, nothing on stderr. Windows Error
 # Reporting's LocalDumps writes a full dump of each program named here when it
 # ends by a crash: a native one, a fail-fast, or a .NET exception nothing

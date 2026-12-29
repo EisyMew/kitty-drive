@@ -1,7 +1,7 @@
 # Installs a setup .exe the way a user does, checks what it put on disk and
 # that the installed programs start, then removes it again, with two drives
-# running, and checks that nothing is left and neither is a drive any more. CI
-# (.github/workflows/test.yml) runs it for the x64 installer; the arm64 one is
+# running, and checks that nothing is left and neither is a drive any more.
+# OpenCfDrive's upstream CI runs it for the x64 installer; the arm64 one is
 # only built. Needs rclone on PATH.
 #
 #   .\scripts\tests\Test-Installer.ps1 -Setup .\artifacts\OpenCfDrive-0.0.1-x64-setup.exe -Architecture x64

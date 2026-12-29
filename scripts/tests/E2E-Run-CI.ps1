@@ -1,4 +1,4 @@
-# One end-to-end job of CI (.github/workflows/test.yml): a backend, or one of
+# One end-to-end job of upstream OpenCfDrive CI: a backend, or one of
 # the ways -Backend remote can run. Those run against a server this script
 # starts, which the suite treats as it does a user's own.
 #
