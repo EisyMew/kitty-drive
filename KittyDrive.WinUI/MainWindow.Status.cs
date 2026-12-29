@@ -138,7 +138,6 @@ public sealed partial class MainWindow
         var activity = live?.DisplayActivity ?? SyncActivity.None;
         bool pending = live?.Policy.DisplayWaiting.Count > 0;
         bool busy = operation != null;
-        bool working = live != null && (activity.Busy || activity.Looking || busy);
         var primaryStatus = drive == null ? "Welcome"
             : live == null ? busy ? "Starting" : model.IndexProblems.Any(p => p.Root == drive.Root) ? "NeedsHelp" : "Paused"
             : pending ? "ReviewNeeded"
@@ -146,7 +145,7 @@ public sealed partial class MainWindow
             : !live.Engine.IsOnline || issue == "Offline" ? "Offline"
             : activity.Conflicts + activity.Failing > 0 || issue != null ? "NeedsHelp"
             : DashboardStatus.IsSyncing(activity) ? "Syncing"
-            : working ? "Checking" : "Ready";
+            : activity.Looking || busy ? "Checking" : "Ready";
         var status = DashboardStatus.Overall(primaryStatus, model.Companions);
 
         TitleText.Text = T(headings[page]);
@@ -173,7 +172,7 @@ public sealed partial class MainWindow
             RoundIcon.Glyph = warning ? "\uE7BA" : status == "Paused" ? "\uE769" : "\uE73E";
         }
         RefreshMascot();
-        motion.Spin(SyncIcon, working && page == 0);
+        motion.Spin(SyncIcon, page == 0 && BusyPose(status));
 
         StatusKicker.Text = drive == null ? T("OnDemand") : drive.Demo ? T("Demo") : "Google Drive";
         StatusIcon.Glyph = drive?.Demo == true ? "\uE7F8" : "\uE753";

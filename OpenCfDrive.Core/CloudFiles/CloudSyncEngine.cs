@@ -212,7 +212,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// looked at then (the network was gone). The next try knows it by this.
     /// In memory only.
     /// </summary>
-    private readonly ConcurrentDictionary<string, LocalFileVersion> _inDoubt = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (LocalFileVersion Version, string? Hash)> _inDoubt = new(StringComparer.Ordinal);
 
     /// <summary>Server-side changes found by a listing, applied after the shell got its reply.</summary>
     private readonly ConcurrentDictionary<string, DirectoryDiff> _pendingDiffs =
@@ -1616,20 +1616,17 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             if (restored) saves = LocalChangePlanner.EditorSaves(pending, this, lookup.Find, Synced);
         }
         var plan = LocalChangePlanner.Plan(pending, this, DateTimeOffset.UtcNow, saves);
-        foreach (var dropped in plan.Dropped)
-        {
-            if (dropped.Reason is not null)
-            {
-                _log?.Invoke(dropped.Reason);
-            }
-
-            // Nothing to send (the client's own write, gone again, or with its
-            // folder): no state stays on the file for it.
-            ClearStates(dropped.Changes);
-        }
-        // Compact the pending queue only once, even for thousands of self-writes.
         if (plan.Dropped.Count != 0)
-            _changes.Complete(plan.Dropped.SelectMany(d => d.Changes));
+        {
+            foreach (var dropped in plan.Dropped)
+                if (dropped.Reason is not null) _log?.Invoke(dropped.Reason);
+
+            // Two cancelled moves can touch the same name. Retire their
+            // states as one batch, so only changes outside it keep a state.
+            var completed = plan.Dropped.SelectMany(d => d.Changes).ToArray();
+            ClearStates(completed);
+            _changes.Complete(completed);
+        }
 
         // Where something was really changed here (not the client's own
         // writes, which the plan dropped), the folder is in use. Asked of the
@@ -2268,11 +2265,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         var hasOtherChange = _changes.OtherChangeCheck(from);
         foreach (var localPath in ChangedPaths(from).Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            if (!hasOtherChange(localPath) && !_notCopiedAside.ContainsKey(localPath))
-            {
-                if (echo) _itemStates.ClearEcho(localPath);
-                else _itemStates.Clear(localPath);
-            }
+            if (hasOtherChange(localPath)) continue;
+            // A merged move can finish at a different name from the one
+            // that failed. Retire its earlier retry along with its icon.
+            _stepRetries.Forget(localPath);
+            if (_notCopiedAside.ContainsKey(localPath)) continue;
+            if (echo) _itemStates.ClearEcho(localPath);
+            else _itemStates.Clear(localPath);
         }
     }
 
@@ -2349,6 +2348,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     bool ILocalSide.IsBeingRead(string localPath) => _connection?.IsBeingRead(localPath) == true;
 
     bool ILocalSide.IsOwnWrite(string localPath) => IsProviderWrite(localPath) && !HasUnsyncedLocalChanges(localPath);
+
+    bool ILocalSide.HasStagedRename(string path, IReadOnlyList<LocalChange> from) => StagedRename(path, from) != null;
 
     /// <summary>
     /// A delete Cloud Files reported. One the server made, carried out here,
@@ -4792,27 +4793,25 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     private (string Relative, FileRecord? Record, bool IsDirectory) OnServer(
         string localPath, bool isDirectory, IReadOnlyList<LocalChange> from)
     {
-        var record = _store.GetByLocalPath(localPath);
+        var record = _store.GetByLocalPath(localPath) ?? StagedRename(localPath, from);
         var relative = record?.RemotePath.TrimEnd('/') ?? ServerPathFor(localPath);
-        if (record is null)
-        {
-            // Halfway through a case-only move the row already uses the new
-            // local spelling. SQLite NOCASE cannot find É by é. Recover only
-            // the exact journal destination paired with our staging path, even
-            // if this retry includes a later move or delete of the same item.
-            foreach (var change in from)
-            {
-                if (change.NewLocalPath is { } name && LocalChanges.Same(localPath, name) &&
-                    _store.GetByLocalPath(name) is { } staged && staged.LocalPath == name &&
-                    staged.RemotePath.TrimEnd('/') == relative + InBetweenName)
-                {
-                    record = staged;
-                    relative = staged.RemotePath.TrimEnd('/');
-                    break;
-                }
-            }
-        }
         return (relative, record, isDirectory || record?.IsDirectory == true || _store.HasTree(relative));
+    }
+
+    private FileRecord? StagedRename(string localPath, IReadOnlyList<LocalChange> from)
+    {
+        // Halfway through a case-only move the row already uses the new
+        // local spelling. SQLite NOCASE cannot find É by é. Recover only
+        // the exact journal destination paired with our staging path, even
+        // if this retry includes a later move or delete of the same item.
+        foreach (var change in from)
+        {
+            if (change.NewLocalPath is { } name && name != localPath && LocalChanges.Same(localPath, name) &&
+                _store.GetByLocalPath(name) is { } staged && staged.LocalPath == name &&
+                staged.RemotePath.TrimEnd('/') == ServerPathFor(localPath) + InBetweenName)
+                return staged;
+        }
+        return null;
     }
 
     /// <summary>
@@ -5864,28 +5863,34 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // renamed, deleted or saved over while it is sent, so what the server
         // has is compared with this one, not with whatever is at the path by
         // then.
-        var opened = _inDoubt.TryGetValue(relative, out var sent);
-        if (!opened)
-        {
-            sent = version;
-        }
+        var opened = _inDoubt.TryGetValue(relative, out var attempt);
+        var sent = opened ? attempt.Version : version;
+        var sentHash = attempt.Hash;
 
         CloudItem? committedBeforeEdit = null;
+        bool answered = false;
         async Task SendAsync(CancellationToken ct)
         {
             try
             {
                 await Rc.UploadFileAsync(fs, remoteDirectory, localPath, ct, UploadGroup(transfer), v =>
                 {
-                    (sent, opened) = (v, true);
-                    _inDoubt[relative] = v;
+                    (sent, opened, sentHash) = (v, true, null);
+                    _inDoubt[relative] = (v, null);
                 }).ConfigureAwait(false);
+                answered = true;
             }
             catch (IOException ex) when (opened && _policy?.ConfirmedBeforeEdit(ex) is
                 { IsDirectory: false, Hash: not null, ObjectId: not null } receipt &&
                 receipt.Path == remoteFile && receipt.Size == sent.Length && File.Exists(localPath))
             {
                 committedBeforeEdit = receipt;
+            }
+            catch (Exception ex) when (_backend is IUploadReceipt source && source.SentSnapshotHash(ex) is { } hash)
+            {
+                sentHash = hash;
+                _inDoubt[relative] = (sent, hash);
+                throw;
             }
         }
 
@@ -5896,7 +5901,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                     relative,
                     Before: Expect.Row(record is { IsDirectory: false } ? record : null).Or(Expect.Nothing)
                         .Or(Expect.Where("the part of it that got there", async (found, ct) => opened && await IsCutOffAsync(localPath, sent, relative, found, ct).ConfigureAwait(false))),
-                    After: Expect.Where("this PC's version", (found, _) => HoldsVersionAsync(localPath, sent, opened, record, found))),
+                    After: Expect.Where("this PC's version", (found, _) => HoldsVersionAsync(localPath, sent, sentHash, opened, record, found))),
             ],
             SendAsync)
         {
@@ -5913,6 +5918,21 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         try
         {
             result = await Guarded.MakeAsync(upload, cancellationToken).ConfigureAwait(false);
+            // An inferred success may be AlreadyMade on restart or Made
+            // after a lost reply. Bind only the object whose bytes matched
+            // the guard, not a later occupant of the same path.
+            if (!answered && committedBeforeEdit == null && result.Outcome != ServerChangeOutcome.Conflict &&
+                _backend is IUploadReceipt receipt && result.Seen.GetValueOrDefault(relative) is { } confirmed)
+            {
+                // A snapshot proves the remote commit, not the current local
+                // bytes. An editor can even restore the size and timestamp.
+                if (sentHash != null && File.Exists(localPath) &&
+                    (LocalFileVersion.At(localPath) != sent ||
+                     await HasServerContentAsync(localPath, sentHash, cancellationToken).ConfigureAwait(false) != true))
+                    committedBeforeEdit = confirmed;
+                receipt.ConfirmExistingUpload(relative, confirmed, sentHash == null ? null : sent);
+                arrived = confirmed;
+            }
             _inDoubt.TryRemove(relative, out _);
             if (committedBeforeEdit != null)
             {
@@ -5931,7 +5951,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 batch?.Complete(sent.Length);
                 return true;
             }
-            if (result.Outcome == ServerChangeOutcome.Made)
+            if (arrived == null && result.Outcome == ServerChangeOutcome.Made)
             {
                 (var looked, arrived) = await GetServerMetadataAsync(relative, cancellationToken).ConfigureAwait(false);
                 if (looked && await FindWhatArrivedWrongAsync(localPath, sent, arrived).ConfigureAwait(false) is ({ } wrong, var sentAt))
@@ -6090,12 +6110,18 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// second. Nor while the server's version is still the one last seen: an
     /// edit that keeps the file's size and time looks like it.
     /// </summary>
-    private async ValueTask<bool> HoldsVersionAsync(string localPath, LocalFileVersion version, bool opened, FileRecord? record, CloudItem? found)
+    private async ValueTask<bool> HoldsVersionAsync(string localPath, LocalFileVersion version, string? sentHash,
+        bool opened, FileRecord? record, CloudItem? found)
     {
         if (found is not { IsDirectory: false })
         {
             return false;
         }
+
+        // A response can be lost after the next save has replaced the file.
+        // The frozen payload still identifies the earlier commit exactly.
+        if (FileVersions.SameHash(sentHash, found.Hash) is { } match)
+            return match && version.Length == found.Size;
 
         if (WhereIsSent(localPath, version) is { } at &&
             await HasServerContentAsync(at, found.Hash).ConfigureAwait(false) is { } same &&
@@ -6104,7 +6130,15 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             return same;
         }
 
-        return SameAsServer(version, found) && (record is null || (opened && ServerMovedOn(record, found)));
+        var sameStamp = SameAsServer(version, found) && (record is null || (opened && ServerMovedOn(record, found)));
+        if (sameStamp && _backend is IUploadReceipt)
+        {
+            // A transient read failure may clear. A different local version
+            // cannot prove the old commit: use the normal keep-both path.
+            if (LocalFileVersion.At(localPath) is { } current && current != version) return false;
+            throw new IOException("Could not verify the content of the existing upload.");
+        }
+        return sameStamp;
     }
 
     /// <summary>

@@ -13,6 +13,15 @@ internal interface IMoveReceipt
     void ConfirmExistingMove(string from, string to, Models.CloudItem destination);
 }
 
+// A content-verified upload can be accepted without calling the backend's
+// upload method. Confirm its identity before recording the file as in sync.
+internal interface IUploadReceipt
+{
+    // The immutable payload of an attempted commit, not proof of success.
+    string? SentSnapshotHash(Exception failure);
+    void ConfirmExistingUpload(string path, Models.CloudItem file, Models.LocalFileVersion? sentSnapshot);
+}
+
 // Hints only affect latency. Lost events never suppress normal reconciliation.
 public interface IRemoteHints
 {

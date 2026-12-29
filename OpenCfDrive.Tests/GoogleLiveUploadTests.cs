@@ -17,16 +17,54 @@ public sealed class GoogleLiveUploadTests
     {
         internal readonly TaskCompletionSource Committed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int Uploads;
+        internal string? Parent;
+        internal int Listings;
+        internal int Lookups;
+        internal bool LoseMultipart;
+        internal string? SaveOnLoss;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             if (DriveTransport.IsUpload(request.RequestUri) && request.Method != HttpMethod.Put)
                 Interlocked.Increment(ref Uploads);
+            if (Parent != null && request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath == "/drive/v3/files" &&
+                System.Web.HttpUtility.ParseQueryString(request.RequestUri.Query)["q"] is { } query &&
+                query.StartsWith($"'{Parent}' in parents ", StringComparison.Ordinal))
+            {
+                if (query.Contains(" and name = '", StringComparison.Ordinal)) Interlocked.Increment(ref Lookups);
+                else Interlocked.Increment(ref Listings);
+            }
             var response = await base.SendAsync(request, ct);
+            if (LoseMultipart && response.IsSuccessStatusCode && DriveTransport.IsUpload(request.RequestUri) &&
+                request.Method == HttpMethod.Post && request.Content is MultipartContent)
+            {
+                LoseMultipart = false;
+                response.Dispose();
+                if (SaveOnLoss is { } path)
+                {
+                    await File.WriteAllTextAsync(path, "second save", ct);
+                    // No online check this time. The next call must resolve
+                    // the first save using the evidence kept across attempts.
+                    throw new HttpRequestException("Lost the first upload receipt.");
+                }
+                throw new EndOfStreamException("Lost the multipart receipt after commit.");
+            }
             if (request.Method == HttpMethod.Put && response.IsSuccessStatusCode &&
                 request.Content?.Headers.ContentRange is { From: GoogleDrive.ChunkSize, To: GoogleDrive.ChunkSize } &&
                 Committed.TrySetResult())
             {
+                if (SaveOnLoss is { } path)
+                {
+                    response.Dispose();
+                    var stamp = File.GetLastWriteTimeUtc(path);
+                    using (var save = File.OpenWrite(path))
+                    {
+                        save.Position = GoogleDrive.ChunkSize;
+                        save.WriteByte(1);
+                    }
+                    File.SetLastWriteTimeUtc(path, stamp);
+                    throw new TimeoutException("Lost the final chunk receipt.");
+                }
                 using (response) await Task.Delay(Timeout.Infinite, ct);
             }
             return response;
@@ -34,13 +72,31 @@ public sealed class GoogleLiveUploadTests
     }
 
     [SkippableFact]
-    public async Task EditAfterReopeningCommittedUploadWithLostReceipt()
+    public Task EditAfterReopeningCommittedUploadWithLostReceipt() => ReopenAsync(beforeListing: false);
+
+    [SkippableFact]
+    public Task EditBeforeFirstListingAfterReopeningCommittedUpload() => ReopenAsync(beforeListing: true);
+
+    // Reconnect the real Cloud Files root, but run the local steps directly.
+    // A full scheduler pass could repair a missing ID by listing the parent.
+    private static CloudSyncEngine Reconnect(GoogleDrive drive, SqliteMetadataStore db, SessionOptions options)
+    {
+        drive.Bind(db);
+        drive.Recovery = new RecoveryStore(Path.Combine(options.DataDirectory, "Recovery"));
+        var policy = new DrivePolicy([], options.DeleteThreshold)
+            { ExpectedRegistration = true, Server = drive, Recovery = drive.Recovery };
+        return new CloudSyncEngine(options.Folder, drive.RemoteKey, null, options.StateFile,
+            driveName: options.Label, backend: drive, policy: policy);
+    }
+
+    private static async Task ReopenAsync(bool beforeListing)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(4));
         var ct = timeout.Token;
         var wire = new HoldReceipt();
         using var http = new HttpClient(wire);
         var (login, folder, home, options) = await GoogleLiveFolder.CreateAsync("Upload", ct, http);
+        wire.Parent = folder;
         const string name = "receipt.bin";
         var root = options.Folder;
         var file = Path.Combine(root, name);
@@ -70,12 +126,33 @@ public sealed class GoogleLiveUploadTests
             SqliteMetadataStore.ReleasePool(options.StateFile);
 
             using var resumed = new GoogleDrive(login, folder, policy, true);
-            await using var session = await DriveSession.StartAsync(options, resumed, ct: ct);
-            await SettleAsync(session, ct);
-            Assert.True(db.GetByRemotePath(name) is { InSync: true } row && row.Hash == remote.Hash);
-            Assert.Equal(1, wire.Uploads);
-            await File.WriteAllTextAsync(file, "x", ct);
-            await SettleAsync(session, ct);
+            var listings = wire.Listings;
+            await using var engine = beforeListing ? Reconnect(resumed, db, options) : null;
+            if (engine != null)
+            {
+                var connected = await engine.InitializeAsync(ct);
+                Assert.True(connected.Connected && connected.Registered);
+                Assert.Null(db.ObjectAt(name));
+                Assert.False(await engine.UploadAsync(file, ct));
+                Assert.True(db.GetByRemotePath(name) is { InSync: true } row && row.Hash == remote.Hash);
+                Assert.Equal(1, wire.Uploads);
+                var bound = db.ObjectAt(name) == remote.ObjectId;
+                await File.WriteAllTextAsync(file, "x", ct);
+                var failure = await Record.ExceptionAsync(async () => Assert.True(await engine.UploadAsync(file, ct)));
+                Assert.Equal(listings, wire.Listings);
+                Assert.True(bound, "AlreadyMade missed the object ID. Next edit: " +
+                    ((failure as DriveException)?.Code ?? failure?.GetType().Name ?? "sent"));
+                Assert.Null(failure);
+            }
+            else
+            {
+                await using var session = await DriveSession.StartAsync(options, resumed, ct: ct);
+                await SettleAsync(session, ct);
+                Assert.True(db.GetByRemotePath(name) is { InSync: true } row && row.Hash == remote.Hash);
+                Assert.Equal(1, wire.Uploads);
+                await File.WriteAllTextAsync(file, "x", ct);
+                await SettleAsync(session, ct);
+            }
             Assert.Empty(db.ConfigKeysWithPrefix("KittyUpload:"));
             Assert.Equal(2, wire.Uploads);
             var updated = Assert.Single(await reader.ListDirectoryAsync("", "", new(), ct));
@@ -85,6 +162,140 @@ public sealed class GoogleLiveUploadTests
             var value = new byte[1];
             await content.ReadExactlyAsync(value, ct);
             Assert.Equal((byte)'x', value[0]);
+
+            if (engine != null)
+            {
+                // An online recheck after a lost receipt reports Made, not
+                // AlreadyMade. Neither path gets a receipt from UploadAsync.
+                const string other = "online.bin";
+                var local = Path.Combine(root, other);
+                await File.WriteAllTextAsync(local, "a", ct);
+                listings = wire.Listings;
+                wire.LoseMultipart = true;
+                Assert.True(await engine.UploadAsync(local, ct));
+                Assert.False(wire.LoseMultipart);
+                Assert.Equal(3, wire.Uploads);
+                using var peer = new GoogleDrive(login, folder, policy, true);
+                var original = await peer.StatAsync("", other, new(), ct);
+                Assert.True(original is { ObjectId: not null, Hash: not null } &&
+                    db.ObjectAt(other) == original.ObjectId && db.GetByRemotePath(other) is { InSync: true } saved &&
+                    saved.Hash == original.Hash);
+
+                // A different object now holds the exact bytes of our next
+                // local edit. Matching content must not transfer ownership.
+                await peer.MoveFileAsync("", other, "moved.bin", ct);
+                var replacement = Path.Combine(home, other);
+                await File.WriteAllTextAsync(replacement, "b", ct);
+                await peer.UploadFileAsync("", "", replacement, ct);
+                var changed = await peer.StatAsync("", other, new(), ct);
+                Assert.True(changed is { ObjectId: not null, Hash: not null } &&
+                    changed.ObjectId != original.ObjectId && changed.Hash != original.Hash);
+                await File.WriteAllTextAsync(local, "b", ct);
+                var denied = await Assert.ThrowsAsync<DriveException>(() => engine.UploadAsync(local, ct));
+                Assert.Equal("MovedElsewhere", denied.Code);
+                Assert.Equal(4, wire.Uploads);
+                Assert.Equal(listings, wire.Listings);
+                Assert.Equal(original.ObjectId, db.ObjectAt(other));
+                Assert.Equal(original.Hash, db.GetByRemotePath(other)?.Hash);
+            }
+        }
+        finally
+        {
+            SqliteMetadataStore.ReleasePool(options.StateFile);
+            OtherProviders.Check(root, true);
+            DrivePolicy.Unregister(root);
+        }
+        Assert.False(DrivePolicy.Registered(root) || SyncRootRegistrar.IsSyncRoot(root));
+    }
+
+    [SkippableFact]
+    public Task SaveDuringLostReceiptDoesNotStrandEarlierUpload() => SaveDuringLossAsync(restoreStamp: false);
+
+    [SkippableFact]
+    public Task SaveWithRestoredStampDuringLostReceiptStaysPending() => SaveDuringLossAsync(restoreStamp: true);
+
+    private static async Task SaveDuringLossAsync(bool restoreStamp)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(4));
+        var ct = timeout.Token;
+        var wire = new HoldReceipt();
+        using var http = new HttpClient(wire);
+        var (login, folder, _, options) = await GoogleLiveFolder.CreateAsync("UploadSave", ct, http);
+        wire.Parent = folder;
+        var root = options.Folder;
+        var policy = new DrivePolicy([], options.DeleteThreshold);
+        using var drive = new GoogleDrive(login, folder, policy, true);
+        using var plan = await Intake.InspectAsync(root, drive, policy, ct: ct);
+        Assert.True(plan.CanAttach && plan.Items.Count == 0);
+        var first = await DriveSession.StartAsync(options, drive, plan, ct: ct);
+        try
+        {
+            await using (first) await SettleAsync(first, ct);
+            using var resumed = new GoogleDrive(login, folder, policy, true);
+            var db = new SqliteMetadataStore(options.StateFile);
+            await using var engine = Reconnect(resumed, db, options);
+            var connected = await engine.InitializeAsync(ct);
+            Assert.True(connected.Registered && connected.Connected);
+            const string name = "saved.bin";
+            var file = Path.Combine(root, name);
+            // Satisfy Windows' initial FETCH_PLACEHOLDERS while the root is
+            // empty, before measuring the no-parent-listing interval.
+            Assert.DoesNotContain(file, Directory.EnumerateFileSystemEntries(root));
+            if (restoreStamp) await File.WriteAllBytesAsync(file, new byte[GoogleDrive.ChunkSize + 1], ct);
+            else await File.WriteAllTextAsync(file, "first save", ct);
+            var firstSave = LocalFileVersion.At(file)!.Value;
+            var listings = wire.Listings;
+            wire.SaveOnLoss = file;
+            if (restoreStamp)
+            {
+                await Assert.ThrowsAsync<TimeoutException>(() => engine.UploadAsync(file, ct));
+                Assert.Equal(firstSave, LocalFileVersion.At(file));
+                Assert.Single(db.ConfigKeysWithPrefix("KittyUpload:"));
+            }
+            else
+            {
+                wire.LoseMultipart = true;
+                await Assert.ThrowsAsync<HttpRequestException>(() => engine.UploadAsync(file, ct));
+                Assert.False(wire.LoseMultipart);
+                Assert.Equal("second save", await File.ReadAllTextAsync(file, ct));
+            }
+            Assert.Equal(listings, wire.Listings);
+            using var peer = new GoogleDrive(login, folder, policy, true);
+            var lookups = wire.Lookups;
+            var original = await peer.StatAsync("", name, new(), ct);
+            Assert.True(wire.Lookups > lookups);
+            Assert.Equal(listings, wire.Listings);
+            Assert.True(original is { ObjectId: not null, Hash: not null } && original.Size == firstSave.Length);
+            Assert.Null(db.ObjectAt(name));
+
+            // The old bytes no longer exist at the local path. Confirm only
+            // their commit, then send the still-pending second save.
+            await engine.UploadAsync(file, ct);
+            Assert.Equal(1, wire.Uploads);
+            Assert.Equal(listings, wire.Listings);
+            Assert.Equal(original.ObjectId, db.ObjectAt(name));
+            Assert.True(db.GetByRemotePath(name) is { InSync: false } pending && pending.Hash == original.Hash);
+            Assert.Empty(db.ConfigKeysWithPrefix("KittyUpload:"));
+            Assert.True(await engine.UploadAsync(file, ct));
+            Assert.Equal(2, wire.Uploads);
+            Assert.Equal(listings, wire.Listings);
+            var updated = Assert.Single(await peer.ListDirectoryAsync("", "", new(), ct));
+            Assert.True(wire.Listings > listings);
+            Assert.True(updated.ObjectId == original.ObjectId && updated.Hash != original.Hash &&
+                db.GetByRemotePath(name) is { InSync: true } row && row.Hash == updated.Hash);
+            if (restoreStamp)
+            {
+                Assert.Equal(firstSave.Length, updated.Size);
+                await using var reader = await peer.OpenRangeAsync(name, GoogleDrive.ChunkSize, 1, ct);
+                var last = new byte[1];
+                await reader.ReadExactlyAsync(last, ct);
+                Assert.Equal((byte)1, last[0]);
+            }
+            else
+            {
+                using var reader = new StreamReader(await peer.OpenRangeAsync(name, 0, -1, ct));
+                Assert.Equal("second save", await reader.ReadToEndAsync(ct));
+            }
         }
         finally
         {

@@ -734,6 +734,9 @@ public interface ILocalSide
 
     /// <summary>The file was last written by the provider and not edited since.</summary>
     bool IsOwnWrite(string localPath);
+
+    /// <summary>The server has already received the first half of this rename.</summary>
+    internal bool HasStagedRename(string path, IReadOnlyList<LocalChange> from) => false;
 }
 
 /// <param name="FileId">The NTFS file id, 0 when unknown.</param>
@@ -1207,7 +1210,7 @@ public static class LocalChangePlanner
             switch (change.Kind)
             {
                 case LocalChangeKind.Renamed:
-                    if (AddRename(steps, change) is { } renamedBack)
+                    if (AddRename(steps, change, side) is { } renamedBack)
                     {
                         dropped.Add(new DroppedChange(renamedBack, null));
                     }
@@ -1348,7 +1351,7 @@ public static class LocalChangePlanner
     }
 
     /// <summary>Adds a rename. Returns the changes that come to nothing with it: the item is back under its name.</summary>
-    private static List<LocalChange>? AddRename(List<Step> steps, LocalChange change)
+    private static List<LocalChange>? AddRename(List<Step> steps, LocalChange change, ILocalSide side)
     {
         var (path, newPath) = (change.LocalPath, change.NewLocalPath!);
         if (steps.FindLastIndex(s => s.Path == path && s.NewPath == newPath) is >= 0 and var repeated && NothingSince(steps, repeated, path, newPath))
@@ -1364,7 +1367,9 @@ public static class LocalChangePlanner
             var step = steps[before];
             step.NewPath = newPath;
             step.From.Add(change);
-            if (step.Path != newPath)
+            // A round trip cancels out only when the server still has the
+            // original name. If it has the intermediate one, move it back.
+            if (step.Path != newPath || side.HasStagedRename(step.Path, step.From))
             {
                 return null;
             }
