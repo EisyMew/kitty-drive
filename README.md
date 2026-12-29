@@ -4,7 +4,7 @@
 
 连上 Google Drive，按 <kbd>Win</kbd> + <kbd>E</kbd>。资源管理器左边多了一只猫，点开就是你选的文件夹。
 
-Windows 11 x64 · 0.2.55 预览版 · **[开始使用](docs/getting-started.md)** · [反馈问题](https://github.com/EisyMew/kitty-drive/issues/new?template=bug_report.yml) · [English](docs/README.en.md)
+Windows 11 x64 · 0.2.57 预览版 · **[开始使用](docs/getting-started.md)** · [反馈问题](https://github.com/EisyMew/kitty-drive/issues/new?template=bug_report.yml) · [English](docs/README.en.md)
 
 ![Windows 11 资源管理器中的本机体验盘：左侧是 Kitty Drive，地址栏显示同步已完成，文件旁有云朵和绿勾](docs/images/explorer.png)
 

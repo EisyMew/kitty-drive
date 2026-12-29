@@ -101,6 +101,41 @@ public sealed partial class DrivePolicy : ISyncPolicy
         return false;
     }
 
+    // Discovery stops at the explicit boundary. Windows does not apply the
+    // folder marker retroactively to existing files inside it.
+    public bool IsExclusionRoot(string relative)
+    {
+        if (!exclusions.Contains(relative, Names)) return false;
+        int end = relative.LastIndexOf('/');
+        return (end < 0 || !LocalProtected(relative[..end])) &&
+               !IsTemporary(relative[(end + 1)..]) && !relative.EndsWith(".cryptomator", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal void MarkVisibleLocalItems(string folder, string relative, CancellationToken stop, Action<string>? log)
+    {
+        if (mounted == null || !exclusions.Any(p => Names.Equals(relative, p) ||
+            relative.StartsWith(p + "/", StringComparison.OrdinalIgnoreCase))) return;
+
+        var path = mounted;
+        foreach (string part in relative.Split('/'))
+        {
+            if (!SafeComponent(part) || IsTemporary(part) || part.EndsWith(".cryptomator", StringComparison.OrdinalIgnoreCase)) return;
+            path = Path.Combine(path, part);
+            if (CloudPlaceholderService.IsLink(path) || Vault(path)) return;
+        }
+        if (!Names.Equals(path, folder)) return;
+
+        // Only the level the user opened, never a recursive pin operation.
+        foreach (var entry in Discovery.Read(folder, stop))
+        {
+            var name = Path.GetFileName(entry.Path);
+            if (IsTemporary(name) || name.EndsWith(".cryptomator", StringComparison.OrdinalIgnoreCase) ||
+                (entry.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Offline)) != 0) continue;
+            var hr = CloudPlaceholderService.MarkExcluded(entry.Path);
+            if (hr < 0) log?.Invoke($"Explorer exclusion marker failed (0x{hr:X8}).");
+        }
+    }
+
     public bool CanQueuePlainFiles => true;
     public bool LocalProtected(string relative)
     {

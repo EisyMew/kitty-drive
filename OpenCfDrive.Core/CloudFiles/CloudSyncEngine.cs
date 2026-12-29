@@ -4665,9 +4665,20 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _changes.Changed(localPath);
     }
 
+    private void MarkLocalOnly(string path, string relative)
+    {
+        if (_policy?.IsExclusionRoot(relative) != true ||
+            CloudPlaceholderService.AttributesOf(path) is not { } attributes ||
+            (attributes & FileAttributes.ReparsePoint) != 0) return;
+        var hr = CloudPlaceholderService.MarkExcluded(path);
+        if (hr < 0) _log?.Invoke($"Explorer exclusion marker failed (0x{hr:X8}).");
+    }
+
     private void RecordWatcherEvent(FileSystemEventArgs e)
     {
         var path = e.FullPath;
+        if (_policy != null && e.ChangeType is WatcherChangeTypes.Created or WatcherChangeTypes.Renamed)
+            MarkLocalOnly(path, RelativeOf(path));
         if (e is RenamedEventArgs move)
         {
             RecordWatcherRename(move.OldFullPath, path);
@@ -5603,7 +5614,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 foreach (var entry in Discovery.Read(parent, _stopping.Token))
                 {
                     string path = entry.Path;
-                    if (_stateFiles.Contains(path) || _keptVersions.Holds(path) || _policy.Excluded(RelativeOf(path))) continue;
+                    if (_stateFiles.Contains(path) || _keptVersions.Holds(path)) continue;
+                    var relative = RelativeOf(path);
+                    if (_policy.Excluded(relative))
+                    {
+                        MarkLocalOnly(path, relative);
+                        continue;
+                    }
                     if (entry.Directory)
                     {
                         if (IsStateFile(path)) continue;

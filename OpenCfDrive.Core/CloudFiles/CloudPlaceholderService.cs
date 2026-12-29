@@ -460,7 +460,7 @@ public sealed class CloudPlaceholderService
     /// it first (pinned by UpdatePlaceholderContractTest). Neither access is
     /// one that Windows checks against other programs' sharing.
     /// </summary>
-    private static int WithMetadataHandle(string localPath, Func<IntPtr, int> action)
+    private static int WithMetadataHandle(string localPath, Func<IntPtr, int> action, bool openReparsePoint = false)
     {
         var handle = CreateFileW(
             localPath,
@@ -468,7 +468,7 @@ public sealed class CloudPlaceholderService
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             IntPtr.Zero,
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_BACKUP_SEMANTICS | (openReparsePoint ? FILE_FLAG_OPEN_REPARSE_POINT : 0),
             IntPtr.Zero);
 
         if (handle == INVALID_HANDLE_VALUE)
@@ -648,6 +648,19 @@ public sealed class CloudPlaceholderService
             ShouldRecursePredicate = (ref FileSystemEntry entry) =>
                 !entry.Attributes.HasFlag(FileAttributes.ReparsePoint) || !IsLink(entry.ToFullPath()),
         };
+
+    // CF_PIN_STATE_EXCLUDED sets both pin bits on an ordinary local item.
+    // Do not convert it to a placeholder or claim it has a remote copy.
+    internal static int MarkExcluded(string path) => WithMetadataHandle(path, handle =>
+    {
+        if (ReadState(handle) is not { IsPlaceholder: false } state ||
+            (state.RawAttributes & (uint)(FileAttributes.ReparsePoint | FileAttributes.Offline)) != 0)
+            return 0;
+        const uint excluded = (uint)(CloudSyncEngine.PinnedAttribute | CloudSyncEngine.UnpinnedAttribute);
+        if ((state.RawAttributes & excluded) == excluded) return 0;
+        return CfApi.CfSetPinState(handle, CF_PIN_STATE.CF_PIN_STATE_EXCLUDED,
+            CF_SET_PIN_FLAGS.CF_SET_PIN_FLAG_NONE, IntPtr.Zero);
+    }, openReparsePoint: true);
 
     /// <summary>Reads the placeholder state and real Windows file id for a created item.</summary>
     public PlaceholderState QueryState(string localPath) => QueryState(localPath, includeId: true);

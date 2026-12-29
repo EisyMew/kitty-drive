@@ -43,6 +43,7 @@ public interface ISyncPolicy
     // the file changed again. Never infer this from time or size alone.
     Models.CloudItem? ConfirmedBeforeEdit(IOException error) => null;
     bool Excluded(string relative);
+    bool IsExclusionRoot(string relative) => false;
     bool LocalProtected(string relative);
     bool ProtectedTree(string relative);
     bool CanApplyDeletes(bool onServer, IReadOnlyList<string> paths, string scope = "");

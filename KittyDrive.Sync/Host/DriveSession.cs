@@ -93,7 +93,7 @@ public sealed class DriveSession : IAsyncDisposable
         Backend = backend;
         singleton = lease;
         Engine = new CloudSyncEngine(options.Folder, backend.RemoteKey, null, options.StateFile, log, driveName: options.Label,
-            windows: new ExplorerWindows(log), reads: new FolderReads(log), backend: backend, policy: policy);
+            windows: new ExplorerView(options.Folder, policy, stop.Token, log), reads: new FolderReads(log), backend: backend, policy: policy);
         problems = new(ct => new(Engine.Conflicts(ConflictItem.Most, ct), Engine.NotSynced(NotSyncedItem.Most, ct)), stop.Token);
         shutdown = new(() => Engine.DisposeAsync().AsTask());
         var journal = new SqliteMetadataStore(options.StateFile);

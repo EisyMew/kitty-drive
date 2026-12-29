@@ -2,6 +2,7 @@ using KittyDrive.Sync;
 using KittyDrive.Sync.Host;
 using KittyDrive.Sync.Safety;
 using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Services;
 using OpenCfDrive.Core.Models;
 using OpenCfDrive.Core.Storage;
 using Xunit.Abstractions;
@@ -964,6 +965,50 @@ public sealed partial class KittyIntegrationTests(ITestOutputHelper output) : IA
             Assert.Equal(id, store.GetByLocalPath(path)!.FileId);
         }
         Assert.Empty(session!.RecentErrors);
+    }
+
+    [Fact]
+    public async Task ExplorerLocalOnlyFolder()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(Root, "Excluded")).FullName;
+        var file = Path.Combine(folder, "private.txt");
+        File.WriteAllText(file, "local");
+        var store = new SqliteMetadataStore(Options.StateFile);
+        store.Initialize();
+        using var serve = new RcloneServeClient("http://127.0.0.1:1", "unused:");
+        policy.Register(Root, Guid.NewGuid(), Guid.NewGuid(), Options.Label);
+        using var connection = new SyncRootConnection(store, serve);
+        Assert.True(connection.Connect(Root));
+        Assert.True(policy.IsExclusionRoot("excluded"));
+        Assert.False(policy.IsExclusionRoot("Excluded/private.txt"));
+        var hr = CloudPlaceholderService.MarkExcluded(folder);
+        Assert.True(hr >= 0, $"{hr:X8}");
+        var state = new CloudPlaceholderService().QueryState(folder);
+        Assert.False(state.IsPlaceholder);
+        const uint excluded = (uint)(CloudSyncEngine.PinnedAttribute | CloudSyncEngine.UnpinnedAttribute);
+        Assert.Equal(excluded, state.RawAttributes & excluded);
+        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application")!)!;
+        dynamic item = shell.NameSpace(Root).Items().Item(0);
+        var status = item.ExtendedProperty("System.StorageProviderState");
+        output.WriteLine($"Explorer: {item.Name} state {status}");
+        Assert.Equal("Excluded", (string)item.Name);
+        Assert.Equal(9, Convert.ToInt32((object)status));
+        policy.MarkVisibleLocalItems(folder, "Excluded", CancellationToken.None, output.WriteLine);
+        dynamic child = shell.NameSpace(folder).Items().Item(0);
+        Assert.Equal(9, Convert.ToInt32((object)child.ExtendedProperty("System.StorageProviderState")));
+        Assert.False(new CloudPlaceholderService().QueryState(file).IsPlaceholder);
+        connection.Disconnect();
+        Assert.Single(Directory.EnumerateFiles(folder));
+        Assert.Equal("local", File.ReadAllText(file));
+        await InExplorerAsync(Root, """
+            $path = Join-Path $pwd.Path 'Excluded'
+            if ([IO.File]::ReadAllText((Join-Path $path 'private.txt')) -ne 'local') { throw 'Local file unavailable' }
+            """);
+        Assert.True(connection.Connect(Root));
+        string moved = Path.Combine(Root, "included.txt");
+        File.Move(file, moved);
+        Assert.Equal("local", File.ReadAllText(moved));
+        Assert.Equal(0u, (uint)File.GetAttributes(moved) & excluded);
     }
 
     [Fact]

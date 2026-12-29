@@ -4,7 +4,7 @@
 
 Connect Google Drive and press <kbd>Win</kbd> + <kbd>E</kbd>. The cat in the File Explorer sidebar opens the folder you picked.
 
-Windows 11 x64 · 0.2.55 preview · **[Get started](getting-started.en.md)** · [Report a bug](https://github.com/EisyMew/kitty-drive/issues/new?template=bug_report.yml) · [简体中文](../README.md)
+Windows 11 x64 · 0.2.57 preview · **[Get started](getting-started.en.md)** · [Report a bug](https://github.com/EisyMew/kitty-drive/issues/new?template=bug_report.yml) · [简体中文](../README.md)
 
 ![Kitty Drive’s local playground in Windows 11 File Explorer, with the cat in the sidebar, sync status in the address bar and availability icons next to files](images/explorer.png)
 
