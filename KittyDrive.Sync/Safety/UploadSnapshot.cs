@@ -113,8 +113,7 @@ public sealed partial class RecoveryStore
                         file.Dispose();
                         // Publish by a same-directory rename. Never need a
                         // second file's worth of free space on a failed PUT.
-                        store.Publish(temp, digest);
-                        Data = File.OpenRead(store.Blob(digest));
+                        Data = store.Publish(temp, digest);
                         if (File.Exists(temp)) File.Delete(temp); // verified duplicate
                         temp = null;
                     }

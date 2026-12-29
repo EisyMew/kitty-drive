@@ -1282,6 +1282,96 @@ public sealed class KittyGoogleTests : IDisposable
         Assert.Equal(1, writes);
     }
 
+    [Theory]
+    [InlineData("verified", false)]
+    [InlineData("verified", true)]
+    [InlineData("wrong-content", false)]
+    [InlineData("newer-version", false)]
+    [InlineData("missing", true)]
+    public async Task MissingUploadDigestRequiresSameVersionProofBeforeBinding(string scenario, bool resumable)
+    {
+        const string name = "report.bin";
+        var path = Path.Combine(temp, name);
+        var bytes = new byte[resumable ? GoogleDrive.MultipartLimit + 1 : 17];
+        await File.WriteAllBytesAsync(path, bytes);
+        var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+        var receipt = JsonSerializer.SerializeToNode(FileRow("item", name, bytes.Length))!.AsObject();
+        receipt.Remove("sha256Checksum");
+        int lookups = 0;
+        handler = req =>
+        {
+            if (req.Method == HttpMethod.Get)
+            {
+                Assert.Equal("/drive/v3/files/item", req.RequestUri!.AbsolutePath);
+                lookups++;
+                if (scenario == "missing") return Task.FromResult(Json(receipt));
+                return Task.FromResult(Json(FileRow("item", name, bytes.Length,
+                    version: scenario == "newer-version" ? "3" : "2",
+                    digest: scenario == "wrong-content" ? new string('b', 64) : digest)));
+            }
+            if (resumable && req.Method == HttpMethod.Post)
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    { Headers = { Location = new Uri(DriveTransport.Upload + "?upload_id=fixture") } });
+            Assert.Equal(resumable ? HttpMethod.Put : HttpMethod.Post, req.Method);
+            return Task.FromResult(Json(receipt));
+        };
+
+        var db = Path.Combine(temp, "receipt.db");
+        var store = new OpenCfDrive.Core.Storage.SqliteMetadataStore(db);
+        store.Initialize();
+        try
+        {
+            using var drive = Drive();
+            drive.Bind(store);
+            if (scenario == "verified")
+            {
+                await drive.UploadFileAsync("", "", path);
+                Assert.Equal("item", store.ObjectAt(name));
+            }
+            else
+            {
+                var error = await Assert.ThrowsAsync<DriveException>(() => drive.UploadFileAsync("", "", path));
+                Assert.Equal(scenario == "missing" ? "Incomplete" : "Changed", error.Code);
+                Assert.Null(store.ObjectAt(name));
+            }
+            Assert.Equal(1, lookups);
+            Assert.Equal(resumable ? 2 : 1, writes);
+        }
+        finally { OpenCfDrive.Core.Storage.SqliteMetadataStore.Delete(db); }
+    }
+
+    [Theory]
+    [InlineData("items=0-262144", null)]
+    [InlineData("bytes=0-262144", "bytes=0-262145")]
+    [InlineData("bytes=0-99", null)]
+    [InlineData(null, null)]
+    public async Task InvalidAcknowledgementCannotRewindOrSkipBytes(string? range, string? second)
+    {
+        using var drive = Drive();
+        var path = Path.Combine(temp, "partial.bin");
+        await File.WriteAllBytesAsync(path, new byte[GoogleDrive.MultipartLimit + 128]);
+        int puts = 0;
+        handler = req =>
+        {
+            if (req.Method == HttpMethod.Post)
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    { Headers = { Location = new Uri(DriveTransport.Upload + "?upload_id=fixture") } });
+            Assert.Equal(HttpMethod.Put, req.Method);
+            Assert.True(++puts <= 2, "Invalid acknowledgement triggered another upload.");
+            var ack = new HttpResponseMessage((HttpStatusCode)308);
+            if (puts == 1) ack.Headers.TryAddWithoutValidation("Range", "bytes=0-262143");
+            else
+            {
+                if (range != null) ack.Headers.TryAddWithoutValidation("Range", range);
+                if (second != null) ack.Headers.TryAddWithoutValidation("Range", second);
+            }
+            return Task.FromResult(ack);
+        };
+        var error = await Assert.ThrowsAsync<DriveException>(() => drive.UploadFileAsync("", "", path));
+        Assert.Equal("Range", error.Code);
+        Assert.Equal(2, puts);
+    }
+
     [Fact]
     public async Task RejectsWrongUploadChecksumEvenAtSameLength()
     {

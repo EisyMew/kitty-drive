@@ -313,9 +313,11 @@
   <data name="RecoveryBrowse" xml:space="preserve"><value>File history</value></data>
   <data name="SaveUnsent" xml:space="preserve"><value>Save queued files</value></data>
   <data name="AuditTitle" xml:space="preserve"><value>File integrity report</value></data>
-  <data name="AuditInfo" xml:space="preserve"><value>Compare local content with cloud SHA-256 for tracked files in active roots. This reads files and queries the remote. Large checks take time. Cancel anytime. Files stay unchanged.</value></data>
-  <data name="AuditRunning" xml:space="preserve"><value>Checking tracked files…</value></data>
-  <data name="AuditResult" xml:space="preserve"><value>{0:N0} active roots · {1:N0} items&#10;&#10;Matching {2:N0} · Different {3:N0}&#10;Missing locally {4:N0} · Not found remotely {5:N0}&#10;Online or partial {6:N0} · Unverified {7:N0}&#10;&#10;Tracked files only. Changing files, unavailable hashes and read errors cannot be verified. Up to 50 paths are shown.</value></data>
+  <data name="AuditInfo" xml:space="preserve"><value>Compare tracked files with cloud SHA-256 and look for untracked local files. This reads local files and queries the remote. Cancel anytime.</value></data>
+  <data name="AuditRunning" xml:space="preserve"><value>Checking files and the local index…</value></data>
+  <data name="AuditResult" xml:space="preserve"><value>{0:N0} active roots · {1:N0} tracked files&#10;&#10;Matching {2:N0} · Different {3:N0}&#10;Missing locally {4:N0} · Not found remotely {5:N0}&#10;Online or partial {6:N0} · Unverified {7:N0}&#10;&#10;Untracked local files: {8:N0} · Incomplete folder scans: {9:N0}&#10;New files may be waiting to sync. Up to 50 paths are shown.</value></data>
+  <data name="AuditUntracked" xml:space="preserve"><value>Untracked locally</value></data>
+  <data name="AuditFolder" xml:space="preserve"><value>Incomplete folder scan</value></data>
   <data name="QueueInfo" xml:space="preserve"><value>Save readable files from the current queue to local recovery. Sync continues. Changes not yet detected are excluded.</value></data>
   <data name="QueueResult" xml:space="preserve"><value>Protected {0:N0} items. Identical data is reused.</value></data>
   <data name="RestoredFile" xml:space="preserve"><value>Copy saved</value></data>

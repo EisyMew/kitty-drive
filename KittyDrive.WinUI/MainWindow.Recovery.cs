@@ -15,10 +15,13 @@ public sealed partial class MainWindow
         SafetyReport? result = null;
         await RunAsync("AuditRunning", async ct => result = await Task.Run(() => model.InspectFilesAsync(ct), ct), true);
         if (result is not { } r || closing) return;
-        await ConfirmAsync(T("AuditTitle"), T("AuditResult", r.Roots, r.Checked, r.Match, r.Different,
-            r.MissingLocal, r.MissingRemote, r.Online, r.Unknown), items: r.Examples.Count == 0 ? null :
-            r.Examples.Select(item => T(item.Reason) + " · " + item.Path));
+        await ShowAuditAsync(r);
     }
+
+    private Task<bool> ShowAuditAsync(SafetyReport r) =>
+        ConfirmAsync(T("AuditTitle"), T("AuditResult", r.Roots, r.Checked, r.Match, r.Different,
+            r.MissingLocal, r.MissingRemote, r.Online, r.Unknown, r.Untracked, r.UnreadableFolders), items: r.Examples.Count == 0 ? null :
+            r.Examples.Select(item => T(item.Reason) + " · " + item.Path));
 
     private async void ProtectClick(object sender, RoutedEventArgs e)
     {

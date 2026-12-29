@@ -7,7 +7,7 @@ namespace KittyDrive.Sync.Host;
 
 public sealed class SafetyReport
 {
-    public int Roots, Checked, Match, Different, MissingLocal, MissingRemote, Online, Unknown;
+    public int Roots, Checked, Match, Different, MissingLocal, MissingRemote, Online, Unknown, Untracked, UnreadableFolders;
     public List<(string Reason, string Path)> Examples { get; } = [];
     internal void Issue(string path, string reason = "AuditUnknown")
     {
@@ -55,6 +55,7 @@ public sealed partial class Workspace
     {
         var db = new SqliteMetadataStore(live.Options.StateFile);
         report.Roots++;
+        InspectLocalIndex(live.Options.Folder, live.Policy, db, report, ct);
         int errors = 0;
         foreach (var (name, path) in db.ReadPaths(true, ct))
         {
@@ -99,6 +100,49 @@ public sealed partial class Workspace
                 report.Unknown++;
                 report.Issue(path);
                 errors++;
+            }
+        }
+    }
+
+    // Compare directory by directory: don't retain every tracked path or read
+    // untracked content. A new local file may simply be waiting for discovery.
+    internal static void InspectLocalIndex(string root, DrivePolicy policy, SqliteMetadataStore db,
+        SafetyReport report, CancellationToken ct)
+    {
+        var folders = new Stack<(string Path, string Key)>();
+        folders.Push((root, ""));
+        while (folders.TryPop(out var folder))
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                if (policy.LocalProtected(Path.GetRelativePath(root, folder.Path)) ||
+                    CloudPlaceholderService.IsLink(folder.Path) || DrivePolicy.Vault(folder.Path)) continue;
+                var tracked = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var row in db.ReadChildren(folder.Key, ct))
+                    tracked[row.LocalPath] = row.RemotePath;
+                foreach (var entry in new DirectoryInfo(folder.Path).EnumerateFileSystemInfos())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var path = entry.FullName;
+                    var relative = Path.GetRelativePath(root, path);
+                    if (policy.Excluded(relative) || (entry.Attributes.HasFlag(FileAttributes.ReparsePoint) &&
+                        CloudPlaceholderService.IsLink(path))) continue;
+                    if (entry is DirectoryInfo)
+                    {
+                        folders.Push((path, tracked.GetValueOrDefault(path) ?? DrivePolicy.Normalize(relative)));
+                    }
+                    else if (!tracked.ContainsKey(path))
+                    {
+                        report.Untracked++;
+                        report.Issue(path, "AuditUntracked");
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                report.UnreadableFolders++;
+                report.Issue(folder.Path, "AuditFolder");
             }
         }
     }

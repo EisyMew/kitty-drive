@@ -358,6 +358,38 @@ public sealed partial class KittyIntegrationTests(ITestOutputHelper output) : IA
     }
 
     [Fact]
+    public void SafetyLocalAuditFindsUntrackedFilesWithoutEnteringProtectedTrees()
+    {
+        var db = new SqliteMetadataStore(Options.StateFile);
+        db.Initialize();
+        var album = Directory.CreateDirectory(Path.Combine(Root, "Album")).FullName;
+        var known = Path.Combine(album, "known.txt");
+        File.WriteAllText(known, "tracked");
+        db.UpsertFile("album/", album, "dir", 1, false, true, 0, null);
+        db.UpsertFile("album/known.txt", known, "file", 2, false, false, 7, null);
+        foreach (var name in new[] { "Excluded", ".tmp.driveupload", "Private", "New" })
+        {
+            var dir = Directory.CreateDirectory(Path.Combine(Root, name));
+            File.WriteAllText(Path.Combine(dir.FullName, "draft.txt"), "new");
+        }
+        File.WriteAllText(Path.Combine(Root, "Private", "vault.cryptomator"), "");
+        var extra = Path.Combine(album, "edit.txt");
+        using var held = File.Create(extra);
+        var report = new SafetyReport();
+        Workspace.InspectLocalIndex(Root, policy, db, report, default);
+        Assert.Equal(2, report.Untracked);
+        Assert.Equal(0, report.UnreadableFolders);
+        Assert.Contains(("AuditUntracked", extra), report.Examples);
+        Assert.Contains(("AuditUntracked", Path.Combine(Root, "New", "draft.txt")), report.Examples);
+        Assert.Null(db.GetByLocalPath(extra));
+        Assert.Throws<OperationCanceledException>(() =>
+            Workspace.InspectLocalIndex(Root, policy, db, report, new CancellationToken(true)));
+        Directory.Delete(Path.Combine(Root, "New"), true);
+        Workspace.InspectLocalIndex(Path.Combine(Root, "New"), policy, db, report, default);
+        Assert.Equal(1, report.UnreadableFolders);
+    }
+
+    [Fact]
     public async Task SafetyBulkEditsHeldAcrossRestartAndExportableWhileWaiting()
     {
         var names = Enumerable.Range(0, 33).Select(i => $"song {i}.txt").ToArray();

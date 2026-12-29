@@ -109,7 +109,7 @@ public sealed partial class RecoveryStore(string directory)
             RequireSpace(file.Length);
             file.Position = 0;
             var digest = Copy(file, temp, default);
-            Publish(temp, digest);
+            using var published = Publish(temp, digest);
             Record(db, path, kind, file.Length, digest);
         }
         catch (SqliteException ex) { throw new IOException("Recovery catalogue", ex); }
@@ -122,15 +122,40 @@ public sealed partial class RecoveryStore(string directory)
             throw new DriveException("RecoveryFull");
     }
 
-    private void Publish(string temp, string digest)
+    // Keep the published blob read-locked until its catalogue entry is durable.
+    // Concurrent sessions share the same recovery directory, so verify and
+    // repair a collision under a per-digest gate, not under a catalogue lock.
+    private FileStream Publish(string temp, string digest)
     {
-        var target = Blob(digest);
-        try { File.Move(temp, target); }
-        catch (IOException) when (File.Exists(target))
+        using var gate = new Mutex(false, @"Global\KittyDrive.Recovery." + digest,
+            new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false });
+        try
         {
-            using var existing = File.OpenRead(target);
-            if (Convert.ToHexString(SHA256.HashData(existing)) != digest) throw new DriveException("RecoveryCorrupt");
+            if (!gate.WaitOne(TimeSpan.FromSeconds(30))) throw new IOException("Recovery blob is busy");
         }
+        catch (AbandonedMutexException) { /* Recheck the actual bytes below. */ }
+        try
+        {
+            // File.Replace can temporarily remove the old name while moving
+            // it to quarantine. Even the first existence check must be gated.
+            var target = Blob(digest);
+            if (!File.Exists(target)) File.Move(temp, target);
+            else
+            {
+                using (var existing = File.OpenRead(target))
+                    if (Convert.ToHexString(SHA256.HashData(existing)) == digest)
+                        return File.OpenRead(target);
+
+                // A read or sharing failure is not proof of corruption. Repair
+                // only from a complete, independently verified staged copy.
+                using (var staged = File.OpenRead(temp))
+                    if (Convert.ToHexString(SHA256.HashData(staged)) != digest)
+                        throw new DriveException("RecoveryCorrupt");
+                File.Replace(temp, target, target + "." + Guid.NewGuid().ToString("N") + ".corrupt");
+            }
+            return File.OpenRead(Blob(digest));
+        }
+        finally { gate.ReleaseMutex(); }
     }
 
     private static void Record(SqliteConnection db, string path, CopyKind kind, long size, string digest)
@@ -138,8 +163,8 @@ public sealed partial class RecoveryStore(string directory)
         using var cmd = db.CreateCommand();
         cmd.CommandText = """
             INSERT INTO Copies(Original,Kind,Utc,Size,Digest)
-            SELECT $path,$kind,$utc,$size,$digest WHERE $digest IS NOT
-            (SELECT Digest FROM Copies WHERE Original=$path AND Kind=$kind ORDER BY Id DESC LIMIT 1)
+            SELECT $path,$kind,$utc,$size,$digest WHERE ($digest,$size) IS NOT
+            (SELECT Digest,Size FROM Copies WHERE Original=$path AND Kind=$kind ORDER BY Id DESC LIMIT 1)
             """;
         cmd.Parameters.AddWithValue("$path", path);
         cmd.Parameters.AddWithValue("$kind", (int)kind);

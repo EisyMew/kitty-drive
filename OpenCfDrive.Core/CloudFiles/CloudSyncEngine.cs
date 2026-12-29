@@ -1538,6 +1538,14 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         LookForConflicts();
     }
 
+    private void FinishWriteReviewIfReady(bool batchConfirmed)
+    {
+        if (_policy == null || !_discoveryComplete || _wholeDriveDue || _retries.HasPending || _stepRetries.HasPending)
+            return;
+        if (batchConfirmed || (_changes.IsEmpty && _replacements?.Busy != true))
+            _policy.FinishWriteReview();
+    }
+
     /// <summary>
     /// Sends the local changes reported since the last run as one plan (see
     /// <see cref="LocalChangePlanner"/>): moves and deletes in the order they
@@ -1556,6 +1564,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         if (_changes.IsEmpty)
         {
             _policy?.CanSendBatch([], [], []);
+            FinishWriteReviewIfReady(batchConfirmed: false);
             SetWaiting(0);
             ChangesCounted();
             return;
@@ -1563,11 +1572,13 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         RecordMovedWithFolders();
         var pending = _changes.Pending();
+        bool deferred = false;
         if (_policy != null)
         {
             var settled = LocalChangePlanner.SettledForPlan(pending, DateTimeOffset.UtcNow);
             if (settled.Count != pending.Count)
             {
+                deferred = true;
                 _scheduler?.RequestLocalRun();
                 pending = settled;
                 if (pending.Count == 0)
@@ -1764,6 +1775,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         SetSending(steps);
         ChangesCounted();
         IDisposable? noListing = null;
+        bool batchConfirmed = false;
         try
         {
             if (plan.Steps.Count + plan.Folders.Count > 0)
@@ -1914,6 +1926,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             {
                 await Parallel.ForEachAsync(uploads, options, SendOneAsync).ConfigureAwait(false);
             }
+
+            // A watcher echo or a new edit can arrive while the approved batch
+            // is being sent. Those later events must not inherit its review.
+            // Never infer success from a partial plan or a queued retry.
+            batchConfirmed = !deferred && plan.Later.Count == 0 && held.Count == 0 &&
+                batch?.Snapshot() is { Files: > 0 } progress && progress.Files == progress.TotalFiles;
         }
         catch (Exception ex) when (_server is not null && ServerConnection.IsUnreachable(ex))
         {
@@ -1930,6 +1948,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             SetSending(0);
             LookForUnsent();
         }
+        FinishWriteReviewIfReady(batchConfirmed);
     }
 
     private PlannedItem? TryTakeEdit(long version, ISyncPolicy policy)
@@ -5436,6 +5455,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
     private DateTimeOffset _wholeDriveLookedAt = DateTimeOffset.UtcNow;
     private volatile bool _wholeDriveDue;
+    private bool _discoveryComplete;
 
     /// <summary>The look at the whole drive when the service starts is over.</summary>
     private Task _startupScan = Task.CompletedTask;
@@ -5503,6 +5523,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
     /// <param name="atStart">Renames are looked for only then: Windows reports every later one.</param>
     private void DiscoverLocalChanges(bool atStart)
     {
+        _discoveryComplete = false;
         _wholeDriveLookedAt = DateTimeOffset.UtcNow;
         int files = 0, folders = 0;
         var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
@@ -5617,6 +5638,7 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
 
         // What was not sent before, and need not be now.
         _transfers.RemoveNotSent(path => LocalPathOf(path) is var local && !(File.Exists(local) && HasUnsyncedLocalChanges(local)));
+        _discoveryComplete = true;
 
         if (renames + files + folders > 0)
         {

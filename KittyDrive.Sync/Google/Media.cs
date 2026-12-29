@@ -254,7 +254,8 @@ public sealed partial class GoogleDrive
                 var multipart = new MultipartContent("related") { metadata, data };
                 return new HttpRequestMessage(method, url + "multipart") { Content = multipart };
             }, ct).ConfigureAwait(false);
-            Complete(await DriveTransport.ParseAsync(response, ct).ConfigureAwait(false));
+            var receipt = await DriveTransport.ParseAsync(response, ct).ConfigureAwait(false);
+            await CompleteAsync(receipt).ConfigureAwait(false);
             return;
         }
 
@@ -378,7 +379,7 @@ public sealed partial class GoogleDrive
             }
             if (committed is { } receipt)
             {
-                Complete(receipt);
+                await CompleteAsync(receipt).ConfigureAwait(false);
                 return;
             }
             using (reply)
@@ -386,15 +387,18 @@ public sealed partial class GoogleDrive
                 long next = 0;
                 if (reply.Headers.TryGetValues("Range", out var values))
                 {
-                    if (!RangeHeaderValue.TryParse(values.First(), out var ack) || ack.Ranges.Count != 1 ||
+                    if (values.Skip(1).Any() || !RangeHeaderValue.TryParse(values.First(), out var ack) ||
+                        !ack.Unit.Equals("bytes", StringComparison.OrdinalIgnoreCase) || ack.Ranges.Count != 1 ||
                         ack.Ranges.First() is not { From: 0, To: { } last } || last >= version.Length)
                         throw new DriveException("Range");
                     next = last + 1;
                 }
                 if (restored) sentThrough = next;
                 restored = false;
-                if (next > hashed || next > sentThrough) throw new DriveException("Range");
-                if (!probe && (next > offset + count || next <= offset && ++failures > 3)) throw new DriveException("Range");
+                // A shorter prefix would replay acknowledged bytes and could cycle
+                // forever as each apparent advance resets the retry budget.
+                if (next < offset || next > hashed || next > sentThrough) throw new DriveException("Range");
+                if (!probe && (next > offset + count || next == offset && ++failures > 3)) throw new DriveException("Range");
                 if (next > offset) failures = 0;
                 offset = next;
                 progress(offset);
@@ -403,12 +407,24 @@ public sealed partial class GoogleDrive
         }
         throw new DriveException("Incomplete");
 
-        void Complete(JsonElement receipt)
+        async Task CompleteAsync(JsonElement receipt)
         {
             Node sent = Decode(receipt);
-            if (sent.Name != Path.GetFileName(path) || sent.ParentId != parent.Id || sent.Size != version.Length ||
-                current != null && current.Id != sent.Id) throw new DriveException("Changed");
-            if (hashed != version.Length || sent.Sha256 != null &&
+            if (sent.Folder || sent.Name != Path.GetFileName(path) || sent.ParentId != parent.Id ||
+                sent.Size != version.Length || current != null && current.Id != sent.Id)
+                throw new DriveException("Changed");
+            if (sent.Sha256 == null)
+            {
+                // A matching name and length do not prove which bytes committed.
+                // Re-read only this object, never replay the write or adopt a later revision.
+                var latest = await ByIdAsync(sent.Id, ct).ConfigureAwait(false);
+                if (latest.Version != sent.Version || latest.Revision != sent.Revision || latest.Folder ||
+                    latest.Name != sent.Name || latest.ParentId != sent.ParentId || latest.Size != sent.Size)
+                    throw new DriveException("Changed");
+                if (latest.Sha256 == null) throw new DriveException("Incomplete");
+                sent = latest;
+            }
+            if (hashed != version.Length ||
                 !string.Equals(sent.Sha256, checksum ?? Convert.ToHexString(digest.GetHashAndReset()), StringComparison.OrdinalIgnoreCase))
                 throw new DriveException("Changed");
             index?.RememberObjects([(path, sent.Id)]);

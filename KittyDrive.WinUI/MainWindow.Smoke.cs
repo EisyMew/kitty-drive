@@ -263,19 +263,11 @@ public sealed partial class MainWindow
             await CheckReviewInWindowAsync();
             var safety = await Task.Run(() => model.InspectFilesAsync(default));
             Check(safety.Roots > 0 && safety.Checked > 0, "Recovery report");
+            var audit = ShowAuditAsync(safety);
+            await CloseReportAsync("audit");
+            Check(!await audit && !dialogOpen, "Audit report dismissed");
             var picker = PickVersionAsync(model.Recovery);
-            Button? closeRecovery = null;
-            for (int i = 0; i < 50 && closeRecovery == null; ++i)
-            {
-                await Task.Delay(80);
-                closeRecovery = VisualTreeHelper.GetOpenPopupsForXamlRoot(Shell.XamlRoot)
-                    .Where(p => p.Child != null).SelectMany(p => Descendants(p.Child))
-                    .OfType<Button>().FirstOrDefault(b => b.Content as string == T("Close"));
-            }
-            if (closeRecovery == null) throw new InvalidOperationException("History unavailable");
-            await Task.Delay(350);
-            var closePeer = new ButtonAutomationPeer(closeRecovery);
-            ((IInvokeProvider)closePeer.GetPattern(PatternInterface.Invoke)).Invoke();
+            await CloseReportAsync("history");
             Check(await picker == null && !dialogOpen, "History cancelled without a write");
             TraceTest("Integrity report and file history dialog OK");
             Navigation.SelectedItem = DriveTab;
@@ -499,13 +491,35 @@ public sealed partial class MainWindow
         TraceTest("WinUI review dialog: cancel preserves file, approve removes only test placeholder");
     }
 
-    private async Task CaptureAsync(string name, bool frame = false)
+    private async Task CloseReportAsync(string name)
+    {
+        Button? closeRecovery = null;
+        for (int i = 0; i < 50 && closeRecovery == null; ++i)
+        {
+            await Task.Delay(80);
+            closeRecovery = VisualTreeHelper.GetOpenPopupsForXamlRoot(Shell.XamlRoot)
+                .Where(p => p.Child != null).SelectMany(p => Descendants(p.Child))
+                .OfType<Button>().FirstOrDefault(b => b.Content as string == T("Close"));
+        }
+        if (closeRecovery == null) throw new InvalidOperationException("Report unavailable: " + name);
+        await Task.Delay(350);
+        if (name == "audit")
+        {
+            var dialog = VisualTreeHelper.GetOpenPopupsForXamlRoot(Shell.XamlRoot)
+                .Select(p => p.Child).First(p => p != null && Descendants(p).Contains(closeRecovery));
+            await CaptureAsync(name, target: dialog);
+        }
+        var closePeer = new ButtonAutomationPeer(closeRecovery);
+        ((IInvokeProvider)closePeer.GetPattern(PatternInterface.Invoke)).Invoke();
+    }
+
+    private async Task CaptureAsync(string name, bool frame = false, UIElement? target = null)
     {
         Shell.Background = new SolidColorBrush(Shell.ActualTheme == ElementTheme.Dark
             ? Windows.UI.Color.FromArgb(255, 28, 30, 35) : Windows.UI.Color.FromArgb(255, 238, 242, 248));
         if (!frame) await Task.Delay(750);
         var bitmap = new RenderTargetBitmap();
-        await bitmap.RenderAsync(Shell);
+        await bitmap.RenderAsync(target ?? Shell);
         var pixels = (await bitmap.GetPixelsAsync()).ToArray();
         string path = Path.Combine(model.Home, name + ".png");
         await using var output = File.Create(path);

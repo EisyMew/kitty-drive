@@ -313,9 +313,11 @@
   <data name="RecoveryBrowse" xml:space="preserve"><value>回收与历史版本</value></data>
   <data name="SaveUnsent" xml:space="preserve"><value>保留待上传文件</value></data>
   <data name="AuditTitle" xml:space="preserve"><value>同步数据安全报告</value></data>
-  <data name="AuditInfo" xml:space="preserve"><value>逐个核对运行中各同步目录已跟踪文件的本地内容与云端 SHA-256。会读取本机文件并查询云端，数量较多时可能耗时较长。可随时取消，不会修改文件。</value></data>
-  <data name="AuditRunning" xml:space="preserve"><value>正在核对已跟踪文件…</value></data>
-  <data name="AuditResult" xml:space="preserve"><value>已检查 {0:N0} 个同步目录，共 {1:N0} 项&#10;&#10;内容一致 {2:N0}　内容不同 {3:N0}&#10;本地缺失 {4:N0}　云端未找到 {5:N0}&#10;仅云端或部分下载 {6:N0}　无法核实 {7:N0}&#10;&#10;仅统计已跟踪文件。文件正在变化、无校验值或读取失败时无法核实。最多列出 50 条需复查的路径。</value></data>
+  <data name="AuditInfo" xml:space="preserve"><value>核对已跟踪文件的本地内容与云端 SHA-256，并查找未进入索引的本地文件。会读取本机文件并查询云端，可随时取消。</value></data>
+  <data name="AuditRunning" xml:space="preserve"><value>正在核对文件和本地索引…</value></data>
+  <data name="AuditResult" xml:space="preserve"><value>{0:N0} 个运行中的同步目录 · 已跟踪文件 {1:N0} 个&#10;&#10;内容一致 {2:N0}　内容不同 {3:N0}&#10;本地缺失 {4:N0}　云端未找到 {5:N0}&#10;仅云端或部分下载 {6:N0}　无法核实 {7:N0}&#10;&#10;另有本地未跟踪文件 {8:N0} 个，未能完整扫描的目录 {9:N0} 个。新文件可能正在等待同步。最多列出 50 条路径。</value></data>
+  <data name="AuditUntracked" xml:space="preserve"><value>本地未跟踪</value></data>
+  <data name="AuditFolder" xml:space="preserve"><value>目录扫描不完整</value></data>
   <data name="QueueInfo" xml:space="preserve"><value>复制当前队列中可读取的本地文件到恢复区。队列会继续同步。尚未检测到的修改不在本次范围内。</value></data>
   <data name="QueueResult" xml:space="preserve"><value>已保护 {0:N0} 项。内容相同的副本会复用。</value></data>
   <data name="RestoredFile" xml:space="preserve"><value>已另存副本</value></data>

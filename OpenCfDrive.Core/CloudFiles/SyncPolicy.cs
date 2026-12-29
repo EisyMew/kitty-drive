@@ -31,6 +31,9 @@ public interface ISyncPolicy
     bool ProtectedTree(string relative);
     bool CanApplyDeletes(bool onServer, IReadOnlyList<string> paths, string scope = "");
     void IncompleteListing(string scope) { }
+    // A complete plan has been confirmed, or no local work remains.
+    // An empty overwrite list alone may mean an editor save or a retry is deferred.
+    void FinishWriteReview() { }
     void Preserve(string path, bool deleting) { }
     void SaveRevision(string path) { }
     ValueTask<IDisposable?> PrepareRevisionAsync(string path, CancellationToken ct)

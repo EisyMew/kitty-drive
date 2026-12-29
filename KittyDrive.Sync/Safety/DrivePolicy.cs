@@ -277,8 +277,9 @@ public sealed partial class DrivePolicy : ISyncPolicy
 
     internal void RestoreReviewGuards(SqliteMetadataStore store)
     {
-        if (threshold <= 1) return;
         reviewStore = store;
+        RestoreWriteGuard(store);
+        if (threshold <= 1) return;
         heldScopes = store.ConfigKeysWithPrefix(ReviewPrefix);
     }
 
