@@ -1821,6 +1821,21 @@ public sealed partial class KittyIntegrationTests(ITestOutputHelper output) : IA
     [Fact]
     public async Task PausedWorkspaceSurvivesRestartAndCanDisconnect()
     {
+        void CheckShellFolder(string root, string phase)
+        {
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application")!)!;
+            dynamic parent = shell.NameSpace(root);
+            Assert.NotNull((object?)parent);
+            dynamic entry = parent.ParseName("仅本机");
+            Assert.NotNull((object?)entry);
+            dynamic local = entry.GetFolder;
+            dynamic items = local.Items();
+            Assert.Equal(1, (int)items.Count);
+            Assert.Equal(Path.Combine(root, "仅本机", "不会上传.txt"), (string)items.Item(0).Path);
+            output.WriteLine($"{phase}: Shell directory enumeration {timer.ElapsedMilliseconds} ms");
+        }
+
         var location = Path.Combine(home, "Desktop");
         string path;
         await using (var first = new Workspace(location))
@@ -1835,13 +1850,16 @@ public sealed partial class KittyIntegrationTests(ITestOutputHelper output) : IA
         }
         try
         {
+            CheckShellFolder(path, "Paused");
             await using var second = new Workspace(location);
             Assert.True(second.Profile!.Paused);
             Assert.Equal("zh-Hans", second.Settings.Language);
             Assert.Equal("dark", second.Settings.Theme);
             Assert.False(second.Settings.Motion);
+            CheckShellFolder(path, "Restarted while paused");
             await second.ResumeAsync(default);
             await second.Session!.Engine.SyncNowAsync();
+            CheckShellFolder(path, "Resumed");
             Assert.True(File.Exists(Path.Combine(second.LabCloud!, "本地笔记.txt")));
             Assert.True(File.Exists(Path.Combine(path, "仅本机", "不会上传.txt")));
             Assert.False(Directory.Exists(Path.Combine(second.LabCloud!, "仅本机")));

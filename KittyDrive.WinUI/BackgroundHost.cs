@@ -66,7 +66,8 @@ internal static class BackgroundHost
         var queue = controller.DispatcherQueue;
         SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(queue));
         using var stop = new CancellationTokenSource();
-        bool busy = false, closing = false, readingSpace = false, failed = false;
+        bool resumeOnLaunch = model.Profile is { Paused: false };
+        bool busy = resumeOnLaunch, closing = false, readingSpace = false, failed = false;
         TrayAction? pending = null;
         var next = DateTimeOffset.MinValue;
         CloudCapacity? space = null;
@@ -75,6 +76,10 @@ internal static class BackgroundHost
         using var tray = new TrayIcon(0, Command, T);
         if (!tray.Active) { StartAfterExit("--foreground"); return; }
         using var explorer = new ExplorerStatus(() => Command(TrayAction.Show));
+        // Explorer can ask for any root as soon as COM registration succeeds.
+        // Publish the local snapshots before starting the asynchronous reconnect.
+        Refresh();
+        busy = false;
         explorer.Register();
         var watch = ThreadPool.RegisterWaitForSingleObject(wake, (_, _) => Command(TrayAction.Show), null, Timeout.Infinite, false);
         var timer = queue.CreateTimer();
@@ -189,8 +194,7 @@ internal static class BackgroundHost
             }
         }
         dispatch = action => Execute(action);
-        if (model.Profile is { Paused: false }) queue.TryEnqueue(() => Execute(TrayAction.Pause, onLaunch: true));
-        else Refresh();
+        if (resumeOnLaunch) queue.TryEnqueue(() => Execute(TrayAction.Pause, onLaunch: true));
         queue.RunEventLoop();
         watch.Unregister(null);
     }

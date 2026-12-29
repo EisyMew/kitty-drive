@@ -16,6 +16,12 @@
 
 运行 `installer/kitty/Test.ps1 -Window`。KittyIntegrationTests 中以 Safety 开头的用例覆盖原长改写、批量重启、核验差异、未上传文件、损坏恢复副本、同名保护、仅云端占位符、文件与目录删除和云端替换。窗口测试还会在隔离体验盘打开历史弹窗、操作清理清单并还原测试索引。真实 Google 写入需另行在专用空目录验收。
 
+## 0.2.58 · 暂停后仍能打开本地文件
+
+连接时，Kitty Drive 告诉 Windows 直接从本地列出同步根，不必等云端返回目录。后台继续核对根目录，未打开的云端子目录和仅联机文件仍按需读取。多个盘共用最近一次窗口查询，同一排除目录的并发刷新合并处理。
+
+`PausedExplorerCanEnumerateRootAndLocalFiles` 在首次同步前后分别暂停，再从独立进程读取本地文件。`PausedWorkspaceSurvivesRestartAndCanDisconnect` 用 Windows Shell 验证暂停、保持暂停重启和恢复三个阶段。
+
 ## 0.2.57 · 仅本机文件不再显示同步中
 
 显式排除的目录用 Windows 的 `CF_PIN_STATE_EXCLUDED` 标记。打开时只检查当前层，不递归遍历。多个同步盘共用一个资源管理器窗口监听器。

@@ -49,6 +49,7 @@ public sealed class ExplorerWindows(Action<string>? log = null) : IFolderWindows
     private object? _shell;
     private Connection? _shellEvents;
     private int _findsWanted;
+    private long? _lastFound;
     private bool _failed;
     private volatile bool _disposed;
 
@@ -59,6 +60,23 @@ public sealed class ExplorerWindows(Action<string>? log = null) : IFolderWindows
 
     public IReadOnlyCollection<string> Folders =>
         _windows.Select(window => window.Folder).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    // Each mounted drive polls independently. A busy tab must not queue
+    // another round of synchronous COM requests for every other drive.
+    // Registration, revocation and explicit Find calls still bypass this.
+    internal void Poll()
+    {
+        if (!Monitor.TryEnter(_finding)) return;
+        try
+        {
+            if (_lastFound is long last && Environment.TickCount64 - last < 1000) return;
+            Find();
+        }
+        finally
+        {
+            Monitor.Exit(_finding);
+        }
+    }
 
     public void Find()
     {
@@ -114,6 +132,7 @@ public sealed class ExplorerWindows(Action<string>? log = null) : IFolderWindows
         }
 
         var known = _windows;
+        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
         var found = new List<Window>();
         var opened = new List<Window>();
         try
@@ -126,6 +145,8 @@ public sealed class ExplorerWindows(Action<string>? log = null) : IFolderWindows
                     continue; // Closed meanwhile.
                 }
 
+                // The tab order can change between two Item calls.
+                if (!seen.Add(browser)) continue;
                 var window = known.FirstOrDefault(w => !w.Closed && ReferenceEquals(w.Browser, browser));
                 var isNew = window is null;
                 if (window is null)
@@ -185,6 +206,7 @@ public sealed class ExplorerWindows(Action<string>? log = null) : IFolderWindows
             Tell(window.Folder, refreshed: false);
         }
 
+        _lastFound = Environment.TickCount64;
         Found?.Invoke();
     }
 
@@ -237,6 +259,7 @@ public sealed class ExplorerWindows(Action<string>? log = null) : IFolderWindows
         }
 
         _windows = [];
+        _lastFound = null;
         _shellEvents?.End();
         _shellEvents = null;
         _shell = null;

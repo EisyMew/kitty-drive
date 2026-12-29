@@ -15,6 +15,7 @@ internal sealed class ExplorerView : IFolderWindows
     private readonly DrivePolicy policy;
     private readonly CancellationToken stop;
     private readonly Action<string>? log;
+    private readonly LocalListings listings = new();
     private volatile bool disposed;
 
     internal ExplorerView(string root, DrivePolicy policy, CancellationToken stop, Action<string>? log)
@@ -33,7 +34,7 @@ internal sealed class ExplorerView : IFolderWindows
 
     public event Action<string, bool>? Shown;
     public IReadOnlyCollection<string> Folders => windows.Folders.Where(Owns).ToArray();
-    public void Find() => windows.Find();
+    public void Find() => windows.Poll();
 
     private bool Owns(string folder) => folder.Equals(root, StringComparison.OrdinalIgnoreCase) ||
         folder.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
@@ -48,9 +49,54 @@ internal sealed class ExplorerView : IFolderWindows
             Shown?.Invoke(folder, refreshed);
             return;
         }
-        try { policy.MarkVisibleLocalItems(folder, relative, stop, log); }
+        try
+        {
+            listings.Run(folder, () =>
+            {
+                if (!disposed && !stop.IsCancellationRequested && windows.Folders.Contains(folder, StringComparer.OrdinalIgnoreCase))
+                    policy.MarkVisibleLocalItems(folder, relative, stop, log);
+            });
+        }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         catch (IOException e) { log?.Invoke($"Explorer exclusion listing failed (0x{e.HResult:X8})."); }
+    }
+
+    // Pinning items can itself trigger DocumentComplete. One pass per
+    // folder at a time; retain a trailing pass for changes during a scan.
+    internal sealed class LocalListings
+    {
+        private readonly Dictionary<string, bool> pending = new(StringComparer.OrdinalIgnoreCase);
+
+        internal void Run(string folder, Action scan)
+        {
+            lock (pending)
+            {
+                if (!pending.TryAdd(folder, false))
+                {
+                    pending[folder] = true;
+                    return;
+                }
+            }
+
+            while (true)
+            {
+                try { scan(); }
+                catch
+                {
+                    lock (pending) pending.Remove(folder);
+                    throw;
+                }
+                lock (pending)
+                {
+                    if (!pending[folder])
+                    {
+                        pending.Remove(folder);
+                        return;
+                    }
+                    pending[folder] = false;
+                }
+            }
+        }
     }
 
     public void Dispose()

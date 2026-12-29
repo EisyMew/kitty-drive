@@ -2,6 +2,8 @@
 
 [从源码运行](#从源码运行) · [先试体验盘](#不登录也能试用) · [连接 Google Drive](#准备个人客户端) · [删除与恢复](#删除与恢复) · [暂停或解除关联](#暂停或解除关联) · [English](getting-started.en.md)
 
+直接试用：[下载测试版](https://github.com/EisyMew/kitty-drive/releases/tag/kitty-v0.2.58)，完整解压 win-x64.zip 后打开 KittyDrive.WinUI.exe。已安装旧版的用户请先退出托盘程序。
+
 ## 从源码运行
 
 在 Windows 11 x64 上安装 Git、[.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) 和 [PowerShell 7.2 或更高版本](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows)，然后执行：

@@ -2,6 +2,8 @@
 
 [Build and run](#build-and-run) · [Try it locally](#try-it-without-an-account) · [Connect Google Drive](#connect-google-drive) · [File recovery](#deleting-and-recovering-files) · [简体中文](getting-started.md)
 
+[Download the preview](https://github.com/EisyMew/kitty-drive/releases/tag/kitty-v0.2.58), extract the win-x64.zip archive and run KittyDrive.WinUI.exe. Quit any earlier version from the system tray first.
+
 ## Build and run
 
 On Windows 11 x64, install Git, the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) and [PowerShell 7.2 or later](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows).

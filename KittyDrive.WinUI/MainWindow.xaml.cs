@@ -59,8 +59,6 @@ public sealed partial class MainWindow : Window
         ProductVersion.Text = "Kitty Drive  ·  " + typeof(MainWindow).Assembly.GetName().Version?.ToString(3);
         InitSections();
         explorer = new ExplorerStatus(() => DispatcherQueue.TryEnqueue(BringToFront));
-        try { explorer.Register(); }
-        catch (Exception) when (!test) { /* A portable copy can run without the package extension. */ }
         handle = WinRT.Interop.WindowNative.GetWindowHandle(this);
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBar);
@@ -112,6 +110,9 @@ public sealed partial class MainWindow : Window
         };
         updating = false;
         ApplySettings(false);
+        // ApplySettings renders the initial snapshots for every configured root.
+        try { explorer.Register(); }
+        catch (Exception) when (!test) { /* A portable copy can run without the package extension. */ }
     }
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]

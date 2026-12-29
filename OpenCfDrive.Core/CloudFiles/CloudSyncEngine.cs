@@ -863,10 +863,20 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
                 };
                 connected = _connection.Connect(_syncRootPath);
 
-                // Temporary: see UnreadableItemsCleanup. Before the watcher
-                // starts, which would take its removals for deletes made here.
                 if (connected)
                 {
+                    // Kitty always reconciles the root in the background (ListedDirectories).
+                    // Requiring FETCH_PLACEHOLDERS here would block navigation on a
+                    // remote listing and deny access to local children after pause.
+                    // Unopened subfolders still need their first on-demand listing.
+                    if (_policy != null && _placeholders.QueryState(_syncRootPath).Partial &&
+                        !_placeholders.DisableOnDemandPopulation(_syncRootPath))
+                    {
+                        _log?.Invoke("Could not make the root browsable while paused.");
+                    }
+
+                    // Temporary: see UnreadableItemsCleanup. Before the watcher
+                    // starts, which would take its removals for deletes made here.
                     const string repairKey = UnreadableItemsCleanup.Marker;
                     if (_store.GetConfig(repairKey) != "done")
                     {
@@ -2737,8 +2747,8 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
             .Prepend(string.Empty)
             .Distinct(StringComparer.Ordinal)
             .OrderBy(directory => directory.Length == 0 ? 0 : directory.Count(c => c == '/') + 1)
-            // An adopted root can remain partially populated until Explorer
-            // opens it. Its direct children still need reconciliation.
+            // Kitty reconciles the root even if Windows could not clear its
+            // on-demand flag. Its direct children still need reconciliation.
             .Where(directory => (_policy != null && directory.Length == 0) || IsListed(LocalPathOf(directory)));
 
     private bool IsListed(string localDirectory) =>

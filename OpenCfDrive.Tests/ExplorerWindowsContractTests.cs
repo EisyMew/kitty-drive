@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Threading.Channels;
+using KittyDrive.Sync.Host;
 using OpenCfDrive.Core.CloudFiles;
 
 namespace OpenCfDrive.Tests;
@@ -17,6 +18,27 @@ public sealed class ExplorerWindowsContractTests : IDisposable
     private readonly string _root = Directory.CreateTempSubdirectory("opencfdrive-windows").FullName;
     private readonly Channel<(string Folder, bool Refreshed)> _told = Channel.CreateUnbounded<(string, bool)>();
     private readonly ExplorerWindows _windows = new();
+
+    [Fact]
+    public void LocalListings_CoalesceOverlappingRefreshesWithoutLosingNewFiles()
+    {
+        var listings = new ExplorerView.LocalListings();
+        var passes = 0;
+        string[] files = [];
+        void Scan()
+        {
+            files = Directory.GetFiles(_root);
+            if (++passes != 1) return;
+            File.WriteAllText(Path.Combine(_root, "new.txt"), "local");
+            for (int i = 0; i < 20; i++) listings.Run(_root.ToUpperInvariant(), Scan);
+            Assert.Equal(1, passes);
+        }
+        listings.Run(_root, Scan);
+        Assert.Equal(2, passes);
+        Assert.Single(files);
+        listings.Run(_root, Scan);
+        Assert.Equal(3, passes);
+    }
 
     [SkippableFact]
     public async Task AWindow_TellsThatItIsOpened_Refreshed_GoesToAnotherFolder_AndIsClosed()
