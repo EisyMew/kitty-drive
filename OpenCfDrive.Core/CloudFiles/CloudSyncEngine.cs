@@ -1266,12 +1266,16 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         // take 32 s to open, and Windows waits only 60 s for the answer.
         _store.UpsertFiles(rows);
 
-        var deleted = _backend is IFilteredListing filtered && filtered.HasOmissions(relativeDirectory)
+        bool incomplete = _backend is IFilteredListing filtered && filtered.HasOmissions(relativeDirectory);
+        var deleted = incomplete
             ? new List<FileRecord>()
             : known.Values.Where(r => !listedPaths.Contains(r.RemotePath)).ToList();
         if (_policy is not null && deleted.Count == 0)
         {
-            _policy.CanApplyDeletes(false, [], relativeDirectory);
+            // Missing entries are ambiguous. Revoke stale consent, but do not
+            // treat a filtered listing as proof that a deletion batch resolved.
+            if (incomplete) _policy.IncompleteListing(relativeDirectory);
+            else _policy.CanApplyDeletes(false, [], relativeDirectory);
             _pendingDiffs.TryRemove(relativeDirectory, out _);
         }
         if (deleted.Count > 0 || changed.Count > 0)

@@ -265,7 +265,7 @@ public sealed partial class RecoveryStore
 
     // FILE_FLAG_DELETE_ON_CLOSE cannot be cancelled. A disposition on our
     // exclusive handle can be cleared after validation to publish that file.
-    private static FileStream CreateImage(string path)
+    internal static FileStream CreateImage(string path)
     {
         const uint readWriteDelete = 0xC0010000;
         var handle = CreateFileW(path, readWriteDelete, FileShare.None, 0, FileMode.CreateNew,
@@ -291,7 +291,7 @@ public sealed partial class RecoveryStore
         }
     }
 
-    private static void SetDelete(SafeFileHandle handle, bool delete)
+    internal static void SetDelete(SafeFileHandle handle, bool delete)
     {
         byte flag = delete ? (byte)1 : (byte)0;
         if (!SetFileInformationByHandle(handle, 4, ref flag, sizeof(byte)))

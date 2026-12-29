@@ -30,6 +30,7 @@ public interface ISyncPolicy
     bool LocalProtected(string relative);
     bool ProtectedTree(string relative);
     bool CanApplyDeletes(bool onServer, IReadOnlyList<string> paths, string scope = "");
+    void IncompleteListing(string scope) { }
     void Preserve(string path, bool deleting) { }
     void SaveRevision(string path) { }
     ValueTask<IDisposable?> PrepareRevisionAsync(string path, CancellationToken ct)

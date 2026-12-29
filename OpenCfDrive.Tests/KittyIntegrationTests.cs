@@ -8,7 +8,7 @@ using Xunit.Abstractions;
 
 namespace OpenCfDrive.Tests;
 
-public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLifetime
+public sealed partial class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLifetime
 {
     private readonly string home = Path.Combine(Environment.GetEnvironmentVariable("KITTY_TEST_HOME") ?? Path.GetTempPath(),
         "KittyDriveTests", Guid.NewGuid().ToString("N"));

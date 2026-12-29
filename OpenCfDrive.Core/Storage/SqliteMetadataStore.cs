@@ -1080,6 +1080,27 @@ public sealed class SqliteMetadataStore
         command.ExecuteNonQuery();
     }
 
+    internal HashSet<string> ConfigKeysWithPrefix(string prefix)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT Key FROM Config WHERE substr(Key,1,length(@prefix)) = @prefix";
+        command.Parameters.AddWithValue("@prefix", prefix);
+        using var rows = command.ExecuteReader();
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        while (rows.Read()) result.Add(rows.GetString(0));
+        return result;
+    }
+
+    internal void RemoveConfigKey(string key)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "DELETE FROM Config WHERE Key = @key";
+        command.Parameters.AddWithValue("@key", key);
+        command.ExecuteNonQuery();
+    }
+
     public void SetConfig(string key, string value)
     {
         using var connection = Open();

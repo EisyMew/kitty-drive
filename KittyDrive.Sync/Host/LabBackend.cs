@@ -31,6 +31,7 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
     private readonly string server;
     private readonly string trash;
     private readonly string staging;
+    internal Action<bool>? UploadCheckpoint { get; init; }
     private readonly DrivePolicy filter;
     public override string RemoteKey { get; }
 
@@ -285,10 +286,9 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
         {
             bool large = version.Length >= BackgroundIo.CopyBlock;
             var stamp = large ? ContentStamp.Read(file, version) : null;
-            await using (var target = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                4096, large ? FileOptions.Asynchronous | FileOptions.SequentialScan : FileOptions.None))
+            // The OS discards an unfinished image if the process exits mid-write.
+            await using (var target = RecoveryStore.CreateImage(partial))
             {
-                BackgroundIo.LowerPriority(target);
                 if (!large)
                 {
                     await file.CopyToAsync(target, ct).ConfigureAwait(false);
@@ -301,9 +301,16 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
                     if (LocalFileVersion.ReviewStamp(source) is not { } initial || initial.Version != version)
                         throw new DriveException("FileBusy");
                     file.Dispose();
-                    digest = await RecoveryStore.ReadVerifiedBlocksAsync(source, target, initial, stamp, ct, progress)
-                        .ConfigureAwait(false);
+                    digest = await RecoveryStore.ReadVerifiedBlocksAsync(source, target, initial, stamp, ct, bytes =>
+                    {
+                        progress(bytes);
+                        UploadCheckpoint?.Invoke(false);
+                    }).ConfigureAwait(false);
                 }
+                ct.ThrowIfCancellationRequested();
+                if (target.Length != version.Length) throw new IOException("Incomplete upload image");
+                if (large) target.Flush(flushToDisk: true);
+                RecoveryStore.SetDelete(target.SafeFileHandle, false);
             }
             ct.ThrowIfCancellationRequested();
             File.SetLastWriteTimeUtc(partial, version.WriteUtc);
@@ -325,6 +332,7 @@ public sealed class LabBackend : DriveBackend, OpenCfDrive.Core.CloudFiles.IRemo
                     File.Move(partial, dest);
                 }
             }
+            UploadCheckpoint?.Invoke(true);
             if (stamp != null && digest != null) RememberUpload(stamp, Convert.ToHexString(digest));
         }
         catch (Exception failure) when (digest != null && Recovery != null && File.Exists(partial))

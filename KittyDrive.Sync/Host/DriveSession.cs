@@ -147,6 +147,7 @@ public sealed class DriveSession : IAsyncDisposable
                 attached = true;
             }) { ExpectedRegistration = existing, Translate = options.Translate, Server = backend as DriveBackend,
                 Recovery = new RecoveryStore(options.RecoveryHome ?? Path.Combine(options.DataDirectory, "Recovery")) };
+            policy.RestoreReviewGuards(store);
             if (backend is DriveBackend storage) storage.Recovery = policy.Recovery;
             running = new DriveSession(options, backend, lease, policy, log);
             var initialized = await running.Engine.InitializeAsync(ct).ConfigureAwait(false);

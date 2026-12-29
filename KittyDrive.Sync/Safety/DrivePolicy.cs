@@ -269,14 +269,48 @@ public sealed partial class DrivePolicy : ISyncPolicy
         }
     }
 
+    // Remember the need for a review, never the user's consent. A partial
+    // listing or restart must not turn a held batch into a small automatic delete.
+    private const string ReviewPrefix = "KittyDeleteReview:";
+    private SqliteMetadataStore? reviewStore;
+    private HashSet<string> heldScopes = new(StringComparer.Ordinal);
+
+    internal void RestoreReviewGuards(SqliteMetadataStore store)
+    {
+        if (threshold <= 1) return;
+        reviewStore = store;
+        heldScopes = store.ConfigKeysWithPrefix(ReviewPrefix);
+    }
+
+    private void HoldScope(string key)
+    {
+        if (threshold <= 1 || heldScopes.Contains(key)) return;
+        reviewStore?.SetConfig(key, "1");
+        heldScopes.Add(key);
+    }
+
+    private void ReleaseScope(string key)
+    {
+        if (!heldScopes.Contains(key)) return;
+        reviewStore?.RemoveConfigKey(key);
+        heldScopes.Remove(key);
+    }
+
+    public void IncompleteListing(string scope)
+    {
+        lock (gate) RemoveStale(false, scope, null);
+    }
+
     public bool CanApplyDeletes(bool onServer, IReadOnlyList<string> paths, string scope = "")
     {
         bool blocked = paths.Any(p => p.EndsWith('/') ? ProtectedTree(p) : LocalProtected(p));
         lock (gate)
         {
+            string guard = ReviewPrefix + (onServer ? "S:" : "L:") + scope;
             // A local plan is a complete snapshot; upstream listings describe just one directory.
             if (paths.Count == 0)
             {
+                ReleaseScope(guard);
                 RemoveStale(onServer, scope, null);
                 return true;
             }
@@ -286,6 +320,7 @@ public sealed partial class DrivePolicy : ISyncPolicy
             RemoveStale(onServer, scope, id);
             if (blocked)
             {
+                HoldScope(guard);
                 approved.Remove(id);
                 SetPending(new(id, onServer, names, scope, true));
                 return false;
@@ -304,14 +339,17 @@ public sealed partial class DrivePolicy : ISyncPolicy
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
                 }
+                // The file operation can still fail after approval. Only a
+                // complete empty diff proves there are no outstanding removals.
                 RemovePending(id);
                 return true;
             }
             if (pending.ContainsKey(id)) return false;
             var now = clock.GetUtcNow().UtcDateTime;
             while (recent.TryPeek(out var at) && now - at > TimeSpan.FromSeconds(60)) recent.Dequeue();
-            if (names.Length + recent.Count >= threshold || names.Any(p => p.EndsWith('/')))
+            if (heldScopes.Contains(guard) || names.Length + recent.Count >= threshold || names.Any(p => p.EndsWith('/')))
             {
+                HoldScope(guard);
                 SetPending(new(id, onServer, names, scope));
                 return false;
             }
