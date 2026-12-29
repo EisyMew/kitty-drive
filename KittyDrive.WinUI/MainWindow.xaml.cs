@@ -141,9 +141,12 @@ public sealed partial class MainWindow : Window
             valid &= SystemBackdrop is MicaBackdrop { Kind: MicaKind.BaseAlt };
             Themes.SelectedIndex = 1;
             await appearanceTask;
+            valid &= WindowSurface.ActualTheme == ElementTheme.Light && Shell.ActualTheme == ElementTheme.Light &&
+                AppWindow.TitleBar.PreferredTheme == TitleBarTheme.Light;
             Themes.SelectedIndex = 2;
             await appearanceTask;
-            valid &= Shell.RequestedTheme == ElementTheme.Dark && PreviousFrame.Source == null;
+            valid &= WindowSurface.ActualTheme == ElementTheme.Dark && Shell.ActualTheme == ElementTheme.Dark &&
+                AppWindow.TitleBar.PreferredTheme == TitleBarTheme.Dark && PreviousFrame.Source == null;
             if (motion.Runs) valid &= completedFades > 0;
             Backdrops.SelectedIndex = 0;
             await appearanceTask;
@@ -362,7 +365,14 @@ public sealed partial class MainWindow : Window
         foreach (var pair in sections) LabelSection(pair.Key);
         Shell.Language = Chinese ? "zh-CN" : "en-US";
         appearancePending = false;
-        Shell.RequestedTheme = theme switch { "light" => ElementTheme.Light, "dark" => ElementTheme.Dark, _ => ElementTheme.Default };
+        // Mica follows the window content root. The caption buttons are drawn outside XAML.
+        WindowSurface.RequestedTheme = theme switch { "light" => ElementTheme.Light, "dark" => ElementTheme.Dark, _ => ElementTheme.Default };
+        AppWindow.TitleBar.PreferredTheme = WindowSurface.RequestedTheme switch
+        {
+            ElementTheme.Light => TitleBarTheme.Light,
+            ElementTheme.Dark => TitleBarTheme.Dark,
+            _ => TitleBarTheme.UseDefaultAppMode
+        };
         var backdrop = Backdrops.SelectedIndex switch { 0 => "acrylic", 1 => "mica", _ => "mica-alt" };
         if (backdrop == "acrylic")
         {

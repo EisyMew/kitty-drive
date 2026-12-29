@@ -105,7 +105,8 @@ public sealed partial class MainWindow
             Animations.IsOn = false;
             int fadesBefore = completedFades;
             Themes.SelectedIndex = 1;
-            Check(Shell.RequestedTheme == ElementTheme.Light && completedFades == fadesBefore, "No theme animation when disabled");
+            Check(WindowSurface.ActualTheme == ElementTheme.Light && Shell.ActualTheme == ElementTheme.Light &&
+                  completedFades == fadesBefore, "No theme animation when disabled");
             int count = motion.Started;
             Navigation.SelectedItem = HomeTab;
             Navigation.SelectedItem = ActivityTab;
@@ -115,7 +116,7 @@ public sealed partial class MainWindow
             Backdrops.SelectedIndex = 0;
             Backdrops.SelectedIndex = 1;
             await appearanceTask;
-            Check(Shell.RequestedTheme == ElementTheme.Dark && model.Settings.Backdrop == "mica" &&
+            Check(WindowSurface.ActualTheme == ElementTheme.Dark && Shell.ActualTheme == ElementTheme.Dark && model.Settings.Backdrop == "mica" &&
                   PreviousFrame.Source == null && ThemeCover.Visibility == Visibility.Collapsed, "Latest appearance wins");
             if (motion.Allowed) Check(completedFades > fadesBefore, "Theme transition");
             Backdrops.SelectedIndex = 2;
