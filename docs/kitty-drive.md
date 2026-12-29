@@ -34,6 +34,8 @@
 
 ### 在真实 Google Drive 上回归
 
+[0.2.55 发布包的同步引擎](https://github.com/EisyMew/kitty-drive/commit/8f590a5cad25b5ce2a40d2a2275161bf75169a65)在真实 Google Drive 的独立测试目录中通过了 15 项回归（改名 8 项、上传 7 项，未跳过）。复测结果：[上传回执丢失](https://github.com/EisyMew/kitty-drive/issues/16#issuecomment-8179564032)、[改回原名](https://github.com/EisyMew/kitty-drive/issues/17#issuecomment-8179564952)、[改成第三个名字](https://github.com/EisyMew/kitty-drive/issues/18#issuecomment-8179566212)。
+
 在 Windows 11 的 NTFS 卷上运行。使用已单独授权双向同步的 `%LOCALAPPDATA%\KittyDrive\LiveTest\Google`，父目录须为自己拥有、未共享的 `Kitty Drive - Rename QA` 文件夹。不要复制日常登录文件。每项测试新建子目录并保留样本，其中分块上传使用 4 MiB + 1 字节的文件。中断只作用于测试请求或回执，不修改整机网络。不要使用日常同步根，不要同时运行多个实测进程。
 
 ```powershell

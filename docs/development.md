@@ -1,6 +1,6 @@
 # Development
 
-> This page covers OpenCfDrive's original WinForms app, service and rclone backend. To build the WinUI 3 client, see [Kitty Drive](README.en.md#build-and-run).
+> This page covers OpenCfDrive's original WinForms app, service and rclone backend. To build the WinUI 3 client, see [Kitty Drive](getting-started.en.md#build-and-run).
 
 How to build, run and package OpenCfDrive from source. Tests have their own
 page, [Testing](testing.md), and so does the design:

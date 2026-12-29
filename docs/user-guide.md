@@ -1,6 +1,6 @@
 # User guide
 
-> This guide is for the original OpenCfDrive app. For Kitty Drive, see [Google Drive setup](getting-started.md) or the [English quick start](README.en.md).
+> This guide is for the original OpenCfDrive app. For Kitty Drive, see the [English quick start](getting-started.en.md) or [中文版](getting-started.md).
 
 This guide covers setting up OpenCfDrive, using it every day, and what it does
 when something goes wrong. The [upstream README](https://github.com/dkgs2000/OpenCfDrive/blob/7bfb12a960725190b4a903ed2abc67ff77218549/README.md) has the short version.
