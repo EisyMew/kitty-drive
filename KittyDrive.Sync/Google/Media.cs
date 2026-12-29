@@ -130,7 +130,8 @@ public sealed partial class GoogleDrive
                     (!paths.TryGetValue(parent, out var folderNode) || folderNode.Id != parentId))
                     throw new DriveException("MovedElsewhere");
         }
-        if (index?.ObjectAt(path) is { } bound && node?.Id != bound)
+        var bound = index?.ObjectAt(path);
+        if (bound != null && node?.Id != bound)
         {
             // A second device can move the original away and reuse its name.
             // Never write to a replacement, or recreate the old path on a miss.
@@ -146,17 +147,42 @@ public sealed partial class GoogleDrive
                 throw new DriveException("Changed");
             }
         }
-        if (expected != null && (expected.Id != node?.Id || expected.Version != node?.Version))
-        {
-            // A post-upload metadata update can advance version without changing
-            // the revision. Only a rename may proceed, with all other fields equal.
-            if (!renameSource || expected.File is not { Folder: false, Revision.Length: > 0, Sha256.Length: 64 } prior ||
-                node == null || !long.TryParse(node.Version, out var next) ||
-                !long.TryParse(prior.Version, out var old) || next <= old ||
-                (prior with { Version = node.Version }) != node)
-                throw new DriveException("Changed");
-        }
+        if (renameSource && node is { Folder: false })
+            CheckRenameSource(path, expected, node, bound);
+        else if (expected != null && (expected.Id != node?.Id || expected.Version != node?.Version))
+            throw new DriveException("Changed");
         return node;
+    }
+
+    private void CheckRenameSource(string path, Snapshot? expected, Node current, string? bound)
+    {
+        // A list or stat can see an edit before it reaches Windows. Conversely,
+        // polling can empty the listing cache after applying an edit. Only the
+        // synced row for this exact object establishes the accepted content.
+        bool applied = false;
+        if (bound == current.Id && index?.GetByRemotePath(path) is
+            { IsDirectory: false, InSync: true, Hash: not null } row)
+        {
+            if (row.Size != current.Size ||
+                !string.Equals(row.Hash, "sha256:" + current.Sha256, StringComparison.OrdinalIgnoreCase))
+                throw new DriveException("Changed");
+            applied = current.Sha256 is { Length: 64 } && current.Modified is { } time &&
+                row.ModifiedUtc == time.UtcDateTime.ToString("O");
+        }
+
+        if (expected == null || expected.Id == current.Id && expected.Version == current.Version) return;
+        if (expected.File is not { Folder: false, Revision.Length: > 0, Sha256.Length: 64 } prior ||
+            prior.Id != current.Id || !long.TryParse(current.Version, out var next) ||
+            !long.TryParse(prior.Version, out var old) || next <= old)
+            throw new DriveException("Changed");
+
+        // A version-only bump after upload is harmless. A newer revision may
+        // replace the old upload receipt only after its content was applied.
+        if ((prior with { Version = current.Version }) == current) return;
+        if (!applied || current.ParentId != prior.ParentId || current.Name != prior.Name ||
+            string.IsNullOrEmpty(current.Revision) || current.Revision == prior.Revision ||
+            string.Equals(current.Sha256, prior.Sha256, StringComparison.OrdinalIgnoreCase))
+            throw new DriveException("Changed");
     }
 
     private async Task VerifyBeforeCommitAsync(string path, Node? original, CancellationToken ct)

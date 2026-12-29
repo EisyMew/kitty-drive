@@ -16,6 +16,33 @@
 
 运行 `installer/kitty/Test.ps1 -Window`。KittyIntegrationTests 中以 Safety 开头的用例覆盖原长改写、批量重启、核验差异、未上传文件、损坏恢复副本、同名保护、仅云端占位符、文件与目录删除和云端替换。窗口测试还会在隔离体验盘打开历史弹窗、操作清理清单并还原测试索引。真实 Google 写入需另行在专用空目录验收。
 
+## 0.2.53 · 收到 Google 云端编辑后再改名
+
+旧版在上传文件、同步另一端的新内容后，可能仍用上次上传的回执判断改名是否安全。Windows 先显示新名称，几秒后又退回原名。手动同步可能清空目录缓存，因此不能只依赖最近的目录列表。
+
+现在对已绑定的文件，改名前会核对 Google 对象 ID 和本地索引里的已同步内容。如果旧回执落后，只有同一位置、同一对象的新修订与已同步记录的大小、修改时间和完整摘要相符，才能按已接收的内容继续。提交前仍会复查源和目标。尚未接收的不同内容、原路径被另一对象占用时，先解决两端差异再改名。
+
+### 在真实 Google Drive 上复测
+
+使用已单独授权双向同步的实测配置 `%LOCALAPPDATA%\KittyDrive\LiveTest\Google`，在该账号下新建名为 `Kitty Drive - Rename QA` 的私有文件夹。不要复制日常登录文件。没有专用授权的机器请跳过此项。以下命令仅运行这个实测用例：
+
+```powershell
+$env:KITTY_LIVE_RENAME_FOLDER = Read-Host '专用文件夹的 Google Drive 链接或 ID'
+try {
+    dotnet test OpenCfDrive.Tests -c Release --filter 'FullyQualifiedName=OpenCfDrive.Tests.GoogleLiveRenameTests.RenameAfterAppliedEditButNotAfterListingAlone'
+} finally {
+    Remove-Item Env:KITTY_LIVE_RENAME_FOLDER -ErrorAction SilentlyContinue
+}
+```
+
+未设置变量时，测试在接触账号之前跳过。每次只在指定目录中新建独立的 `Rename-…` 子目录，保留小型文本样本。Windows 临时同步根在会话结束后注销。验收时应看到：
+
+- 在 Windows 打开已同步的新内容并立刻改名，Google 上只有一份文件，ID 不变。
+- 云端再改内容，保留字节数和修改时间。仅刷新列表或单独查询文件，仍不能让客户端在未同步时改名。
+- 将原件移至新名称，在原位置放入内容完全相同的新文件。旧连接应拒绝改动替代文件，云端两份文件各自保留。
+
+2026-12-29 在真实 Google Drive 上，0.2.52 两次把改名退回。修复后，上述 Windows 改名和两种拒绝路径均通过。同轮还单独验证了 0.2.52 的断线恢复：Google 已接收 4,196,241 字节，最终回执被截断后，客户端在原会话发出一次空查询确认成功；下载在第 132,217 字节后断开，第二次请求只取剩余的 4,064,024 字节，完整内容逐字节相同。中断只作用于测试连接，未切换系统网络。
+
 ## 0.2.52 索引还原、恢复区用量与断线续传
 
 ### 还原上次正常关闭的索引
