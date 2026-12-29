@@ -39,9 +39,9 @@ public sealed partial class Workspace
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     });
 
-    private void LoadCompanions()
+    private IReadOnlyList<PlaygroundFolder> ReadCompanions()
     {
-        if (Profile is not { Demo: true } p) return;
+        if (Profile is not { Demo: true } p) return [];
         // Preserve the original 0.2.16 simulator, index and registration in place.
         var homes = new List<(string, ConnectionKind)> { (Path.Combine(Playground(p.Key), "Companion"), ConnectionKind.OriginalFolder) };
         foreach (var kind in Enum.GetValues<ConnectionKind>())
@@ -60,7 +60,7 @@ public sealed partial class Workspace
             if (!Path.IsPathFullyQualified(path)) throw new DriveException("BadRoot");
             folders.Add(new(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)), home, kind));
         }
-        Companions = folders;
+        return folders;
     }
 
     internal static void CheckOverlap(string candidate, IEnumerable<string> existing)
@@ -128,6 +128,7 @@ public sealed partial class Workspace
         await changes.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            using var transition = BeginConnectionChange();
             var folder = review.Folder;
             CheckFolder(folder.Root);
             if (Path.GetDirectoryName(folder.Home) != FolderBase(folder.Kind) ||
@@ -184,6 +185,7 @@ public sealed partial class Workspace
         try
         {
             if (!Companions.Contains(folder)) return;
+            using var transition = BeginConnectionChange();
             var root = folder.Root;
             var live = folder.Session;
             if (live != null ? !live.CanDetach :

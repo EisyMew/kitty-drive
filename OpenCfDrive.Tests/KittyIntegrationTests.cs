@@ -1479,6 +1479,100 @@ public sealed class KittyIntegrationTests(ITestOutputHelper output) : IAsyncLife
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StalePauseCannotDetachResumedDrive(bool stopped)
+    {
+        var location = Path.Combine(home, "Shared");
+        string? root = null;
+        try
+        {
+            await using var owner = new Workspace(location);
+            await owner.StartLabAsync(false, default);
+            root = owner.Profile!.Root;
+            await owner.Session!.CheckNowAsync(default);
+            await owner.PauseAsync();
+            Assert.True(owner.Profile!.CleanPause);
+            await using var stale = new Workspace(location);
+            await owner.ResumeAsync(default);
+            if (stopped) await owner.DisposeAsync();
+            stale.SetPreferences("zh-Hans", "dark", true, true);
+            await using var saved = new Workspace(location);
+            Assert.Equal("dark", saved.Settings.Theme);
+            Assert.False(saved.Profile!.Paused);
+            Assert.Equal("WorkspaceBusy", (await Assert.ThrowsAsync<DriveException>(() => stale.DetachAsync())).Code);
+            Assert.True(DrivePolicy.Registered(root));
+            await using var current = new Workspace(location);
+            Assert.Equal(root, current.Profile!.Root);
+            Assert.False(current.Profile.Paused);
+        }
+        finally { if (root != null) DrivePolicy.Unregister(root); }
+    }
+
+    [Fact]
+    public async Task StalePauseCannotStopAnotherOwner()
+    {
+        var location = Path.Combine(home, "Shared");
+        string? primary = null;
+        try
+        {
+            await using var owner = new Workspace(location);
+            await owner.StartLabAsync(false, default);
+            primary = owner.Profile!.Root;
+            await using var other = new Workspace(location);
+            Assert.Equal("WorkspaceBusy", (await Assert.ThrowsAsync<DriveException>(other.PauseAsync)).Code);
+            using (File.Open(Path.Combine(location, "connections.lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.Equal("WorkspaceBusy", (await Assert.ThrowsAsync<DriveException>(owner.PauseAsync)).Code);
+                Assert.Equal("WorkspaceBusy", Assert.Throws<DriveException>(other.AcceptNotice).Code);
+            }
+            Assert.NotNull(owner.Session);
+            await using var saved = new Workspace(location);
+            Assert.False(saved.Profile!.Paused);
+            await owner.PauseAsync();
+            Assert.True(owner.Profile!.Paused);
+        }
+        finally { if (primary != null) DrivePolicy.Unregister(primary); }
+    }
+
+    [Fact]
+    public async Task StalePauseCannotDetachReattachedFolder()
+    {
+        var location = Path.Combine(home, "Shared");
+        var root = Directory.CreateDirectory(Path.Combine(home, "SharedFolder")).FullName;
+        string? primary = null;
+        try
+        {
+            await using var owner = new Workspace(location);
+            await owner.StartLabAsync(false, default);
+            primary = owner.Profile!.Root;
+            await owner.AddFolderAsync(await owner.PreviewFolderAsync(root, default), default);
+            var folder = Assert.Single(owner.Companions);
+            await folder.Session!.CheckNowAsync(default);
+            await owner.PauseAsync();
+            await using var stale = new Workspace(location);
+            var old = Assert.Single(stale.Companions);
+            await owner.DetachCompanionAsync(folder);
+            await owner.ResumeAsync(default);
+            await owner.AddFolderAsync(await owner.PreviewFolderAsync(root, default), default);
+            Assert.NotEqual(old.Home, Assert.Single(owner.Companions).Home);
+            await Assert.Single(owner.Companions).Session!.CheckNowAsync(default);
+            await owner.PauseAsync();
+            Assert.True(owner.Profile!.CleanPause);
+            Assert.Equal("WorkspaceBusy", (await Assert.ThrowsAsync<DriveException>(() =>
+                stale.DetachCompanionAsync(old))).Code);
+            Assert.True(DrivePolicy.Registered(root));
+            await using var current = new Workspace(location);
+            Assert.Equal(Assert.Single(owner.Companions).Home, Assert.Single(current.Companions).Home);
+        }
+        finally
+        {
+            DrivePolicy.Unregister(root);
+            if (primary != null) DrivePolicy.Unregister(primary);
+        }
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]

@@ -29,6 +29,7 @@ public sealed partial class Workspace : IAsyncDisposable
         await changes.WaitAsync().ConfigureAwait(false);
         try
         {
+            using var transition = BeginConnectionChange();
             Exception? copyError = null;
             // Keep registrations and the account binding for a safe resume.
             if (Profile is { Demo: false } profile)
@@ -75,14 +76,12 @@ public sealed partial class Workspace : IAsyncDisposable
     public Workspace(string home)
     {
         Home = Path.GetFullPath(home);
-        Settings = File.Exists(SettingsPath)
-            ? JsonSerializer.Deserialize<Preferences>(File.ReadAllText(SettingsPath)) ?? throw new DriveException("OldState")
-            : new();
+        Settings = ReadSettings();
         string language = Path.Combine(Home, "language.txt");
         if (!File.Exists(SettingsPath) && File.Exists(language) && File.ReadAllText(language).Trim() is "zh-Hans" or "en")
             Settings = Settings with { Language = File.ReadAllText(language).Trim() };
         if (Profile is { } profile) Validate(profile);
-        LoadCompanions();
+        Companions = ReadCompanions();
         route = new((Settings.Proxy ?? new ProxySettings()).Validate());
         client = new HttpClient(route) { Timeout = TimeSpan.FromMinutes(3) };
         Google = new(Path.Combine(Home, "Google"), client);
@@ -98,17 +97,49 @@ public sealed partial class Workspace : IAsyncDisposable
             throw new DriveException("BadRoot");
     }
 
+    private Preferences ReadSettings() => File.Exists(SettingsPath)
+        ? JsonSerializer.Deserialize<Preferences>(File.ReadAllText(SettingsPath)) ?? throw new DriveException("OldState")
+        : new();
+
+    private FileStream AcquireLease()
+    {
+        Directory.CreateDirectory(Home);
+        try { return new FileStream(Path.Combine(Home, "connections.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33) { throw new DriveException("WorkspaceBusy", ex); }
+    }
+
+    // Hold across awaits, including the gap between closing the session and
+    // unregistering the root. The per-session database lock ends before that gap.
+    private FileStream BeginConnectionChange()
+    {
+        var lease = AcquireLease();
+        try
+        {
+            var disk = ReadSettings().Drive;
+            if (disk is { } stored && Profile is { } local
+                ? stored with { Exclusions = local.Exclusions } != local || !stored.Exclusions.SequenceEqual(local.Exclusions)
+                : disk != Profile)
+                throw new DriveException("WorkspaceBusy");
+            var known = Companions.Select(f => (f.Home, f.Root)).ToHashSet();
+            if (!known.SetEquals(ReadCompanions().Select(f => (f.Home, f.Root))))
+                throw new DriveException("WorkspaceBusy");
+            return lease;
+        }
+        catch { lease.Dispose(); throw; }
+    }
+
     private readonly object settingsLock = new();
-    private void Update(Func<Preferences, Preferences> apply)
+    private void Update(Func<Preferences, Preferences> apply, bool connection = false)
     {
         lock (settingsLock)
         {
-            Directory.CreateDirectory(Home);
-            var next = apply(Settings);
+            using var lease = connection ? null : AcquireLease();
+            // UI-only updates must never restore an obsolete paused profile.
+            var next = apply(File.Exists(SettingsPath) ? ReadSettings() : Settings);
             var tmp = SettingsPath + ".new";
             File.WriteAllText(tmp, JsonSerializer.Serialize(next, new JsonSerializerOptions { WriteIndented = true }));
             File.Move(tmp, SettingsPath, true);
-            Settings = next;
+            Settings = connection ? next : next with { Drive = Profile };
         }
     }
 
@@ -119,7 +150,7 @@ public sealed partial class Workspace : IAsyncDisposable
     public bool NoticeAccepted => Settings.NoticeVersion >= CurrentNotice;
     public void AcceptNotice() => Update(p => p with { NoticeVersion = CurrentNotice });
 
-    private void SetProfile(DriveProfile? profile) => Update(p => p with { Drive = profile });
+    private void SetProfile(DriveProfile? profile) => Update(p => p with { Drive = profile }, connection: true);
 
     public static string[] Exclusions(string? value)
     {
@@ -201,6 +232,7 @@ public sealed partial class Workspace : IAsyncDisposable
         await changes.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            using var transition = BeginConnectionChange();
             if (Session != null || Profile != null) throw new DriveException("DisconnectFirst");
             if (!review.Plan.CanAttach || review.Capacity?.Remaining < review.Plan.UploadBytes)
                 throw new DriveException("ReviewAgain");
@@ -240,6 +272,7 @@ public sealed partial class Workspace : IAsyncDisposable
         await changes.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            using var transition = BeginConnectionChange();
             if (Profile is { } profile && Session == null)
                 await StartAsync(profile, null, ct).ConfigureAwait(false);
             Exception? failure = null;
@@ -266,8 +299,10 @@ public sealed partial class Workspace : IAsyncDisposable
         await changes.WaitAsync().ConfigureAwait(false);
         try
         {
+            using var transition = BeginConnectionChange();
             if (Profile is not { } p || (p.Paused && Session == null)) return;
-            var primary = Session is { CanDetach: true } live ? live : null;
+            if (Session == null) throw new DriveException("WorkspaceBusy");
+            var primary = Session.CanDetach ? Session : null;
             SetProfile(p with { Paused = true, CleanPause = false });
             // Pending reviews are in memory. Only a known clean session can authorize
             // offline detach, even if the app is restarted while paused.
@@ -291,6 +326,7 @@ public sealed partial class Workspace : IAsyncDisposable
         await changes.WaitAsync().ConfigureAwait(false);
         try
         {
+            using var transition = BeginConnectionChange();
             if (Profile is not { } p) return;
             if (Companions.Count != 0) throw new DriveException("DetachCompanionFirst");
             if (Session is { } live ? !live.CanDetach : !p.Paused || !p.CleanPause)
