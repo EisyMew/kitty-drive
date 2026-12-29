@@ -33,6 +33,9 @@
      <SolidColorBrush x:Key="StatusAmber" Color="{ThemeResource SystemColorWindowTextColor}"/>
     </ResourceDictionary>
    </ResourceDictionary.ThemeDictionaries>
+   <DataTemplate x:Key="ReviewLine">
+    <TextBlock Text="{Binding}" TextWrapping="Wrap" IsTextSelectionEnabled="True" Margin="0,5"/>
+   </DataTemplate>
    <Style TargetType="Border" x:Key="Card">
     <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}"/>
     <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}"/>

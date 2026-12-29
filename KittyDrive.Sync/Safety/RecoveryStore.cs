@@ -22,15 +22,20 @@ public sealed partial class RecoveryStore(string directory)
                 DrivePolicy.IsTemporary(d.Name)) throw new DriveException("Protected");
     }
 
-    private SqliteConnection Open()
+    private SqliteConnection Open(SqliteOpenMode mode = SqliteOpenMode.ReadWriteCreate)
     {
-        Directory.CreateDirectory(root);
+        if (mode == SqliteOpenMode.ReadWriteCreate) Directory.CreateDirectory(root);
         CheckDirectory(root);
         if (CloudPlaceholderService.IsLink(Database)) throw new DriveException("Protected");
-        var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Database, Pooling = false }.ToString());
+        var db = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = Database, Pooling = false,
+            Mode = mode
+        }.ToString());
         try
         {
             db.Open();
+            if (mode != SqliteOpenMode.ReadWriteCreate) return db;
             using var cmd = db.CreateCommand();
             cmd.CommandText = """
                 CREATE TABLE IF NOT EXISTS Copies(
@@ -43,6 +48,22 @@ public sealed partial class RecoveryStore(string directory)
             return db;
         }
         catch { db.Dispose(); throw; }
+    }
+
+    // A hot rollback journal requires SQLite to undo an interrupted transaction
+    // before even a SELECT is allowed. Never create or migrate a database here.
+    private T ReadCatalogue<T>(Func<SqliteConnection, T> read)
+    {
+        try
+        {
+            using var db = Open(SqliteOpenMode.ReadOnly);
+            return read(db);
+        }
+        catch (SqliteException ex) when (ex.SqliteExtendedErrorCode == 776) // SQLITE_READONLY_ROLLBACK
+        {
+            using var db = Open(SqliteOpenMode.ReadWrite);
+            return read(db);
+        }
     }
 
     internal static bool OnlineOnly(string path) =>
@@ -64,7 +85,7 @@ public sealed partial class RecoveryStore(string directory)
         return path;
     }
 
-    private static string Copy(Stream input, string path, CancellationToken ct)
+    internal static string Copy(Stream input, string path, CancellationToken ct)
     {
         using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         if (input is FileStream source) BackgroundIo.LowerPriority(source);
@@ -106,7 +127,7 @@ public sealed partial class RecoveryStore(string directory)
         try
         {
             using var db = Open();
-            RequireSpace(file.Length);
+            RequireSpace(root, file.Length);
             file.Position = 0;
             var digest = Copy(file, temp, default);
             using var published = Publish(temp, digest);
@@ -116,10 +137,23 @@ public sealed partial class RecoveryStore(string directory)
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
 
-    private void RequireSpace(long bytes)
+    internal static void RequireSpace(string root, long bytes)
     {
         if (new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace - bytes < 256L * 1024 * 1024)
             throw new DriveException("RecoveryFull");
+    }
+
+    private static Mutex LockBlob(string digest, TimeSpan wait)
+    {
+        var gate = new Mutex(false, @"Global\KittyDrive.Recovery." + digest,
+            new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false });
+        try
+        {
+            if (!gate.WaitOne(wait)) throw new IOException("Recovery blob is busy");
+        }
+        catch (AbandonedMutexException) { /* Recheck the actual bytes below. */ }
+        catch { gate.Dispose(); throw; }
+        return gate;
     }
 
     // Keep the published blob read-locked until its catalogue entry is durable.
@@ -127,13 +161,7 @@ public sealed partial class RecoveryStore(string directory)
     // repair a collision under a per-digest gate, not under a catalogue lock.
     private FileStream Publish(string temp, string digest)
     {
-        using var gate = new Mutex(false, @"Global\KittyDrive.Recovery." + digest,
-            new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false });
-        try
-        {
-            if (!gate.WaitOne(TimeSpan.FromSeconds(30))) throw new IOException("Recovery blob is busy");
-        }
-        catch (AbandonedMutexException) { /* Recheck the actual bytes below. */ }
+        using var gate = LockBlob(digest, TimeSpan.FromSeconds(30));
         try
         {
             // File.Replace can temporarily remove the old name while moving

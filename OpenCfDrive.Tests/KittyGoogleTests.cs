@@ -690,6 +690,134 @@ public sealed class KittyGoogleTests : IDisposable
         Assert.True(await drive.ChangedAsync(default));
     }
 
+    [Theory]
+    [InlineData("async")]
+    [InlineData("sync")]
+    [InlineData("second-cut")]
+    [InlineData("misaligned")]
+    public async Task RevisionDownloadResumesOnlyMissingBytesAfterSocketClose(string mode)
+    {
+        const int start = 321, count = 120000, cut = 19573;
+        var bytes = new byte[150000];
+        new Random(81).NextBytes(bytes);
+        using var drive = Drive(false);
+        entries["track.wav"] = FileRow("media", "track.wav", bytes.Length);
+        using var server = new TestSupport.OneByteServer(() => Task.CompletedTask, body: bytes);
+        using var local = new HttpClient(new ProxySettings(ProxyMode.Direct).CreateHandler());
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        int requests = 0;
+        handler = async req =>
+        {
+            Assert.Equal("/drive/v3/files/media/revisions/" + Revision, req.RequestUri!.AbsolutePath);
+            Assert.True(++requests <= 2);
+            int from = requests == 1 ? start : start + cut;
+            Assert.Equal($"bytes={from}-{start + count - 1}", req.Headers.Range!.ToString());
+            if (requests == 1 || mode == "second-cut") server.BreakAfter = cut;
+            using var get = new HttpRequestMessage(HttpMethod.Get, server.Url);
+            get.Headers.Range = new RangeHeaderValue(requests == 2 && mode == "misaligned" ? start : from, start + count - 1);
+            return await local.SendAsync(get, HttpCompletionOption.ResponseHeadersRead, cancel.Token).ConfigureAwait(false);
+        };
+        await using var stream = await drive.OpenRangeAsync("track.wav", start, count, cancel.Token);
+        using var output = new MemoryStream();
+        if (mode == "second-cut")
+            await Assert.ThrowsAnyAsync<IOException>(() => stream.CopyToAsync(output, cancel.Token));
+        else if (mode == "misaligned")
+        {
+            var error = await Assert.ThrowsAsync<DriveException>(() => stream.CopyToAsync(output, cancel.Token));
+            Assert.Equal("Range", error.Code);
+        }
+        else if (mode == "sync") stream.CopyTo(output);
+        else await stream.CopyToAsync(output, cancel.Token);
+        int delivered = mode switch { "second-cut" => 2 * cut, "misaligned" => cut, _ => count };
+        Assert.Equal(2, requests);
+        Assert.Equal(delivered, drive.BytesFetched);
+        Assert.Equal(bytes[start..(start + delivered)], output.ToArray());
+    }
+
+    [Fact]
+    public async Task UnpinnedDownloadRejectsEarlyEofInsteadOfSplicingRevisions()
+    {
+        using var drive = Drive(false);
+        var file = JsonSerializer.SerializeToNode(FileRow("media", "clip.wav", 10))!.AsObject();
+        file.Remove("headRevisionId");
+        entries["clip.wav"] = file;
+        int downloads = 0;
+        handler = req =>
+        {
+            Assert.Equal("/drive/v3/files/media", req.RequestUri!.AbsolutePath);
+            if (req.Headers.Range == null) return Task.FromResult(Json(file));
+            downloads++;
+            var reply = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([1, 2, 3]) };
+            reply.Content.Headers.ContentLength = null;
+            return Task.FromResult(reply);
+        };
+        await using var stream = await drive.OpenRangeAsync("clip.wav", 0, -1);
+        using var output = new MemoryStream();
+        await Assert.ThrowsAsync<EndOfStreamException>(() => stream.CopyToAsync(output));
+        Assert.Equal(1, downloads);
+        Assert.Equal(3, drive.BytesFetched);
+    }
+
+    [Fact]
+    public async Task SilentBodyResumesPinnedRevisionWithinWindowsProgressWindow()
+    {
+        using var drive = Drive(false);
+        entries["still.wav"] = FileRow("pinned", "still.wav", 3);
+        var moving = JsonSerializer.SerializeToNode(FileRow("head", "moving.wav", 3))!.AsObject();
+        moving.Remove("headRevisionId");
+        entries["moving.wav"] = moving;
+        int pinnedReads = 0, headReads = 0;
+        handler = req =>
+        {
+            if (req.Headers.Range == null) return Task.FromResult(Json(moving));
+            Assert.Equal("bytes=0-2", req.Headers.Range.ToString());
+            if (req.RequestUri!.AbsolutePath == "/drive/v3/files/head")
+                headReads++;
+            else
+            {
+                Assert.Equal("/drive/v3/files/pinned/revisions/" + Revision, req.RequestUri.AbsolutePath);
+                if (++pinnedReads == 2)
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([1, 2, 3]) });
+            }
+            var reply = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new StuckReceipt()) };
+            reply.Content.Headers.ContentLength = 3;
+            return Task.FromResult(reply);
+        };
+        await using var head = await drive.OpenRangeAsync("moving.wav", 0, 3);
+        await using var pinned = await drive.OpenRangeAsync("still.wav", 0, 3);
+        // Run the real silence deadlines in parallel. Windows reads synchronously.
+        var failed = Assert.ThrowsAsync<IOException>(() => head.CopyToAsync(Stream.Null));
+        var bytes = new byte[3];
+        var hydrated = Task.Run(() => pinned.ReadExactly(bytes));
+        await Task.WhenAll(failed, hydrated).WaitAsync(TimeSpan.FromSeconds(55));
+        Assert.Equal(new byte[] { 1, 2, 3 }, bytes);
+        Assert.Equal(2, pinnedReads);
+        Assert.Equal(1, headReads);
+        Assert.Equal(3, drive.BytesFetched);
+    }
+
+    [Fact]
+    public async Task CancelledDownloadDoesNotResumeBlockedBody()
+    {
+        using var drive = Drive(false);
+        entries["clip.wav"] = FileRow("media", "clip.wav", 10);
+        int downloads = 0;
+        handler = _ =>
+        {
+            downloads++;
+            var reply = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new StuckReceipt()) };
+            reply.Content.Headers.ContentLength = 10;
+            return Task.FromResult(reply);
+        };
+        await using var stream = await drive.OpenRangeAsync("clip.wav", 0, -1);
+        using var cancel = new CancellationTokenSource();
+        var read = stream.ReadAsync(new byte[10], cancel.Token).AsTask();
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(1, downloads);
+        Assert.Equal(0, drive.BytesFetched);
+    }
+
     [Fact]
     public async Task ReadOnlyRevisionRangeRejectsUnalignedReply()
     {
@@ -1711,10 +1839,10 @@ public sealed class KittyGoogleTests : IDisposable
         Assert.Empty(Directory.EnumerateFiles(folder, "*.part"));
     }
 
-    private sealed class BrokenReceipt : MemoryStream
+    private sealed class BrokenReceipt(bool reset) : MemoryStream
     {
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-            => ValueTask.FromException<int>(new HttpIOException(HttpRequestError.ResponseEnded));
+            => ValueTask.FromException<int>(reset ? new IOException("Connection reset") : new HttpIOException(HttpRequestError.ResponseEnded));
     }
 
     private sealed class StuckReceipt : MemoryStream
@@ -1740,9 +1868,10 @@ public sealed class KittyGoogleTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ResumeAtPartialChunkThenRecoverTruncatedFinalReceiptWithoutReplaying(bool inMemory)
+    [InlineData(false, "short")]
+    [InlineData(true, "short")]
+    [InlineData(true, "reset")]
+    public async Task ResumeAtPartialChunkThenRecoverTruncatedFinalReceiptWithoutReplaying(bool inMemory, string failure)
     {
         const int accepted = 1024 * 1024;
         const string name = "resume.bin";
@@ -1777,7 +1906,7 @@ public sealed class KittyGoogleTests : IDisposable
                 case 4:
                     Assert.Equal(accepted, range.From);
                     Assert.True(bytes.AsSpan(accepted).SequenceEqual(body));
-                    return new(HttpStatusCode.OK) { Content = new StreamContent(new BrokenReceipt()) };
+                    return new(HttpStatusCode.OK) { Content = new StreamContent(new BrokenReceipt(failure == "reset")) };
                 default:
                     Assert.Equal(5, requests);
                     Assert.Empty(body);
@@ -1788,6 +1917,112 @@ public sealed class KittyGoogleTests : IDisposable
         };
         await drive.UploadFileAsync("", "", file);
         Assert.Equal(5, requests);
+    }
+
+    [Fact]
+    public async Task TruncatedSocketReceiptQueriesSameUploadWithoutReplayingFinalPut()
+    {
+        const string name = "recording.bin";
+        var file = Path.Combine(temp, name);
+        var bytes = new byte[GoogleDrive.ChunkSize + 1937];
+        new Random(145).NextBytes(bytes);
+        await File.WriteAllBytesAsync(file, bytes);
+        var received = new byte[bytes.Length];
+        var session = new Uri(DriveTransport.Upload + "?upload_id=local");
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var local = new HttpClient(new ProxySettings(ProxyMode.Direct).CreateHandler());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = deadline.Token;
+        int puts = 0;
+        handler = async req =>
+        {
+            if (req.Method == HttpMethod.Post)
+            {
+                Assert.Equal(1, writes);
+                return new(HttpStatusCode.OK) { Headers = { Location = session } };
+            }
+            Assert.Equal(HttpMethod.Put, req.Method);
+            Assert.Equal(session, req.RequestUri);
+            Assert.True(++puts <= 4);
+            // Send only the production content and its headers to loopback.
+            using var put = new HttpRequestMessage(HttpMethod.Put, $"http://{listener.LocalEndpoint}/session")
+                { Content = req.Content };
+            var response = local.SendAsync(put, HttpCompletionOption.ResponseHeadersRead, ct);
+            using var peer = await listener.AcceptTcpClientAsync(ct);
+            using var stream = peer.GetStream();
+            var header = new byte[4096];
+            int used = 0;
+            do
+            {
+                await stream.ReadExactlyAsync(header.AsMemory(used++, 1), ct);
+            } while (!header.AsSpan(0, used).EndsWith("\r\n\r\n"u8));
+            var text = Encoding.ASCII.GetString(header, 0, used);
+            int from = puts == 1 ? 0 : GoogleDrive.ChunkSize;
+            int count = puts switch { 1 => GoogleDrive.ChunkSize, 2 => bytes.Length - from, _ => 0 };
+            var range = count == 0 ? "*" : $"{from}-{from + count - 1}";
+            Assert.Contains($"Content-Range: bytes {range}/{bytes.Length}\r\n", text, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains($"Content-Length: {count}\r\n", text, StringComparison.OrdinalIgnoreCase);
+            await stream.ReadExactlyAsync(received.AsMemory(from, count), ct);
+            string reply;
+            if (puts == 1)
+                reply = $"308 Resume Incomplete\r\nConnection: close\r\nRange: bytes=0-{count - 1}\r\nContent-Length: 0\r\n\r\n";
+            else if (puts is 2 or 3)
+            {
+                Assert.True(bytes.AsSpan().SequenceEqual(received));
+                // The final bytes are durable but closing a lengthless HTTP/1.1
+                // response mid-JSON surfaces as a parser error, not HttpIOException.
+                reply = "200 OK\r\nConnection: close\r\n\r\n{\"id\":";
+            }
+            else
+            {
+                var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(received));
+                var json = JsonSerializer.Serialize(FileRow("committed", name, received.Length, digest: digest));
+                reply = $"200 OK\r\nConnection: close\r\nContent-Length: {json.Length}\r\n\r\n{json}";
+            }
+            await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 " + reply), ct);
+            return await response;
+        };
+        var db = Path.Combine(temp, "socket.db");
+        var store = new OpenCfDrive.Core.Storage.SqliteMetadataStore(db);
+        store.Initialize();
+        try
+        {
+            using var drive = Drive();
+            drive.Bind(store);
+            await drive.UploadFileAsync("", "", file, ct);
+            Assert.Equal(5, writes); // Final receipt and first empty probe both broke; only the second probe succeeded.
+            Assert.Equal("committed", store.ObjectAt(name));
+        }
+        finally { OpenCfDrive.Core.Storage.SqliteMetadataStore.Delete(db); }
+    }
+
+    [Fact]
+    public async Task RepeatedlyTruncatedReceiptsStopAfterSevenProbes()
+    {
+        using var drive = Drive();
+        var file = Path.Combine(temp, "bounded.bin");
+        await File.WriteAllBytesAsync(file, new byte[GoogleDrive.MultipartLimit + 1]);
+        var session = new Uri(DriveTransport.Upload + "?upload_id=bounded");
+        int puts = 0;
+        handler = req =>
+        {
+            if (req.Method == HttpMethod.Post)
+            {
+                Assert.Equal(1, writes);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Headers = { Location = session } });
+            }
+            Assert.Equal(HttpMethod.Put, req.Method);
+            Assert.Equal(session, req.RequestUri);
+            Assert.True(++puts <= 8);
+            Assert.Equal(puts == 1, req.Content!.Headers.ContentRange!.From.HasValue);
+            var truncated = new StringContent("{\"id\":");
+            truncated.Headers.ContentLength = null;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = truncated });
+        };
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        await Assert.ThrowsAsync<HttpRequestException>(() => drive.UploadFileAsync("", "", file, deadline.Token));
+        Assert.Equal(8, puts);
     }
 
     [Fact]

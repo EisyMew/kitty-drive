@@ -6170,8 +6170,12 @@ public sealed class CloudSyncEngine : IAsyncDisposable, ILocalSide
         _applyGate.Release();
         _keptVersions.Clear();
 
-        _connection?.Dispose();
-        _connection = null;
+        if (_connection != null)
+        {
+            await _connection.StopListingsAsync().ConfigureAwait(false);
+            _connection.Dispose();
+            _connection = null;
+        }
 
         _server?.Dispose();
         _server = null;

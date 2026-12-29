@@ -65,18 +65,34 @@ public readonly record struct LocalFileVersion(long FileId, long Length, DateTim
     internal static bool ReadBasic(SafeFileHandle handle, out BasicInfo info) =>
         GetFileInformationByHandleEx(handle, 0, out info, Marshal.SizeOf<BasicInfo>());
 
-    // The intake walk is inspecting an ordinary local file, never the
-    // target of a substituted symlink or a foreign cloud placeholder.
-    internal static SafeFileHandle OpenForIntake(string path, bool read, out LocalFileVersion? version)
+    private static SafeFileHandle OpenWithoutFollowingLinks(string path, bool read)
     {
         const uint genericRead = 0x80000000, openReparsePoint = 0x00200000;
-        const FileAttributes forbidden = FileAttributes.ReparsePoint | FileAttributes.Directory |
-            FileAttributes.Encrypted | FileAttributes.Offline;
-        var handle = CreateFileW(path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path : @"\\?\" + path,
+        return CreateFileW(path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path : @"\\?\" + path,
             read ? genericRead : FILE_READ_ATTRIBUTES, read ? FileShare.Read : FileShare.ReadWrite | FileShare.Delete,
             IntPtr.Zero, FileMode.Open, openReparsePoint, IntPtr.Zero);
+    }
+
+    // EFS is legitimate protection for the client's own local index, but
+    // uploading a user's EFS file could expose the decrypted content.
+    internal static bool IsOrdinaryFile(FileAttributes attributes, bool forUpload)
+    {
+        const FileAttributes forbidden = FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Offline;
+        return (attributes & forbidden) == 0 && (!forUpload || (attributes & FileAttributes.Encrypted) == 0);
+    }
+
+    internal static bool IsSingleLinkMetadata(string path)
+    {
+        using var handle = OpenWithoutFollowingLinks(path, false);
+        return !handle.IsInvalid && GetFileInformationByHandle(handle, out var info) && info.NumberOfLinks == 1 &&
+            IsOrdinaryFile((FileAttributes)info.FileAttributes, forUpload: false);
+    }
+
+    internal static SafeFileHandle OpenForIntake(string path, bool read, out LocalFileVersion? version)
+    {
+        var handle = OpenWithoutFollowingLinks(path, read);
         version = !handle.IsInvalid && GetFileInformationByHandle(handle, out var info) &&
-                  ((FileAttributes)info.FileAttributes & forbidden) == 0 ? From(info) : null;
+                  IsOrdinaryFile((FileAttributes)info.FileAttributes, forUpload: true) ? From(info) : null;
         return handle;
     }
 

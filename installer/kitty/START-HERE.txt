@@ -1,8 +1,9 @@
-Kitty Drive · Windows 11 x64 · 0.2.51 预览版
+Kitty Drive · Windows 11 x64 · 0.2.52 预览版
 
 第一次打开
 
 请先完整解压，在文件夹里运行 KittyDrive.WinUI.exe。不要单独复制 EXE。
+便携版和安装版共用数据。升级前请等传输完成，从托盘退出旧版，之后不要交替使用新旧版本。
 首次启动请阅读“同步风险与免责声明”。选择退出不会启动同步。之后可从设置页重看。
 点击“体验本机同步”→“打开体验盘”。两个测试目录都在本机，无需 Google 账号。
 应用会在 Windows 资源管理器侧栏注册这个测试目录。此时显示的是本地磁盘容量。
@@ -11,6 +12,17 @@ Kitty Drive · Windows 11 x64 · 0.2.51 预览版
 在“同步保护”里可以核验已跟踪文件、查找本地未跟踪文件、保留待上传文件或另存历史版本。
 副本保存在当前 Windows 用户的本机数据目录，未额外加密，退出账号后仍保留。
 仅云端文件不会生成本地恢复副本。请保留另一份独立备份。
+
+恢复区与索引
+
+在“同步保护 → 管理空间”设置用量提醒。达到提醒值只显示标记，不会自动清理。
+选好时间范围，点“预览清单”。每次最多清理 100 条旧版本，确认后无法撤销。
+每个原路径的最新版本和未上传、已删除、被替换的副本都会保留。
+若有副本损坏，本批会停止。可以点“预览其余版本”，重新核对清单再决定。
+
+连接提示无法读取本地索引时，到“同步保护 → 冲突与错误”中找到对应目录，点“检查备份”。
+备份通过核验后可选“还原索引”。程序保留损坏的原索引，等待你点击“继续同步”。
+这只能还原同步记录，不能恢复文件。没有可用备份时，请保留原目录和索引，勿清空重建。
 
 试一下
 
@@ -46,11 +58,19 @@ Kitty Drive · Windows 11 x64 · 0.2.51 预览版
 English
 
 Extract everything and start KittyDrive.WinUI.exe. Try the playground first.
+Portable and installed builds share your settings. Finish transfers, quit the old build from the tray
+and avoid switching back and forth between versions.
 It registers a Windows Cloud Files folder backed by a separate folder on this PC.
 Open a file in Explorer, choose Free up space, then reopen it. Try Always keep on this device.
 Edit My notes.txt, then open Connection → Simulated cloud to check the other copy.
 Check pending deletions in Sync protection. Use Connection → Disconnect when finished.
 Minimize the window if the notification area is unavailable. Keep the app running for on-demand reads.
+
+Open Sync protection → Manage space to set a reminder or preview up to 100 older versions at a time.
+Cleanup requires confirmation. It keeps the latest version at each path and all unsent, deleted and
+replaced copies. If a damaged copy blocks cleanup, preview the remaining items and review the new list.
+If a local index cannot open, choose Check backup in Sync protection. Restoring a verified index recovers
+sync records, not files. Select Resume when ready. Keep the folder and index if no backup is available.
 
 Live Google Drive read, write and trash recovery checks used isolated samples only. Use a disposable test folder first.
 Back up files, remove the original provider's folder association and exclude whole vaults.

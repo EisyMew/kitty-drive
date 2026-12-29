@@ -16,6 +16,8 @@ public sealed class PlaygroundFolder
     internal string Marker => Path.Combine(Home, "root.txt");
     // Older markers did not rule out queued writes and retries.
     internal string CleanPause => Path.Combine(Home, "paused-clean-v3.txt");
+    // A restored folder may remain stopped while its primary drive runs.
+    internal string RepairPause => Path.Combine(Home, "paused-after-repair.txt");
     internal string Simulator => Path.Combine(Home, "Simulator");
     public string Cloud => Path.Combine(Simulator, "Cloud");
     public DriveSession? Session { get; internal set; }
@@ -160,7 +162,7 @@ public sealed partial class Workspace
         var options = new SessionOptions(root, "Kitty Drive · " + Path.GetFileName(root),
             Path.Combine(folder.Home, "Data"), [], 1) { Translate = Translate, RecoveryHome = Path.Combine(Home, "Recovery") };
         var backend = new LabBackend(folder.Simulator, new DrivePolicy([], 1));
-        try { folder.Session = await DriveSession.StartAsync(options, backend, plan, ct: ct).ConfigureAwait(false); }
+        try { folder.Session = await OpenSessionAsync(options, backend, plan, ct).ConfigureAwait(false); }
         catch { backend.Dispose(); throw; }
         try
         {

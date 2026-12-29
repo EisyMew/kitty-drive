@@ -22,7 +22,7 @@ if (-not $TestDirectory) { $TestDirectory = Join-Path $repo 'artifacts/acceptanc
 $session = [IO.Directory]::CreateDirectory((Join-Path $TestDirectory ([guid]::NewGuid().ToString('N')))).FullName
 $classes = @(
     'Kitty', 'CloudNamespacePlanningTests', 'ConflictCopiesTests', 'DownloadVersionTests',
-    'FileVersionsTests', 'FolderPollScheduleTests', 'HoldsLocalFilesTests', 'ItemStatesTests',
+    'FetchPlaceholdersContractTest', 'FileVersionsTests', 'FolderPollScheduleTests', 'HoldsLocalFilesTests', 'ItemStatesTests',
     'KeptVersionsTests', 'LocalChangePlannerTests', 'LocalDeleteTests', 'ServerChangesTests',
     'ServerConnectionTests', 'ServerNamesTests', 'ShownFoldersTests', 'SqliteMetadataStoreTests',
     'SyncSchedulerTests', 'UnreportedRenamesTests', 'UnsettledConflictsTests', 'CfInteropLayoutTests',

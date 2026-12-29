@@ -10,7 +10,7 @@ public sealed class SqliteMetadataStore
     private readonly string _dbPath;
     private readonly string _connectionString;
 
-    private static string ConnectionString(string path)
+    internal static string ConnectionString(string path)
     {
         var options = new SqliteConnectionStringBuilder { DataSource = path };
         // Leave space for WAL, SHM and journal suffixes. Use the same VFS for pool release.

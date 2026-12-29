@@ -83,6 +83,36 @@ public sealed class SyncRootConnection : IDisposable
 
     /// <summary>Listings Windows stopped waiting for, which go on (see <see cref="ListingLimit"/>).</summary>
     private readonly ConcurrentDictionary<string, RunningListing> _stillListing = new(StringComparer.OrdinalIgnoreCase);
+    // The native request, its remote operation and a late delivery can
+    // outlive each other. All three may access the local index or placeholders.
+    private readonly CancellationTokenSource _listingStop = new();
+    private readonly TaskCompletionSource _listingsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _activeListings;
+
+    private bool EnterListing()
+    {
+        lock (_listingsDrained)
+        {
+            if (_listingStop.IsCancellationRequested) return false;
+            _activeListings++;
+            return true;
+        }
+    }
+
+    private void ExitListing()
+    {
+        lock (_listingsDrained)
+            if (--_activeListings == 0 && _listingStop.IsCancellationRequested)
+                _listingsDrained.TrySetResult();
+    }
+
+    internal async Task StopListingsAsync()
+    {
+        await _listingStop.CancelAsync().ConfigureAwait(false);
+        lock (_listingsDrained)
+            if (_activeListings == 0) return;
+        await _listingsDrained.Task.ConfigureAwait(false);
+    }
 
     private readonly Action<string> _folderChanged;
     private readonly CloudPlaceholderService _placeholders = new();
@@ -918,9 +948,15 @@ public sealed class SyncRootConnection : IDisposable
         // always be completed: an unanswered request blocks the shell for the
         // 60 s cfapi timeout.
         CF_CALLBACK_INFO info = default;
+        bool entered = EnterListing();
         try
         {
             info = Marshal.PtrToStructure<CF_CALLBACK_INFO>(callbackInfoPtr);
+            if (!entered)
+            {
+                TransferPlaceholders(info, [], StatusUnsuccessful, populated: false);
+                return;
+            }
             var normalized = Marshal.PtrToStringUni(info.NormalizedPath) ?? string.Empty;
             var directory = ResolveDirectory(info);
 
@@ -941,6 +977,11 @@ public sealed class SyncRootConnection : IDisposable
             var localDirectory = normalized.Length == 0 ? _syncRootPath : ToLocalPath(normalized);
             using var request = new FolderRequest(this, localDirectory);
             var (entries, listed, notListed, fromDisk) = ListCoalesced(directory, localDirectory, requester);
+            if (_listingStop.IsCancellationRequested)
+            {
+                TransferPlaceholders(info, [], StatusUnsuccessful, populated: false);
+                return;
+            }
 
             // Offline, or a listing that failed: a folder that was listed
             // before is marked populated again and shows what is already on
@@ -991,6 +1032,7 @@ public sealed class SyncRootConnection : IDisposable
                 // ignored: never throw across the native boundary
             }
         }
+        finally { if (entered) ExitListing(); }
     }
 
     /// <summary>
@@ -1074,6 +1116,10 @@ public sealed class SyncRootConnection : IDisposable
                 _listedOk[directory] = _time.GetUtcNow();
                 return (listing.Entries, true, null, false);
             }
+            catch (OperationCanceledException) when (_listingStop.IsCancellationRequested)
+            {
+                return ([], false, "stopping", false);
+            }
             catch (Exception ex)
             {
                 var reason = ex.Message;
@@ -1118,11 +1164,19 @@ public sealed class SyncRootConnection : IDisposable
     /// </summary>
     private Task<DirectoryListing?> StartListing(string directory, string localDirectory)
     {
-        Task<DirectoryListing?> List(CancellationToken cancellationToken) =>
-            _listDirectory!(directory, localDirectory, cancellationToken);
+        async Task<DirectoryListing?> List(CancellationToken cancellationToken)
+        {
+            if (!EnterListing()) return null;
+            try
+            {
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _listingStop.Token);
+                return await _listDirectory!(directory, localDirectory, linked.Token).ConfigureAwait(false);
+            }
+            finally { ExitListing(); }
+        }
 
         return _server is { } server
-            ? server.RunAsync(List, BackgroundListingLimit, $"the listing of '{directory}'")
+            ? server.RunAsync(List, BackgroundListingLimit, $"the listing of '{directory}'", _listingStop.Token)
             : ListWithoutServerCheckAsync();
 
         async Task<DirectoryListing?> ListWithoutServerCheckAsync()
@@ -1166,7 +1220,7 @@ public sealed class SyncRootConnection : IDisposable
         }
 
         _stillListing.TryRemove(new KeyValuePair<string, RunningListing>(directory, running));
-        if (!running.TakeIfNobodyWaits() || !_connected)
+        if (!running.TakeIfNobodyWaits() || !_connected || !EnterListing())
         {
             return;
         }
@@ -1213,6 +1267,7 @@ public sealed class SyncRootConnection : IDisposable
             _log?.Invoke($"Handing out the listing of '{directory}' failed: {ex.Message}");
             _problem?.Invoke($"Handing out the listing of '{directory}' failed, so it shows only what is on this PC: {ex.Message}");
         }
+        finally { ExitListing(); }
     }
 
     /// <summary>

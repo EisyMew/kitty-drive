@@ -173,7 +173,7 @@ public sealed partial class RecoveryStore
             {
                 Directory.CreateDirectory(root);
                 CheckDirectory(root);
-                RequireSpace(version.Length);
+                RequireSpace(root, version.Length);
                 var name = Path.Combine(root, Guid.NewGuid().ToString("N") + ".part");
                 var staged = CreateImage(name);
                 image = staged;

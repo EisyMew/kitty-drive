@@ -355,6 +355,22 @@ public class FetchPlaceholdersContractTest(ITestOutputHelper output)
         }
     }
 
+    [SkippableFact]
+    public async Task ClosingCancelsPendingListingBeforeWindowsTimesOut()
+    {
+        Skip.IfNot(Prerequisites.CloudFilesAvailable, Prerequisites.CloudFilesReason);
+        using var folder = new SlowFolder(this);
+        var opened = await folder.OpenAndCheckAsync();
+        await folder.ListingGetsFiveMinutesAsync();
+        // No reply from the remote and no manual clock tick to trigger a timeout.
+        await folder.Connection.StopListingsAsync().WaitAsync(Wait);
+        Assert.Null(await opened.WaitAsync(Wait));
+        Assert.False(folder.Problem.IsCompleted);
+        folder.Answer("late.txt");
+        Assert.True(folder.Partial);
+        Assert.Empty(folder.Told);
+    }
+
     /// <summary>
     /// Issue #33: a folder whose listing takes the server more than 10 s is
     /// not shown empty while the server answers. After 10 s the server is

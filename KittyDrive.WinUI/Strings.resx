@@ -335,7 +335,7 @@
   <data name="RestoreInfo" xml:space="preserve"><value>Choose a version and a folder outside synced locations. Restored data is verified. Existing files are never replaced.</value></data>
   <data name="RestoreCopy" xml:space="preserve"><value>Save a copy</value></data>
   <data name="RecoveryFull" xml:space="preserve"><value>Free space on the recovery drive and retry.</value></data>
-  <data name="RecoveryCorrupt" xml:space="preserve"><value>Copy verification failed. No file was restored.</value></data>
+  <data name="RecoveryCorrupt" xml:space="preserve"><value>Stopped because a copy failed verification. Keep the original and any other usable versions.</value></data>
   <data name="BulkWrites" xml:space="preserve"><value>Bulk cloud replacement · {0:N0} files</value></data>
   <data name="WriteWarning" xml:space="preserve"><value>At least 32 existing files changed within one minute. Check that you made these edits. If unexpected, cancel and pause sync. Approval applies only to this batch.</value></data>
   <data name="LogoutRecoveryError" xml:space="preserve"><value>Signed out. Some queued files could not be copied. Check the originals and available disk space.</value></data>
@@ -344,4 +344,48 @@
   <data name="AuditUnknown" xml:space="preserve"><value>Unverified</value></data>
   <data name="AuditDifferent" xml:space="preserve"><value>Different content</value></data>
   <data name="UploadBatch" xml:space="preserve"><value>Current upload batch · {0:N0} of {1:N0} files confirmed · {2} of about {3}</value></data>
+  <data name="ManageSpace" xml:space="preserve"><value>Manage space</value></data>
+  <data name="RecoveryEstimate" xml:space="preserve"><value>{0:N0} entries · Estimated size: {1}</value></data>
+  <data name="RecoveryUsage" xml:space="preserve"><value>{0:N0} entries · {1} in recovery copies</value></data>
+  <data name="StorageUnavailable" xml:space="preserve"><value>Recovery usage unavailable</value></data>
+  <data name="StorageReminder" xml:space="preserve"><value>Storage reminder</value></data>
+  <data name="StorageReminderHelp" xml:space="preserve"><value>Show a badge on Sync protection at this size. Copies are never deleted automatically.</value></data>
+  <data name="StorageReminderReached" xml:space="preserve"><value>{0} reminder reached</value></data>
+  <data name="NoReminder" xml:space="preserve"><value>Off</value></data>
+  <data name="OldVersions" xml:space="preserve"><value>Clean up old versions</value></data>
+  <data name="CleanupRule" xml:space="preserve"><value>Keep the latest version at each path and all unsent, deleted and replaced copies.</value></data>
+  <data name="OlderThan" xml:space="preserve"><value>Older than {0} days</value></data>
+  <data name="AllOldVersions" xml:space="preserve"><value>All older versions</value></data>
+  <data name="PreviewCleanup" xml:space="preserve"><value>Preview cleanup</value></data>
+  <data name="NothingToClean" xml:space="preserve"><value>No older versions qualify for this time range.</value></data>
+  <data name="CleanupTitle" xml:space="preserve"><value>Clean up recovery copies?</value></data>
+  <data name="CleanupSummary" xml:space="preserve"><value>Remove {0:N0} older entries and free about {1}. Shared content is counted once.</value></data>
+  <data name="CleanupMore" xml:space="preserve"><value>{0:N0} entries qualify. Only the oldest entries listed below will be removed.</value></data>
+  <data name="CleanupPending" xml:space="preserve"><value>Also retry releasing {0:N0} files you approved earlier.</value></data>
+  <data name="CleanupConfirm" xml:space="preserve"><value>This cannot be undone. Files in synced folders and in the cloud stay unchanged.</value></data>
+  <data name="CleanupApply" xml:space="preserve"><value>Clean up</value></data>
+  <data name="CleanupWorking" xml:space="preserve"><value>Verifying and removing older versions…</value></data>
+  <data name="CleanupDone" xml:space="preserve"><value>Removed {0:N0} older entries and freed {1}.</value></data>
+  <data name="CleanupLeft" xml:space="preserve"><value>{0:N0} files are pending. Preview and confirm again later.</value></data>
+  <data name="RecoveryChanged" xml:space="preserve"><value>Recovery contents changed. Preview the list again.</value></data>
+  <data name="CheckingRecovery" xml:space="preserve"><value>Checking recovery copies…</value></data>
+  <data name="CleanupUnavailable" xml:space="preserve"><value>Could not access recovery storage. Close any apps using the copies, check free space and folder permissions, then preview again.</value></data>
+  <data name="CleanupStopped" xml:space="preserve"><value>Cleanup stopped</value></data>
+  <data name="CleanupBlocked" xml:space="preserve"><value>A recovery copy is missing or damaged. No entries in this batch were removed. Keep your originals and other copies.</value></data>
+  <data name="CleanupSkipped" xml:space="preserve"><value>All versions at the listed paths will be kept. Affected paths: {0:N0}.</value></data>
+  <data name="FirstPaths" xml:space="preserve"><value>Showing the first {0:N0} paths.</value></data>
+  <data name="CleanupSkippedPending" xml:space="preserve"><value>Skipping {0:N0} pending files as well.</value></data>
+  <data name="PreviewRemaining" xml:space="preserve"><value>Preview remaining items</value></data>
+  <data name="IndexFailed" xml:space="preserve"><value>A sync folder could not open its local index. Check for a backup in Sync protection.</value></data>
+  <data name="IndexProblem" xml:space="preserve"><value>Local index unavailable</value></data>
+  <data name="CheckIndex" xml:space="preserve"><value>Check backup</value></data>
+  <data name="FolderStopped" xml:space="preserve"><value>Sync has not started for this folder</value></data>
+  <data name="CheckingIndex" xml:space="preserve"><value>Checking the index backup…</value></data>
+  <data name="RepairingIndex" xml:space="preserve"><value>Restoring the local index…</value></data>
+  <data name="RestoreIndex" xml:space="preserve"><value>Restore index</value></data>
+  <data name="IndexConfirm" xml:space="preserve"><value>{0}&#10;&#10;Restore this folder’s index from the last clean shutdown. The existing index will be set aside if present.&#10;&#10;Only sync records will be restored. This does not restore files or start syncing.</value></data>
+  <data name="IndexRestored" xml:space="preserve"><value>Index restored</value></data>
+  <data name="IndexRestoredInfo" xml:space="preserve"><value>The original index or a note documenting its absence is in:&#10;{0}&#10;&#10;Resume sync to check local and remote changes.</value></data>
+  <data name="IndexUnavailable" xml:space="preserve"><value>There is no safe backup or the index changed. Keep the original folder and index. Do not reset them.</value></data>
+  <data name="IndexBusy" xml:space="preserve"><value>The index is busy or inaccessible. Check disk space and permissions, close other instances and retry.</value></data>
 </root>

@@ -140,7 +140,7 @@ public sealed partial class MainWindow
         bool busy = operation != null;
         bool working = live != null && (activity.Busy || activity.Looking || busy);
         var primaryStatus = drive == null ? "Welcome"
-            : live == null ? busy ? "Starting" : "Paused"
+            : live == null ? busy ? "Starting" : model.IndexProblems.Any(p => p.Root == drive.Root) ? "NeedsHelp" : "Paused"
             : pending ? "ReviewNeeded"
             : issue == "RenewGrant" ? "NeedsHelp"
             : !live.Engine.IsOnline || issue == "Offline" ? "Offline"
@@ -180,6 +180,7 @@ public sealed partial class MainWindow
         StatusText.Text = drive == null ? T("WelcomeText") : status switch
         {
             "Offline" => T("OfflineHelp"), "Paused" => T("PausedHelp"),
+            "NeedsHelp" when model.IndexProblems.Count > 0 => T("IndexFailed"),
             "NeedsHelp" when issue != null => T(issue),
             "NeedsHelp" or "ReviewNeeded" => T("OpenProtection"),
             _ => T("DriveDetails", drive.Demo ? "Kitty Drive" : drive.Label, tracked)
@@ -250,7 +251,9 @@ public sealed partial class MainWindow
         tray?.Update(drive == null ? T("NotConnected") : currentLabel, SpaceFree.Text, drive != null, live != null, busy);
         bool skippedNames = live?.Backend is KittyDrive.Sync.DriveBackend { OmittedCount: > 0 } ||
             model.Companions.Any(f => f.Session?.Backend is KittyDrive.Sync.DriveBackend { OmittedCount: > 0 });
-        SafetyTab.InfoBadge = skippedNames || pending || issue != null || activity.Conflicts + activity.Failing > 0
+        SafetyTab.InfoBadge = skippedNames || status == "ReviewNeeded" || model.IndexProblems.Count > 0 ||
+            (live != null && model.Companions.Any(f => f.Session == null)) ||
+            RecoveryReminderDue || issue != null || activity.Conflicts + activity.Failing > 0
             ? SafetyTab.InfoBadge ?? new InfoBadge() : null;
         if (force)
         {

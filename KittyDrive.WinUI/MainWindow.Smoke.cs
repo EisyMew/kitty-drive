@@ -264,10 +264,10 @@ public sealed partial class MainWindow
             var safety = await Task.Run(() => model.InspectFilesAsync(default));
             Check(safety.Roots > 0 && safety.Checked > 0, "Recovery report");
             var audit = ShowAuditAsync(safety);
-            await CloseReportAsync("audit");
+            await SelectDialogButtonAsync("Close", "audit");
             Check(!await audit && !dialogOpen, "Audit report dismissed");
             var picker = PickVersionAsync(model.Recovery);
-            await CloseReportAsync("history");
+            await SelectDialogButtonAsync("Close");
             Check(await picker == null && !dialogOpen, "History cancelled without a write");
             TraceTest("Integrity report and file history dialog OK");
             Navigation.SelectedItem = DriveTab;
@@ -356,12 +356,26 @@ public sealed partial class MainWindow
                     Left(SafetyPage) + SafetyPage.ActualWidth <= Shell.ActualWidth - 30,
                     $"Safety page and header aligned at {width}");
             }
+            var stateFile = model.Session!.Options.StateFile;
+            var revisions = Path.Combine(root, "revision-example.txt");
+            await File.WriteAllTextAsync(revisions, "initial draft");
+            model.Session.Policy.SaveRevision(revisions);
+            await File.WriteAllTextAsync(revisions, "latest draft");
+            model.Session.Policy.SaveRevision(revisions);
+            var damaged = Path.Combine(root, "damaged-example.txt");
+            await File.WriteAllTextAsync(damaged, "keep this older copy");
+            model.Session.Policy.SaveRevision(damaged);
+            await File.WriteAllTextAsync(damaged, "content for the damaged copy");
+            model.Session.Policy.SaveRevision(damaged);
+            await SyncAsync();
             Navigation.SelectedItem = HomeTab;
             await ToggleAsync();
             Check(model.Session == null && model.Profile!.Paused && DrivePolicy.Registered(root), "Pause");
             Check(changes > 0 && statusSource.GetStatusUI().ProviderState == Windows.Storage.Provider.StorageProviderState.Paused,
                 "Status change on pause");
             await CaptureAsync("pause");
+            await CheckStorageInWindowAsync(stateFile, revisions, damaged);
+            Navigation.SelectedItem = HomeTab;
             await ToggleAsync();
             Check(model.Session != null && !model.Profile!.Paused, "Resume");
             Languages.SelectedIndex = 2;
@@ -370,6 +384,10 @@ public sealed partial class MainWindow
                 (int)(615 * GetDpiForWindow(handle) / 96)));
             Navigation.IsPaneOpen = false;
             await CaptureAsync("compact");
+            Navigation.SelectedItem = SafetyTab;
+            ManageRecoveryClick(ManageRecovery, new RoutedEventArgs());
+            await ReadRecoveryUsageAsync();
+            await CaptureAsync("storage-en-compact");
             TraceTest($"Lab, 4MiB hydration, quota, pause and resume OK. Storyboards started={motion.Started}");
             Check(!File.Exists(Path.Combine(model.Home, "action-failure.txt")), "No UI errors");
             Environment.ExitCode = 0;
@@ -491,25 +509,95 @@ public sealed partial class MainWindow
         TraceTest("WinUI review dialog: cancel preserves file, approve removes only test placeholder");
     }
 
-    private async Task CloseReportAsync(string name)
+    private async Task CheckStorageInWindowAsync(string stateFile, string revisions, string damaged)
     {
-        Button? closeRecovery = null;
-        for (int i = 0; i < 50 && closeRecovery == null; ++i)
+        if (!Intake.Under(stateFile, model.Home) || !Intake.Under(damaged, model.Home) ||
+            model.Session != null || model.Profile is not { Demo: true })
+            throw new InvalidOperationException("Expected a stopped test root");
+        Navigation.SelectedItem = SafetyTab;
+        ManageRecoveryClick(ManageRecovery, new RoutedEventArgs());
+        CleanupAge.SelectedIndex = HistoryDays.Length - 1;
+        await ReadRecoveryUsageAsync();
+        if (recoveryUsage is not { TotalCopies: >= 4, StoredBytes: > 0 } usage)
+            throw new InvalidOperationException("Usage unavailable");
+        // Exercise the exact boundary with the real small test copies.
+        model.SetRecoveryReminder(usage.StoredBytes);
+        Render();
+        if (SafetyTab.InfoBadge == null || !RecoveryUsageText.Text.Contains(T("StorageReminderReached", Bytes(usage.StoredBytes))))
+            throw new InvalidOperationException("Missing storage reminder at threshold");
+        StorageThreshold.SelectedIndex = 2;
+        if (model.Settings.RecoveryReminderBytes != 5L << 30 || SafetyTab.InfoBadge != null ||
+            RecoveryUsageText.Text != T("RecoveryEstimate", usage.TotalCopies, Bytes(usage.StoredBytes)))
+            throw new InvalidOperationException("Storage reminder did not clear below threshold");
+        await CaptureAsync("storage");
+        foreach (bool apply in new[] { false, true })
+        {
+            if (apply)
+            {
+                var latest = model.Recovery.List(kind: CopyKind.Revision).First(c => c.Original == damaged);
+                File.WriteAllText(Path.Combine(model.Home, "Recovery", latest.Digest + ".bin"), "bad");
+            }
+            var cleanup = CleanupHistoryAsync();
+            await SelectDialogButtonAsync(apply ? "CleanupApply" : "Cancel", apply ? null : "cleanup");
+            if (apply)
+            {
+                await SelectDialogButtonAsync("PreviewRemaining", "cleanup-blocked");
+                if (model.Recovery.List(kind: CopyKind.Revision).Count(c => c.Original == revisions) != 2)
+                    throw new InvalidOperationException("Blocked batch removed a revision");
+                await SelectDialogButtonAsync("CleanupApply", "cleanup-remaining");
+                await SelectDialogButtonAsync("Close");
+            }
+            await cleanup;
+            var versions = model.Recovery.List(kind: CopyKind.Revision).Where(c => c.Original == revisions).ToArray();
+            if (versions.Length != (apply ? 1 : 2) || versions[0].Size != "latest draft".Length)
+                throw new InvalidOperationException("Unexpected cleanup result");
+        }
+        if (model.Recovery.List(kind: CopyKind.Revision).Count(c => c.Original == damaged) != 2)
+            throw new InvalidOperationException("Damaged path lost a revision");
+        TraceTest("Storage reminder, cleanup cancellation, blocked path, fresh confirmation and latest copy OK");
+        ManageRecoveryClick(ManageRecovery, new RoutedEventArgs());
+
+        // This is the isolated demo database created by this test, never a user profile.
+        File.WriteAllText(stateFile, "damaged");
+        try { await Task.Run(() => model.ResumeAsync(default)); }
+        catch (KittyDrive.Sync.DriveException ex) when (ex.Code == "IndexFailed") { }
+        var problem = model.IndexProblems.Single();
+        Render(force: true);
+        if (currentLabel != T("NeedsHelp") || !Descendants(ProblemRows).OfType<Button>().Any(b => b.Content as string == T("CheckIndex")))
+            throw new InvalidOperationException("Missing repair action");
+        await CaptureAsync("index-failure");
+        var cancel = RepairIndexAsync(problem);
+        await SelectDialogButtonAsync("Cancel", "index-confirm");
+        await cancel;
+        if (File.ReadAllText(stateFile) != "damaged") throw new InvalidOperationException("Restore without approval");
+        var restore = RepairIndexAsync(problem);
+        await SelectDialogButtonAsync("RestoreIndex");
+        await SelectDialogButtonAsync("Cancel");
+        await restore;
+        if (model.IndexProblems.Count != 0 || model.Session != null || model.Profile.Paused == false)
+            throw new InvalidOperationException("Restore started a session");
+        TraceTest("Index failure, explicit confirmation and manual resume boundary OK");
+    }
+
+    private async Task SelectDialogButtonAsync(string action, string? capture = null)
+    {
+        Button? choice = null;
+        for (int i = 0; i < 75 && choice == null; ++i)
         {
             await Task.Delay(80);
-            closeRecovery = VisualTreeHelper.GetOpenPopupsForXamlRoot(Shell.XamlRoot)
+            choice = VisualTreeHelper.GetOpenPopupsForXamlRoot(Shell.XamlRoot)
                 .Where(p => p.Child != null).SelectMany(p => Descendants(p.Child))
-                .OfType<Button>().FirstOrDefault(b => b.Content as string == T("Close"));
+                .OfType<Button>().FirstOrDefault(b => b.Content as string == T(action));
         }
-        if (closeRecovery == null) throw new InvalidOperationException("Report unavailable: " + name);
+        if (choice == null) throw new InvalidOperationException("Dialog action unavailable: " + action);
         await Task.Delay(350);
-        if (name == "audit")
+        if (capture != null)
         {
             var dialog = VisualTreeHelper.GetOpenPopupsForXamlRoot(Shell.XamlRoot)
-                .Select(p => p.Child).First(p => p != null && Descendants(p).Contains(closeRecovery));
-            await CaptureAsync(name, target: dialog);
+                .Select(p => p.Child).First(p => p != null && Descendants(p).Contains(choice));
+            await CaptureAsync(capture, target: dialog);
         }
-        var closePeer = new ButtonAutomationPeer(closeRecovery);
+        var closePeer = new ButtonAutomationPeer(choice);
         ((IInvokeProvider)closePeer.GetPattern(PatternInterface.Invoke)).Invoke();
     }
 

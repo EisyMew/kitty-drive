@@ -59,8 +59,11 @@ public sealed partial class MainWindow
         var conflicts = roots.SelectMany(s => s.Issues.Conflicts.Select(c => c with { Path = Path.Combine(s.Folder, c.Path) })).ToArray();
         var failed = roots.SelectMany(s => s.Issues.Failed.Select(c => c with { Path = Path.Combine(s.Folder, c.Path) })).ToArray();
         AuditFiles.IsEnabled = ProtectFiles.IsEnabled = live != null;
+        RenderRecoveryUsage();
+        var stopped = live == null ? [] : model.Companions.Where(f => f.Session == null).ToArray();
         var key = string.Join('|', pending.Select(pair => pair.owner.Options.Folder + pair.item.Key + pair.item.Protected)) + string.Join('|', conflicts.Select(item => item.Path))
-            + string.Join('|', failed.Select(item => item.Path + item.Time)) + issue + loading + (live != null) + string.Join("|", omissions);
+            + string.Join('|', failed.Select(item => item.Path + item.Time)) + issue + loading + (live != null) + string.Join("|", omissions)
+            + string.Join('|', model.IndexProblems.Select(p => p.Root)) + string.Join('|', stopped.Select(f => f.Root));
         if (!force && previousSafety == key) return;
         previousSafety = key;
         PendingRows.Children.Clear();
@@ -76,6 +79,18 @@ public sealed partial class MainWindow
         }
         if (pending.Length == 0)
             Row(PendingRows, "\uE73E", T(live == null ? drive == null ? "StartFirst" : "Paused" : "NothingPending"), color: "StatusGreen");
+        foreach (var problem in model.IndexProblems)
+        {
+            var check = new Button { Content = T("CheckIndex"), Style = (Style)Application.Current.Resources["Touch"] };
+            check.Click += async (_, _) => await RepairIndexAsync(problem);
+            Row(ProblemRows, "\uE7BA", T("IndexProblem"), problem.Root, check, "StatusAmber", problem.Root);
+        }
+        foreach (var folder in stopped.Where(f => !model.IndexProblems.Any(p => p.Root == f.Root)))
+        {
+            var retry = new Button { Content = T("Resume"), Style = (Style)Application.Current.Resources["Touch"] };
+            retry.Click += async (_, _) => await StartConnectionsAsync(ct => model.ResumeCompanionAsync(folder, ct));
+            Row(ProblemRows, "\uE7BA", T("FolderStopped"), folder.Root, retry, "StatusAmber", folder.Root);
+        }
         foreach (var item in omissions)
             Row(ProblemRows, "\uE7BA", T("InvalidNames", item.Count), item.Label + " · " + item.Folders, color: "StatusAmber");
         foreach (var file in conflicts) Row(ProblemRows, "\uE8C8", file.Path, T("Conflict"), color: "StatusAmber");
@@ -242,9 +257,8 @@ public sealed partial class MainWindow
             if (items != null)
             {
                 var list = new ListView { ItemsSource = items.ToArray(), SelectionMode = ListViewSelectionMode.None,
-                    Height = Math.Clamp(Shell.ActualHeight - 370, 120, 320), MaxWidth = 475 };
-                ScrollViewer.SetHorizontalScrollMode(list, ScrollMode.Enabled);
-                ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Auto);
+                    ItemTemplate = (DataTemplate)Application.Current.Resources["ReviewLine"],
+                    MaxHeight = Math.Clamp(Shell.ActualHeight - 370, 120, 320), MaxWidth = 475 };
                 stack.Children.Add(list);
             }
             var dialog = new ContentDialog

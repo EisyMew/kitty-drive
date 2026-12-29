@@ -93,6 +93,8 @@ public sealed partial class MainWindow : Window
             TrayHelp.Text = T(tray is { Active: false } ? "TrayUnavailable" : "TrayHelp");
             if (!closing && tray is { Active: false } && !AppWindow.IsVisible) BringToFront();
             if (handoffPending && TryBackground()) return;
+            if ((page == 3 || model.Settings.RecoveryReminderBytes > 0) && DateTimeOffset.Now >= nextRecoveryRead)
+                _ = ReadRecoveryUsageAsync();
             await SampleAsync();
         };
         AppWindow.Changed += (_, change) =>
@@ -197,7 +199,7 @@ public sealed partial class MainWindow : Window
     private void StartSession()
     {
         poll.Start();
-        if (model.Profile is { Paused: false }) DispatcherQueue.TryEnqueue(async () => await ResumeAsync());
+        if (model.Profile is { Paused: false }) DispatcherQueue.TryEnqueue(async () => await StartConnectionsAsync(model.ResumeOnLaunchAsync));
     }
 
     private bool handoffPending;
@@ -305,6 +307,7 @@ public sealed partial class MainWindow : Window
         Scroller.ChangeView(null, 0, null, true);
         Render(force: true);
         motion.Enter(pages[page], false, direction);
+        if (page == 3) _ = ReadRecoveryUsageAsync();
         if (page == 2 && !test) _ = LoadLegacyAsync();
         if (page == 0 && quota?.Ratio != null) motion.Meter(SpaceBar, quota.Ratio.Value * 100, true);
     }
@@ -348,6 +351,7 @@ public sealed partial class MainWindow : Window
         var language = Languages.SelectedIndex switch { 1 => "zh-Hans", 2 => "en", _ => "system" };
         var theme = Themes.SelectedIndex switch { 1 => "light", 2 => "dark", _ => "system" };
         Change(language);
+        SetStorageLabels();
         Navigation.OpenPaneLength = Chinese ? 148 : 182;
         ProxyAddress.Header = T("ProxyAddressLabel");
         AutomationProperties.SetName(ProxyChoices, T("ProxyModeTitle"));

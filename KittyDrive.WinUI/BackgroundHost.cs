@@ -143,7 +143,7 @@ internal static class BackgroundHost
             var overall = DashboardStatus.Overall(primary, model.Companions);
             tray.Update(T(overall), detail, model.Profile != null, model.Session != null, busy);
         }
-        async void Execute(TrayAction action)
+        async void Execute(TrayAction action, bool onLaunch = false)
         {
             if (closing) return;
             if (busy)
@@ -171,7 +171,8 @@ internal static class BackgroundHost
                 if (action == TrayAction.Pause)
                 {
                     failed = false;
-                    if (model.Session == null) await Task.Run(() => model.ResumeAsync(stop.Token));
+                    if (onLaunch) await Task.Run(() => model.ResumeOnLaunchAsync(stop.Token));
+                    else if (model.Session == null) await Task.Run(() => model.ResumeAsync(stop.Token));
                     else await Task.Run(model.PauseAsync);
                 }
             }
@@ -187,8 +188,8 @@ internal static class BackgroundHost
                 }
             }
         }
-        dispatch = Execute;
-        if (model.Profile is { Paused: false }) Command(TrayAction.Pause);
+        dispatch = action => Execute(action);
+        if (model.Profile is { Paused: false }) queue.TryEnqueue(() => Execute(TrayAction.Pause, onLaunch: true));
         else Refresh();
         queue.RunEventLoop();
         watch.Unregister(null);

@@ -23,6 +23,18 @@ public sealed partial class MainWindow
             _ => "Error"
         };
         Message.Title = T("FailedAction");
+        Message.ActionButton = null;
+        if (reason == "IndexFailed")
+        {
+            var show = new HyperlinkButton { Content = T("Safety") };
+            show.Click += (_, _) =>
+            {
+                Message.IsOpen = false;
+                Navigation.SelectedItem = SafetyTab;
+                ProblemRows.StartBringIntoView();
+            };
+            Message.ActionButton = show;
+        }
         Message.Message = ex is FolderOverlapException overlap ? T(overlap.Code, overlap.Existing) : T(reason);
         if (reason == "Error" && ex is not FolderOverlapException)
         {
@@ -128,16 +140,16 @@ public sealed partial class MainWindow
         await SampleAsync();
     }, cancelable: true, monitorTransfers: true);
 
-    private Task ToggleAsync() => model.Session == null ? ResumeAsync() : RunAsync("PausedAction", async _ =>
+    private Task ToggleAsync() => model.Session == null ? StartConnectionsAsync(model.ResumeAsync) : RunAsync("PausedAction", async _ =>
     {
         await Task.Run(model.PauseAsync);
         downloadSpeed = 0;
         transfers = new([], transfers.Recent);
     });
 
-    private Task ResumeAsync() => RunAsync("Starting", async ct =>
+    private Task StartConnectionsAsync(Func<CancellationToken, Task> start) => RunAsync("Starting", async ct =>
     {
-        await Task.Run(() => model.ResumeAsync(ct));
+        await Task.Run(() => start(ct));
         await StartedAsync();
     });
 

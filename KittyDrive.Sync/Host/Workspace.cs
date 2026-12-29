@@ -8,7 +8,10 @@ namespace KittyDrive.Sync.Host;
 public sealed record DriveProfile(string Key, string Root, string Label, string[] Exclusions, string FolderId,
     string AccountId, bool Demo, bool Paused = false, int DeleteThreshold = 1, bool PreviewQuota = false, bool CleanPause = false);
 public sealed record Preferences(string Language = "system", string Theme = "system", bool Motion = true,
-    bool ToTray = true, DriveProfile? Drive = null, string Backdrop = "mica-alt", int NoticeVersion = 0, ProxySettings? Proxy = null);
+    bool ToTray = true, DriveProfile? Drive = null, string Backdrop = "mica-alt", int NoticeVersion = 0, ProxySettings? Proxy = null)
+{
+    public long RecoveryReminderBytes { get; init; }
+}
 public sealed record Review(DriveProfile Profile, IntakePlan Plan, CloudCapacity? Capacity);
 
 /// <summary>The UI and tray share one owner. Closing the window never starts another provider or another watcher.</summary>
@@ -146,6 +149,12 @@ public sealed partial class Workspace : IAsyncDisposable
     public void SetPreferences(string language, string theme, bool motion, bool tray, string? backdrop = null) =>
         Update(p => p with { Language = language, Theme = theme, Motion = motion, ToTray = tray, Backdrop = backdrop ?? p.Backdrop });
 
+    public void SetRecoveryReminder(long bytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(bytes);
+        Update(p => p with { RecoveryReminderBytes = bytes });
+    }
+
     private const int CurrentNotice = 1;
     public bool NoticeAccepted => Settings.NoticeVersion >= CurrentNotice;
     public void AcceptNotice() => Update(p => p with { NoticeVersion = CurrentNotice });
@@ -255,8 +264,11 @@ public sealed partial class Workspace : IAsyncDisposable
         var backend = Backend(profile);
         try
         {
-            Session = await DriveSession.StartAsync(new(profile.Root, "Kitty Drive · " + profile.Label,
-                State(profile.Key), profile.Exclusions, profile.DeleteThreshold) { Translate = Translate, RecoveryHome = Path.Combine(Home, "Recovery") }, backend, plan, ct: ct).ConfigureAwait(false);
+            // A previous clean pause no longer certifies this drive once a new
+            // session can write, even if startup fails before SetProfile below.
+            if (profile.CleanPause) SetProfile(profile with { CleanPause = false });
+            Session = await OpenSessionAsync(new(profile.Root, "Kitty Drive · " + profile.Label,
+                State(profile.Key), profile.Exclusions, profile.DeleteThreshold) { Translate = Translate, RecoveryHome = Path.Combine(Home, "Recovery") }, backend, plan, ct).ConfigureAwait(false);
             SetProfile(profile with { Paused = false, CleanPause = false });
         }
         catch
@@ -267,18 +279,36 @@ public sealed partial class Workspace : IAsyncDisposable
         }
     }
 
-    public async Task ResumeAsync(CancellationToken ct)
+    public Task ResumeAsync(CancellationToken ct) => ResumeStoppedAsync(ct);
+    public Task ResumeOnLaunchAsync(CancellationToken ct) => ResumeStoppedAsync(ct, automatic: true);
+    public Task ResumeCompanionAsync(PlaygroundFolder folder, CancellationToken ct) => ResumeStoppedAsync(ct, only: folder);
+
+    private async Task ResumeStoppedAsync(CancellationToken ct, bool automatic = false, PlaygroundFolder? only = null)
     {
         await changes.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             using var transition = BeginConnectionChange();
+            if (automatic && Profile is not { Paused: false }) return;
+            if (only != null && (Session == null || !Companions.Contains(only))) throw new DriveException("ResumeFolders");
             if (Profile is { } profile && Session == null)
                 await StartAsync(profile, null, ct).ConfigureAwait(false);
             Exception? failure = null;
             foreach (var folder in Companions.Where(f => f.Session == null))
             {
-                try { await StartCompanionAsync(folder, null, ct).ConfigureAwait(false); }
+                if (only != null && folder != only) continue;
+                try
+                {
+                    if (automatic)
+                    {
+                        // File.Exists also reports false on access errors. Only
+                        // absence permits the foreground or tray to auto-start.
+                        try { File.GetAttributes(folder.RepairPause); continue; }
+                        catch (FileNotFoundException) { }
+                    }
+                    else File.Delete(folder.RepairPause);
+                    await StartCompanionAsync(folder, null, ct).ConfigureAwait(false);
+                }
                 catch (Exception ex) when (ex is not OperationCanceledException) { failure ??= ex; }
             }
             if (failure != null) throw failure;

@@ -23,7 +23,13 @@ public sealed partial class GoogleDrive
         if (offset > node.Size) throw new DriveException("Range");
         if (offset == node.Size) return Stream.Null;
         long count = length < 0 ? node.Size - offset : Math.Min(node.Size - offset, length);
-        var revision = node.Revision == null ? "" : "/revisions/" + Uri.EscapeDataString(node.Revision);
+        var (reply, source) = await OpenMediaAsync(node, offset, count, ct).ConfigureAwait(false);
+        return new MediaStream(this, node, offset, count, reply, source);
+    }
+
+    private async Task<(HttpResponseMessage, Stream)> OpenMediaAsync(Node node, long offset, long count, CancellationToken ct)
+    {
+        var revision = string.IsNullOrEmpty(node.Revision) ? "" : "/revisions/" + Uri.EscapeDataString(node.Revision);
         var url = DriveTransport.Base + $"files/{node.Id}{revision}?alt=media&supportsAllDrives=true";
         var reply = await api.SendAsync(() =>
         {
@@ -42,27 +48,67 @@ public sealed partial class GoogleDrive
             else if (reply.StatusCode != HttpStatusCode.OK || offset != 0 || count != node.Size)
                 throw new DriveException("Range");
             if (reply.Content.Headers.ContentLength is { } n && n != count) throw new DriveException("Range");
-            if (node.Revision == null && (await ByIdAsync(node.Id, ct).ConfigureAwait(false)).Version != node.Version)
+            if (revision.Length == 0 && (await ByIdAsync(node.Id, ct).ConfigureAwait(false)).Version != node.Version)
                 throw new DriveException("Changed");
-            return new MediaStream(reply, await reply.Content.ReadAsStreamAsync(ct).ConfigureAwait(false));
+            return (reply, await reply.Content.ReadAsStreamAsync(ct).ConfigureAwait(false));
         }
         catch { reply.Dispose(); throw; }
     }
 
-    private sealed class MediaStream(HttpResponseMessage owner, Stream source) : Stream
+    private sealed class MediaStream(GoogleDrive drive, Node node, long offset, long remaining,
+        HttpResponseMessage owner, Stream source) : Stream
     {
         public override bool CanRead => true;
         public override bool CanSeek => false;
         public override bool CanWrite => false;
         public override long Length => throw new NotSupportedException();
         public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-        public override int Read(byte[] buffer, int offset, int count) => source.Read(buffer, offset, count);
-        public override int Read(Span<byte> buffer) => source.Read(buffer);
+        private bool resumed;
+
+        // Windows hydration uses synchronous reads. Apply the same read
+        // deadline and revision checks as asynchronous verification.
+        public override int Read(byte[] buffer, int start, int count) =>
+            ReadAsync(buffer.AsMemory(start, count)).AsTask().GetAwaiter().GetResult();
+
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(90));
-            return await source.ReadAsync(buffer, timeout.Token).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (buffer.IsEmpty || remaining == 0) return 0;
+            buffer = buffer[..(int)Math.Min(buffer.Length, remaining)];
+            int read;
+            try { read = await ReadPartAsync(buffer, false, cancellationToken).ConfigureAwait(false); }
+            catch (IOException ex) when (ex is not DriveException && !resumed &&
+                !string.IsNullOrEmpty(node.Revision) && !cancellationToken.IsCancellationRequested)
+            {
+                // Resume once, only against the original immutable revision.
+                // Never resolve the name again or splice bytes from a moving head.
+                resumed = true;
+                owner.Dispose();
+                read = await ReadPartAsync(buffer, true, cancellationToken).ConfigureAwait(false);
+            }
+            offset += read;
+            remaining -= read;
+            return read;
+        }
+
+        private async ValueTask<int> ReadPartAsync(Memory<byte> buffer, bool reopen, CancellationToken ct)
+        {
+            // Windows expects progress within 60 s. Two 25 s windows leave
+            // room for the host to report it; reopening shares the second one.
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(25));
+            try
+            {
+                if (reopen)
+                    (owner, source) = await drive.OpenMediaAsync(node, offset, remaining, timeout.Token).ConfigureAwait(false);
+                int read = await source.ReadAsync(buffer, timeout.Token).ConfigureAwait(false);
+                if (read == 0) throw new EndOfStreamException("Drive response ended before the requested range.");
+                return read;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && timeout.IsCancellationRequested)
+            {
+                throw new IOException("Drive download timed out.");
+            }
         }
         protected override void Dispose(bool disposing) { if (disposing) owner.Dispose(); base.Dispose(disposing); }
         public override void Flush() { }
@@ -353,7 +399,18 @@ public sealed partial class GoogleDrive
                     // ResponseHeadersRead can succeed just before a disconnect.
                     // Read the commit receipt inside the network retry boundary.
                     using (reply)
-                        committed = await DriveTransport.ParseAsync(reply, ct).ConfigureAwait(false);
+                    {
+                        try { committed = await DriveTransport.ParseAsync(reply, ct).ConfigureAwait(false); }
+                        catch (Exception ex) when (ex is IOException and not DriveException ||
+                            ex is JsonException && reply.Content.Headers.ContentLength == null)
+                        {
+                            // A reset may surface as plain IOException. For a
+                            // close-delimited body, EOF can instead truncate JSON.
+                            // Query the session; never infer success from headers.
+                            ct.ThrowIfCancellationRequested();
+                            throw new HttpRequestException("Drive upload receipt interrupted");
+                        }
+                    }
                 }
             }
             catch (DriveException ex) when (restored && probe && ex.Code is "RemoteMissing" or "Expired")

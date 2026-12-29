@@ -140,12 +140,39 @@
       <StackPanel x:Name="SafetyPage" Spacing="12" Visibility="Collapsed">
        <Border Style="{StaticResource Card}">
         <StackPanel Spacing="10">
-         <TextBlock Style="{StaticResource Section}" k:Words.Key="RecoveryTitle"/>
+         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+          <StackPanel Spacing="3" VerticalAlignment="Center">
+           <TextBlock Style="{StaticResource Section}" Margin="0" k:Words.Key="RecoveryTitle"/>
+           <TextBlock x:Name="RecoveryUsageText" Style="{StaticResource Muted}" AutomationProperties.LiveSetting="Polite"/>
+          </StackPanel>
+          <Button x:Name="ManageRecovery" Grid.Column="1" VerticalAlignment="Center" Style="{StaticResource SubtleButtonStyle}" Click="ManageRecoveryClick">
+           <StackPanel Orientation="Horizontal" Spacing="8">
+            <TextBlock k:Words.Key="ManageSpace"/>
+            <FontIcon x:Name="StorageArrow" Glyph="&#xE70D;" FontSize="12"/>
+           </StackPanel>
+          </Button>
+         </Grid>
          <TextBlock Style="{StaticResource Muted}" k:Words.Key="RecoveryIntro" TextWrapping="Wrap"/>
          <StackPanel Orientation="Horizontal" Spacing="8">
           <Button x:Name="AuditFiles" Style="{StaticResource Touch}" k:Words.Key="AuditFiles" Click="AuditClick"/>
           <Button Style="{StaticResource Touch}" k:Words.Key="RecoveryBrowse" Click="VersionsClick"/>
           <Button x:Name="ProtectFiles" Style="{StaticResource Touch}" k:Words.Key="SaveUnsent" Click="ProtectClick"/>
+         </StackPanel>
+         <StackPanel x:Name="StorageControls" Visibility="Collapsed" Spacing="12">
+          <Border Height="1" Margin="0,4,0,0" Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="14">
+           <StackPanel Spacing="3" VerticalAlignment="Center">
+            <TextBlock k:Words.Key="StorageReminder" FontWeight="SemiBold"/>
+            <TextBlock Style="{StaticResource Muted}" k:Words.Key="StorageReminderHelp"/>
+           </StackPanel>
+           <ComboBox x:Name="StorageThreshold" MinWidth="138" VerticalAlignment="Center" Grid.Column="1" SelectionChanged="StorageThresholdChanged"/>
+          </Grid>
+          <TextBlock k:Words.Key="OldVersions" FontWeight="SemiBold"/>
+          <TextBlock k:Words.Key="CleanupRule" Style="{StaticResource Muted}"/>
+          <StackPanel Orientation="Horizontal" Spacing="10">
+           <ComboBox x:Name="CleanupAge" MinWidth="138" VerticalAlignment="Center"/>
+           <Button x:Name="PreviewCleanup" Style="{StaticResource Touch}" Click="CleanupClick" k:Words.Key="PreviewCleanup"/>
+          </StackPanel>
          </StackPanel>
         </StackPanel>
        </Border>

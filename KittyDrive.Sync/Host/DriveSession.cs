@@ -25,7 +25,8 @@ public sealed class DriveSession : IAsyncDisposable
     private readonly ChangeMonitor monitor;
     private readonly ProblemPreviewCache problems;
     private Task? changeReader;
-    private bool disposed;
+    private int disposed;
+    private int checks;
     private volatile string? protectionError;
     private readonly Lazy<Task> shutdown;
     public SessionOptions Options { get; }
@@ -44,6 +45,17 @@ public sealed class DriveSession : IAsyncDisposable
     public Task CheckNowAsync(CancellationToken ct) => CheckProtectedAsync(true, ct);
 
     private async Task CheckProtectedAsync(bool manual, CancellationToken ct)
+    {
+        Interlocked.Increment(ref checks);
+        try
+        {
+            if (Volatile.Read(ref disposed) == 0)
+                await CheckConnectionAsync(manual, ct).ConfigureAwait(false);
+        }
+        finally { Interlocked.Decrement(ref checks); }
+    }
+
+    private async Task CheckConnectionAsync(bool manual, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         if (protectionError != null) return;
@@ -132,6 +144,8 @@ public sealed class DriveSession : IAsyncDisposable
         {
             if (existing != DrivePolicy.Registered(root)) throw new DriveException("ReviewAgain");
             if (!existing && File.Exists(options.StateFile)) throw new DriveException("OldState");
+            await Task.Run(() => IndexRecovery.BeforeOpen(options, backend.RemoteKey, existing, ct), ct)
+                .ConfigureAwait(false);
             var store = SqliteMetadataStore.Open(options.StateFile, existing, backend.RemoteKey);
             if (existing && (store.GetConfig("KittyRules") != options.RuleKey || store.GetConfig("KittyReady") != "yes"))
                 throw new DriveException("OldState");
@@ -187,9 +201,9 @@ public sealed class DriveSession : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (disposed) return;
-        disposed = true;
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         stop.Cancel();
+        bool closed = false;
         try
         {
             // A blocked path probe owns no backend handles and must not hold up shutdown.
@@ -199,12 +213,22 @@ public sealed class DriveSession : IAsyncDisposable
                 try { await changeReader.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
                 catch (Exception) { /* A failed poll must not leave a Cloud Files connection behind. */ }
             await shutdown.Value.ConfigureAwait(false);
+            closed = true;
         }
         finally
         {
-            SqliteMetadataStore.ReleasePool(Options.StateFile);
-            singleton.Dispose();
-            stop.Dispose();
+            try
+            {
+                SqliteMetadataStore.ReleasePool(Options.StateFile);
+                if (closed && protectionError == null && changeReader is { IsCompletedSuccessfully: true } &&
+                    Volatile.Read(ref checks) == 0)
+                    await Task.Run(() => IndexRecovery.Save(Options, Backend.RemoteKey)).ConfigureAwait(false);
+            }
+            finally
+            {
+                singleton.Dispose();
+                stop.Dispose();
+            }
         }
     }
 }
