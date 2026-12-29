@@ -9,44 +9,16 @@ namespace OpenCfDrive.Tests;
 
 // Opt-in only: exercise an actual, dedicated Google folder. Never use the desktop
 // connection or sign in interactively. See docs/kitty-drive.md for preparation.
+[Collection("Google Drive live")]
 public sealed class GoogleLiveRenameTests
 {
     [SkippableFact]
     public async Task RenameAfterAppliedEditButNotAfterListingAlone()
     {
-        var input = Environment.GetEnvironmentVariable("KITTY_LIVE_RENAME_FOLDER");
-        Skip.If(string.IsNullOrWhiteSpace(input), "Requires a private Google Drive test folder.");
-        var parent = GoogleDrive.ParseId(input!);
-        Assert.NotEqual("root", parent);
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(4));
         var ct = timeout.Token;
-        var login = new GoogleLogin(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "KittyDrive", "LiveTest", "Google"));
-        Assert.True(login.Account is { Writable: true });
-        await login.ReadCapacityAsync(ct);
-        var api = login.Transport();
-        const string folderType = "application/vnd.google-apps.folder";
-        const string fields = "id,name,mimeType,parents,ownedByMe,shared,trashed";
-        var box = await api.GetAsync($"files/{parent}?fields={fields}", ct);
-        Assert.True(box.Required("id") == parent && box.Required("name") == "Kitty Drive - Rename QA" &&
-            box.Required("mimeType") == folderType &&
-            box.Flag("ownedByMe") && !box.Flag("shared") && !box.Flag("trashed"));
-        var name = "Rename-" + Guid.NewGuid().ToString("N");
-        var child = await api.WriteAsync(HttpMethod.Post, "files?fields=" + fields,
-            new { name, mimeType = folderType, parents = new[] { parent } }, ct);
-        var folder = GoogleDrive.ParseId(child.Required("id"));
-        Assert.True(folder != "root" && folder != parent && child.Required("name") == name &&
-            child.Required("mimeType") == folderType && child.GetProperty("parents")[0].GetString() == parent &&
-            child.Flag("ownedByMe") && !child.Flag("shared") && !child.Flag("trashed"));
-        var query = Uri.EscapeDataString($"'{folder}' in parents and trashed=false");
-        var first = await api.GetAsync($"files?q={query}&fields=files(id),nextPageToken,incompleteSearch", ct);
-        Assert.True(!first.Flag("incompleteSearch") && first.Optional("nextPageToken") == null &&
-            first.GetProperty("files").GetArrayLength() == 0);
-
-        var home = Path.Combine(Environment.GetEnvironmentVariable("KITTY_TEST_HOME") ?? Path.GetTempPath(),
-            "GoogleRename", name);
-        var root = Directory.CreateDirectory(Path.Combine(home, "Mount")).FullName;
-        var options = new SessionOptions(root, "Kitty Drive - Rename QA", Path.Combine(home, "Data"), []);
+        var (login, folder, home, options) = await GoogleLiveFolder.CreateAsync("Rename", ct);
+        var root = options.Folder;
         var policy = new DrivePolicy([], options.DeleteThreshold);
         using var peer = new GoogleDrive(login, folder, policy, true);
         using var drive = new GoogleDrive(login, folder, policy, true);

@@ -35,9 +35,10 @@ public sealed class DriveSession : IAsyncDisposable
     public DrivePolicy Policy { get; }
     public string[] RecentErrors => errors.ToArray();
     public DateTimeOffset? LastCheck => monitor.State.LastSuccess;
-    // A held upload can leave the change queue before the next retry.
-    internal bool CanDetach => !Engine.HasPendingLocalWork &&
-        Engine.Activity is { Busy: false, Waiting: 0, HeldOpen: 0, Unsent: false, Failing: 0, Conflicts: 0 } &&
+    // Before discovery publishes the first plan, an empty queue proves nothing.
+    internal bool CanDetach => Engine.Activity is
+        { Looking: false, Busy: false, Waiting: 0, HeldOpen: 0, Unsent: false, Failing: 0, Conflicts: 0 } &&
+        !Engine.HasPendingLocalWork &&
         CheckError == null && Policy.Waiting.Length == 0;
 
     public string? CheckError => protectionError ?? monitor.State.Error;

@@ -24,6 +24,15 @@ public sealed partial class UploadRetries(TimeProvider? time = null)
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly object _gate = new();
     internal bool HasPending { get { lock (_gate) return _retries.Count != 0; } }
+    internal bool MayHavePending
+    {
+        get
+        {
+            if (!Monitor.TryEnter(_gate)) return true;
+            try { return _retries.Count != 0; }
+            finally { Monitor.Exit(_gate); }
+        }
+    }
     private int _heldOpen;
     private readonly Dictionary<string, Retry> _retries = new(StringComparer.OrdinalIgnoreCase);
 

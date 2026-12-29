@@ -6,6 +6,13 @@ public interface IFilteredListing
     bool HasOmissions(string folder);
 }
 
+// A retry may find a move already applied and never call the backend's
+// move operation. In that case only the backend knows the original object.
+internal interface IMoveReceipt
+{
+    void ConfirmExistingMove(string from, string to, Models.CloudItem destination);
+}
+
 // Hints only affect latency. Lost events never suppress normal reconciliation.
 public interface IRemoteHints
 {

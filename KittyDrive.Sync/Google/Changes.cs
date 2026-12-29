@@ -1,9 +1,24 @@
 using KittyDrive.Sync.Safety;
+using OpenCfDrive.Core.CloudFiles;
+using OpenCfDrive.Core.Models;
 
 namespace KittyDrive.Sync.Google;
 
-public sealed partial class GoogleDrive
+public sealed partial class GoogleDrive : IMoveReceipt
 {
+    void IMoveReceipt.ConfirmExistingMove(string from, string to, CloudItem destination)
+    {
+        if (index == null) return;
+        // Content alone cannot prove that the object at the destination is
+        // the one we moved. A crash can also have left the binding at either
+        // name: the ID transfer and the Files row are separate transactions.
+        var source = index.ObjectAt(from);
+        var target = index.ObjectAt(to);
+        if (destination.ObjectId is not { } id || (source ?? target) != id || target != null && target != id)
+            throw new DriveException("MovedElsewhere");
+        if (source != null) index.RememberObjects([(to, id)], from, destination.IsDirectory ? to : null);
+    }
+
     protected override async Task CreateAsync(string path, CancellationToken ct)
     {
         var target = await BeforeWriteAsync(path, ct).ConfigureAwait(false);

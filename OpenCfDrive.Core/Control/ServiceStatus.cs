@@ -73,6 +73,11 @@ public sealed record SyncActivity(
 {
     public static SyncActivity None { get; } = new();
 
+    // The in-process client also waits for writes between runs. The service
+    // wire field Unsent specifically describes a pending delete or rename.
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal bool QueuedWrites { get; init; }
+
     /// <summary>Sending or downloading.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool Busy => Sending > 0 || Downloading > 0;

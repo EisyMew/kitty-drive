@@ -104,27 +104,15 @@ public sealed class LocalChanges(SqliteMetadataStore store, TimeProvider? time =
     }
 
     /// <summary>A delete or rename waits: unlike a change of a file, nothing here tells of it but this.</summary>
-    public bool HasMoveOrDelete
-    {
-        get
-        {
-            lock (_gate)
-            {
-                return _changes.Count != _written.Count;
-            }
-        }
-    }
+    public bool HasMoveOrDelete => PendingKinds().Structural;
 
-    // If a large rename is being recorded, keep the UI responsive and
-    // conservatively defer handoff instead of waiting for the journal lock.
-    internal bool MayHaveMoveOrDelete
+    // Sample both kinds together. The UI must not wait for a large rename
+    // to be recorded, or hand off while the queue is being changed.
+    internal (bool Structural, bool Writes) PendingKinds(bool displayOnly = false)
     {
-        get
-        {
-            if (!Monitor.TryEnter(_gate)) return true;
-            try { return _changes.Count != _written.Count; }
-            finally { Monitor.Exit(_gate); }
-        }
+        if (!Monitor.TryEnter(_gate, displayOnly ? 0 : Timeout.Infinite)) return (true, true);
+        try { return (_changes.Count != _written.Count, _written.Count != 0); }
+        finally { Monitor.Exit(_gate); }
     }
 
     /// <summary>

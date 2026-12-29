@@ -4,7 +4,7 @@ namespace KittyDrive.Sync.Host;
 public static class DashboardStatus
 {
     public static bool IsSyncing(OpenCfDrive.Core.Control.SyncActivity work) =>
-        work.Busy || work.Unsent || work.Waiting > 0 || work.HeldOpen > 0;
+        work.Busy || work.Unsent || work.QueuedWrites || work.Waiting > 0 || work.HeldOpen > 0;
 
     public static string Overall(string primary, IReadOnlyList<PlaygroundFolder> companions)
     {

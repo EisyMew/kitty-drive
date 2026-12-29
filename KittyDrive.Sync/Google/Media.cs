@@ -154,22 +154,23 @@ public sealed partial class GoogleDrive
         return node;
     }
 
-    private void CheckRenameSource(string path, Snapshot? expected, Node current, string? bound)
+    private bool HasAppliedContent(string path, Node current, string? bound)
     {
         // A list or stat can see an edit before it reaches Windows. Conversely,
         // polling can empty the listing cache after applying an edit. Only the
         // synced row for this exact object establishes the accepted content.
-        bool applied = false;
-        if (bound == current.Id && index?.GetByRemotePath(path) is
-            { IsDirectory: false, InSync: true, Hash: not null } row)
-        {
-            if (row.Size != current.Size ||
-                !string.Equals(row.Hash, "sha256:" + current.Sha256, StringComparison.OrdinalIgnoreCase))
-                throw new DriveException("Changed");
-            applied = current.Sha256 is { Length: 64 } && current.Modified is { } time &&
-                row.ModifiedUtc == time.UtcDateTime.ToString("O");
-        }
+        if (bound != current.Id || index?.GetByRemotePath(path) is not
+            { IsDirectory: false, InSync: true, Hash: not null } row) return false;
+        if (row.Size != current.Size ||
+            !string.Equals(row.Hash, "sha256:" + current.Sha256, StringComparison.OrdinalIgnoreCase))
+            throw new DriveException("Changed");
+        return current.Sha256 is { Length: 64 } && current.Modified is { } time &&
+            row.ModifiedUtc == time.UtcDateTime.ToString("O");
+    }
 
+    private void CheckRenameSource(string path, Snapshot? expected, Node current, string? bound)
+    {
+        var applied = HasAppliedContent(path, current, bound);
         if (expected == null || expected.Id == current.Id && expected.Version == current.Version) return;
         if (expected.File is not { Folder: false, Revision.Length: > 0, Sha256.Length: 64 } prior ||
             prior.Id != current.Id || !long.TryParse(current.Version, out var next) ||
@@ -264,21 +265,33 @@ public sealed partial class GoogleDrive
             {
                 // The last PUT may have committed immediately before a crash.
                 // Never retry the write against a replacement or a newer edit.
-                if (ticket.Target.Slot != slot || ticket.Target.Parent != parent.Id ||
-                    current?.Sha256 == null || current.Size != version.Length ||
+                if (ticket.Target.Slot != slot || ticket.Target.Parent != parent.Id || current?.Sha256 == null ||
                     ticket.Target.Id != null && ticket.Target.Id != current.Id)
                     throw new DriveException("Changed");
-                var sum = snapshot?.Digest ?? Convert.ToHexString(await HashStreamAsync((FileStream)file, ct).ConfigureAwait(false));
-                if (!sum.Equals(current.Sha256, StringComparison.OrdinalIgnoreCase) ||
-                    ticket.Binding != JsonSerializer.Serialize(new { version, checksum = sum }))
+                if (current.Size == version.Length)
+                {
+                    var sum = snapshot?.Digest ?? Convert.ToHexString(await HashStreamAsync((FileStream)file, ct).ConfigureAwait(false));
+                    if (sum.Equals(current.Sha256, StringComparison.OrdinalIgnoreCase) &&
+                        ticket.Binding == JsonSerializer.Serialize(new { version, checksum = sum }))
+                    {
+                        await VerifyBeforeCommitAsync(path, current, ct).ConfigureAwait(false);
+                        index!.RememberObjects([(path, current.Id)]);
+                        index.RemoveConfig(slot);
+                        observed[path] = new(current.Id, current.Version);
+                        CheckAfterReceipt(current);
+                        progress(version.Length);
+                        return;
+                    }
+                    if (snapshot == null) file.Position = 0;
+                }
+
+                // AlreadyMade can accept a lost receipt without entering this
+                // method. A subsequent edit starts a new upload only against
+                // the revision now synced to disk, never the old session URL.
+                if (!HasAppliedContent(path, current, index!.ObjectAt(path)))
                     throw new DriveException("Changed");
-                await VerifyBeforeCommitAsync(path, current, ct).ConfigureAwait(false);
-                index!.RememberObjects([(path, current.Id)]);
                 index.RemoveConfig(slot);
-                observed[path] = new(current.Id, current.Version);
-                CheckAfterReceipt(current);
-                progress(version.Length);
-                return;
+                ticket = null;
             }
         }
         // An editor can replace the path while our handle still points to
